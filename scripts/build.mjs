@@ -6,6 +6,7 @@ import { build } from 'esbuild';
 import { mkdir } from 'node:fs/promises';
 
 await mkdir('dist', { recursive: true });
+await mkdir('public', { recursive: true });
 
 const common = {
   entryPoints: ['src/index.js'],
@@ -19,6 +20,7 @@ const common = {
 };
 
 await build({ ...common, outfile: '_worker.js' });
+await build({ ...common, outfile: 'public/_worker.js' });
 await build({ ...common, outfile: 'dist/worker.js' });
 
-console.log('Built _worker.js and dist/worker.js');
+console.log('Built _worker.js, public/_worker.js and dist/worker.js');
