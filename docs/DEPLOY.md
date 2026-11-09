@@ -1,110 +1,288 @@
-# 部署详解
+# 🦊 北极狐 · 多平台部署与配置详细指南
 
-## 一、Cloudflare Pages（Git 拉取部署）
+> 卷首语：**北极欢迎你**
+> 本指南详细涵盖：Cloudflare Pages / Workers、VPS 服务器、以及各大主流 PaaS 容器平台（Zeabur、Render、Railway、Fly.io、Koyeb、Hugging Face 等）的部署与环境变量配置。
 
-1. 把本仓库导入你的 GitHub。
-2. Cloudflare → Workers & Pages → Create → Pages → Connect to Git。
-3. Build settings：
-   - Framework preset: `None`
-   - Build command: `npm run build`
-   - Build output directory: `/`
-4. 部署后到 Settings → Environment variables 添加：
-   - `UUID`（必填）
-   - `PASSWORD`（必填，或绑定 D1/KV 由数据库管理）
-   - 可选：`DOMAIN` / `PROXYIP` / `PREFERRED_IPS` / `TUIC_PASSWORD`
+---
 
-> Pages 高级模式会把根目录的 `_worker.js` 作为 Worker 运行。本仓库的 `npm run build` 会生成单文件 `_worker.js`。
+## 目录
+1. [环境变量详细配置说明](#一-环境变量详细配置说明)
+2. [Cloudflare Pages 部署](#二-cloudflare-pages-部署)
+   - [方式 A：Pages 文件上传部署压缩包（无需 Git/本地构建）](#方式-a-pages-文件上传部署压缩包无需-git本地构建)
+   - [方式 B：GitHub 仓库关联自动构建部署（推荐）](#方式-b-github-仓库关联自动构建部署推荐)
+3. [Cloudflare Workers 部署](#三-cloudflare-workers-部署)
+4. [VPS 自建节点服务器部署](#四-vps-自建节点服务器部署)
+   - [Docker Compose + Caddy 自动化 SSL 部署](#1-docker-compose--caddy-自动化-ssl-部署推荐)
+   - [纯 Docker 极简部署](#2-纯-docker-极简部署)
+5. [主流 PaaS 平台部署](#五-主流-paas-平台部署)
+   - [Zeabur 部署](#1-zeabur-部署国内访问友好一键部署)
+   - [Render 部署](#2-render-部署)
+   - [Railway 部署](#3-railway-部署)
+   - [Fly.io 部署](#4-flyio-部署)
+   - [Koyeb 部署](#5-koyeb-部署)
+   - [Hugging Face Spaces 部署](#6-hugging-face-spaces-部署)
+6. [提高抗平台侦测与主动探测配置](#六-提高抗平台侦测与主动探测配置)
+7. [常见问题与排错](#七-常见问题与排错)
 
-## 二、Pages / Workers 上传文件部署
+---
 
-- 本仓库已内置构建产物：
-  - `_worker.js`（Pages 上传 / 高级模式）
-  - `dist/worker.js`（Workers 控制台粘贴）
-- Pages「直接上传」：新建 Pages 项目 → Upload assets → 上传一个**包含 `_worker.js` 的文件夹**。
-- Workers：新建 Worker → Quick edit → 粘贴 `dist/worker.js` 全部内容 → Save and Deploy。
-- 之后在项目 Settings → Variables 配置变量。
+## 一、环境变量详细配置说明
 
-## 三、Wrangler CLI（Workers）
+部署到任何平台，核心逻辑均为：**变量 = UUID + 绑定域名**。
 
+### 1. 核心必填变量
+
+| 变量名 | 必填 | 默认值 | 详细说明与建议 |
+|---|---|:---:|---|
+| `UUID` | ✅ | `86c50e3a-...` | 核心用户凭据（VLESS 鉴权唯一 ID）。**严禁使用默认值**，可在登录页点「生成 UUID」或本地运行 `uuidgen` 生成标准的 36 位 UUIDv4。 |
+| `PASSWORD` | ✅ | `admin` | 操作面板登录密码。**必须修改**。若后续绑定了 D1 或 KV，密码将由数据库托管并支持在面板在线修改。 |
+
+### 2. 网络与域名优化变量
+
+| 变量名 | 必填 | 默认值 | 详细说明与建议 |
+|---|---|:---:|---|
+| `DOMAIN` | 否 | 自动检测 | 节点连接时客户端使用的 SNI 与 Host。默认自动提取访问域名（如 `xxx.pages.dev`）。若你在 CF 绑定了自定义域名（如 `vpn.mydomain.com`），建议在此填入自定义域名。 |
+| `PREFERRED_IPS` | 否 | 内置优选池 | 自定义优选 IP 或优选域名列表。支持逗号或换行分隔，可加 `#备注`。<br>示例：`104.16.0.0#官方Anycast, icook.hk#香港优选, 162.159.192.1#WARP` |
+| `PROXYIP` | 否 | 空 | 落地反代 IP。当 Cloudflare 边缘无法直接连接某些目标网站时，通过此 IP 进行中转回退（针对封锁特别严重的场景）。 |
+| `TUIC_PASSWORD` | 否 | 同 UUID | TUIC 协议密码。若不填则默认与 UUID 相同。 |
+
+### 3. 抗探测与安全伪装变量
+
+| 变量名 | 必填 | 默认值 | 详细说明与建议 |
+|---|---|:---:|---|
+| `ADMIN_PATH` | 否 | 空（根目录） | **隐藏面板路径**。例如设置为 `/mysecret`，则登录面板仅能通过 `https://域名/mysecret` 访问，根路径不暴露任何控制台特征。 |
+| `FAKE_WEBSITE` | 否 | 内置博客/404 | **透明反代伪装站点**。填入正常公开网站（如 `https://example.com` 或 `https://www.bing.com`），所有未授权访问、普通爬虫、探针探测都会被无缝反代到该网站。 |
+| `WS_PATH` | 否 | `/?ed=2560` | **自定义 WebSocket 路径**。仅该路径会响应代理流量，其余路径一律执行伪装阻断。 |
+
+---
+
+## 二、Cloudflare Pages 部署
+
+### 方式 A：Pages 文件上传部署压缩包（无需 Git/本地构建）
+
+#### 1. 获取部署压缩包
+- **途径一（免环境，推荐）**：直接从本仓库的 [Releases 发行版页面] 下载 `beijihu-pages.zip`。
+- **途径二（本地打包）**：在本地运行：
+  ```bash
+  npm install
+  npm run package:pages
+  ```
+  执行完毕后会在根目录生成 `beijihu-pages.zip`（内含编译好的 `_worker.js`）。
+
+#### 2. 上传到 Cloudflare
+1. 登录 [Cloudflare 控制台](https://dash.cloudflare.com/)。
+2. 进入 **Compute (Workers & Pages)** → **Create** → 切换到 **Pages** 选项卡。
+3. 选择 **Upload assets**（上传资产）。
+4. 输入项目名称（如 `beijihu-vpn`）。
+5. 直接将 `beijihu-pages.zip` 文件拖入上传区（或解压后上传整个包含 `_worker.js` 的文件夹）。
+6. 点击 **Deploy site**。
+7. 部署完成后，进入项目 **Settings** → **Environment variables**：
+   - 添加 `UUID` = 你的 UUID
+   - 添加 `PASSWORD` = 你的高强度密码
+   - （可选）添加 `ADMIN_PATH`、`FAKE_WEBSITE`、`PREFERRED_IPS` 等。
+8. 访问 `https://<项目名>.pages.dev` 即可开始使用。
+
+---
+
+### 方式 B：GitHub 仓库关联自动构建部署（推荐）
+
+1. 将本仓库 Fork 或导入到你的个人 GitHub 账号。
+2. 登录 Cloudflare 控制台 → **Workers & Pages** → **Create** → **Pages** → **Connect to Git**。
+3. 选择刚刚 Fork 的仓库并授权。
+4. 在构建配置（Build settings）中设置：
+   - **Framework preset**：`None`
+   - **Build command**：`npm run build`
+   - **Build output directory**：`/`（直接填根目录 `/` 即可）
+5. 在 **Environment variables** 中配置好 `UUID` 与 `PASSWORD`。
+6. 点击 **Save and Deploy**。之后代码如有更新，推送到 GitHub 将会自动触发构建与部署。
+
+---
+
+## 三、Cloudflare Workers 部署
+
+### 1. 网页控制台直接粘贴（最快）
+1. 在本地或仓库中找到构建产物 `dist/worker.js`，复制代码全文。
+2. Cloudflare 控制台 → **Workers & Pages** → **Create** → **Workers**。
+3. 输入名称后点击 Deploy。
+4. 进入 Worker 详情页 → 点击右上角 **Quick Edit**（快速编辑）→ 清空原代码，粘贴刚刚复制的内容 → **Save and Deploy**。
+5. 在 **Settings** → **Variables** 添加 `UUID` 与 `PASSWORD` 环境变量。
+
+### 2. Wrangler CLI 部署
 ```bash
 npm install
 npx wrangler login
-# 编辑 wrangler.toml：UUID/PASSWORD，及可选 D1/KV、自定义域 routes
+# 修改 wrangler.toml 中的变量配置
 npx wrangler deploy
 ```
 
-### 绑定自定义域名（Workers）
+---
 
-`wrangler.toml`：
+## 四、VPS 自建节点服务器部署
 
-```toml
-routes = [
-  { pattern = "vpn.example.com", custom_domain = true }
-]
-```
+容器内置官方 `workerd` 运行时，完美支持出站 TCP（`cloudflare:sockets`）与 WebSocket。
 
-## 四、D1 数据库（在线管理密码）
+### 1. Docker Compose + Caddy 自动化 SSL 部署（推荐）
 
-```bash
-npx wrangler d1 create baijihu
-# 把输出的 database_id 填入 wrangler.toml 的 [[d1_databases]]，binding = "DB"
-npx wrangler d1 execute baijihu --command "CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT);"
-npx wrangler d1 execute baijihu --command "INSERT INTO settings (key,value) VALUES ('password','你的密码') ON CONFLICT(key) DO UPDATE SET value=excluded.value;"
-```
+本项目已提供开箱即用的 `docker-compose.caddy.yml` 与 `Caddyfile`。
 
-绑定 D1 后，面板「设置 → 修改登录密码」可在线改密。
+1. **解析域名**：在 Cloudflare 或你的域名服务商处，添加一条 A 记录将域名（如 `vpn.example.com`）解析到你的 VPS 机器 IP（**注意：此时 Cloudflare 小黄云代理请先关闭，保持 DNS only，以便 Caddy 申请证书**）。
+2. **克隆代码并进入目录**：
+   ```bash
+   git clone https://github.com/your-username/baijihu-cf-vpn.git
+   cd baijihu-cf-vpn
+   ```
+3. **修改配置文件**：
+   - 修改 `Caddyfile`：将首行的 `vpn.example.com` 改为你自己的域名。
+   - 修改 `docker-compose.caddy.yml`：设置你的 `UUID`、`PASSWORD` 以及 `DOMAIN`（你的域名）。
+4. **启动服务**：
+   ```bash
+   docker compose -f docker-compose.caddy.yml up -d --build
+   ```
+5. Caddy 会自动为你申请 Let's Encrypt 证书并建立反代。直接通过 `https://你的域名` 访问即可！
 
-## 五、KV 命名空间（在线管理密码，备选）
+---
 
-```bash
-npx wrangler kv namespace create KV
-# 把 id 填入 wrangler.toml 的 [[kv_namespaces]]，binding = "KV"
-npx wrangler kv key put --binding=KV password "你的密码"
-```
+### 2. 纯 Docker 极简部署
 
-读取优先级：**D1 → KV → 环境变量 `PASSWORD`**。
-
-## 六、Docker / VPS（作为节点服务器）
+若你已有自己的 Nginx / Caddy / 宝塔面板环境，可直接启动节点容器：
 
 ```bash
-docker compose up -d --build
-# 或
-docker build -t baijihu .
-docker run -d --name baijihu -p 8787:8787 \
-  -e UUID=你的UUID -e PASSWORD=你的密码 -e DOMAIN=你的域名 baijihu
+docker build -t beijihu .
+docker run -d --name beijihu -p 8787:8787 \
+  -e UUID="你的UUID" \
+  -e PASSWORD="你的密码" \
+  -e DOMAIN="你的域名" \
+  beijihu
 ```
 
-容器内是 Cloudflare 官方运行时 workerd（wrangler 驱动），支持出站 TCP 与 WebSocket。
-建议前置 Nginx/Caddy 反代并签发 TLS 证书，再把 VLESS 节点的 `address/SNI/Host` 指向你的域名。
+**Nginx 反代配置示例**：
+```nginx
+server {
+    listen 443 ssl http2;
+    server_name vpn.example.com;
 
-Caddy 示例：
+    ssl_certificate /path/to/fullchain.pem;
+    ssl_certificate_key /path/to/privkey.pem;
 
-```caddyfile
-vpn.example.com {
-    reverse_proxy 127.0.0.1:8787
+    location / {
+        proxy_pass http://127.0.0.1:8787;
+        proxy_http_version 1.1;
+        proxy_set_header Upgrade $http_upgrade;
+        proxy_set_header Connection "upgrade";
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_read_timeout 86400s;
+    }
 }
 ```
 
-## 七、其他平台
+---
 
-任意支持 Node + 出站 TCP 的容器平台（如 Fly.io、Railway、Render、自建 K8s）均可用本 Dockerfile 部署；
-平台需放通 WebSocket。变量通过平台的环境变量面板配置。
+## 五、主流 PaaS 平台部署
 
-## 八、WireGuard（WARP）与抗探测变量
+由于本项目 Docker 镜像自带完整的 `workerd` 运行时，任何支持 Docker 容器的 PaaS 均可稳定运行。
 
-```toml
-# 抗探测（均可选）
-# ADMIN_PATH   隐藏面板到私密路径，如 "/mysecret"
-# FAKE_WEBSITE 未授权访问反代到的正常网站，如 "https://example.com"
-# WS_PATH      仅该路径接受 VLESS WebSocket
-```
+### 1. Zeabur 部署（国内访问友好，一键部署）
+1. 注册并登录 [Zeabur](https://zeabur.com/)。
+2. 创建一个新项目，点击 **Deploy Service** → **Git** → 选择本仓库。
+3. Zeabur 会自动识别 Dockerfile 并完成构建。
+4. 在 **Variables** 设置：
+   - `UUID`：你的 UUID
+   - `PASSWORD`：你的登录密码
+   - `PORT`：`8787`
+5. 在 **Networking** 中为该服务生成一个免费域名或绑定你的自定义域名。
+6. 将生成的域名填写到 `DOMAIN` 环境变量中。
 
-- WireGuard 节点无需额外变量：登录面板 →「WireGuard (WARP)」→ 生成，即时注册 Cloudflare WARP 并产出 `.conf` / sing-box / `wireguard://`。
-- 开启 `ADMIN_PATH` 后，登录入口为 `https://<域名><ADMIN_PATH>`（如 `https://x.pages.dev/mysecret`）。
-- 开启 `FAKE_WEBSITE` 后，根路径与未知路径会被反代成该网站，达到伪装效果。
+---
 
-## 常见问题
+### 2. Render 部署
+1. 登录 [Render](https://render.com/)，点击 **New +** → **Web Service**。
+2. 连接到本仓库（或直接通过根目录的 `render.yaml` 自动化创建 Blueprint）。
+3. 关键配置：
+   - **Environment**：`Docker`
+   - **Plan**：`Free`
+4. 在 **Environment Variables** 添加：
+   - `UUID` = 你的 UUID
+   - `PASSWORD` = 你的面板密码
+   - `PORT` = `8787`
+5. 点击 **Create Web Service** 部署完成后，在 Render 分配的域名（如 `https://xxx.onrender.com`）后即可访问。
 
-- **登录不进去**：确认 `PASSWORD` 已设置；若绑定 D1/KV，确认其中已写入 `password`。默认密码为 `admin`，请尽快修改。
-- **节点连不上**：更换 `PREFERRED_IPS` 优选 IP/域名，或更换 TLS 端口；必要时设置 `PROXYIP`。
-- **TUIC 不通**：CF 不支持 QUIC 入站，TUIC 需 QUIC 后端（VPS/自建）。
+---
+
+### 3. Railway 部署
+1. 登录 [Railway](https://railway.app/)，点击 **New Project** → **Deploy from GitHub repo**。
+2. 选择本仓库，Railway 将自动以 Docker 方式构建。
+3. 进入服务设置 → **Variables**，添加：
+   - `UUID`
+   - `PASSWORD`
+   - `PORT` = `8787`
+4. 在 **Settings** → **Networking** 点击 **Generate Domain** 生成公网访问地址。
+
+---
+
+### 4. Fly.io 部署
+1. 本地安装 Fly CLI 并登录：`fly auth login`。
+2. 在项目根目录运行：
+   ```bash
+   fly launch --no-deploy
+   ```
+3. 设置环境变量：
+   ```bash
+   fly secrets set UUID="你的UUID" PASSWORD="你的密码"
+   ```
+4. 部署服务：
+   ```bash
+   fly deploy
+   ```
+
+---
+
+### 5. Koyeb 部署
+1. 登录 [Koyeb](https://www.koyeb.com/)，新建应用。
+2. 部署方式选择 **GitHub**，选择本仓库。
+3. Builder 选择 **Dockerfile**，暴露端口设置为 `8787`。
+4. 添加环境变量 `UUID` 与 `PASSWORD`，确认创建即可。
+
+---
+
+### 6. Hugging Face Spaces 部署
+1. 登录 [Hugging Face](https://huggingface.co/)，新建 Space。
+2. SDK 选择 **Docker**（Blank 模板）。
+3. 将本仓库内容推送至该 Space 仓库中。
+4. 在 Space 设置中的 **Repository secrets** 添加 `UUID` 与 `PASSWORD` 即可。
+
+---
+
+## 六、提高抗平台侦测与主动探测配置
+
+为了防止公网扫描器或防火墙主动探测识别代理节点，强烈建议开启以下三项组合防御：
+
+### 1. 隐藏管理面板（ADMIN_PATH）
+- **环境变量**：`ADMIN_PATH=/north_fox_secret`
+- **效果**：只有访问 `https://你的域名/north_fox_secret` 才会显示登录面板；直接访问根目录不会泄漏任何北极狐控制台特征。
+
+### 2. 真实透明反代伪装（FAKE_WEBSITE）
+- **环境变量**：`FAKE_WEBSITE=https://blog.cloudflare.com`（或任何普通合法站点）
+- **效果**：所有未经授权的扫描器、探针、以及普通浏览器直接打开首页时，会自动呈现伪装网站内容，HTTP 响应标头与内容完全一致，彻底混淆主动探测。
+
+### 3. 收敛 WebSocket 路径（WS_PATH）
+- **环境变量**：`WS_PATH=/api/v1/tunnel`
+- **效果**：仅此路径接受 VLESS WebSocket 握手请求，其他路径全部回落到伪装站点。
+
+---
+
+## 七、常见问题与排错
+
+### 1. 节点导入后无法连通？
+- **检查域名解析**：确认绑定的域名在 Cloudflare 处于代理开启状态（橙色小云朵），若使用优选 IP，请保证客户端的 SNI 与 Host 严格为你的部署域名。
+- **更换优选 IP/域名**：默认内置的 `104.16.0.0` 为官方 Anycast 节点，若遇到当地运营商 QoS 限制，可在面板中选择带有「⭐最佳推荐」或「电信/联通/移动优选」的节点测试。
+- **TLS 端口**：确保客户端连接的是 Cloudflare 开放的 HTTPS 端口（如 443、8443、2053、2083、2087、2096）。
+
+### 2. 部署后提示 500 错误？
+- 检查部署平台日志，确认 `UUID` 是否为合法的 36 位 UUID 格式（包含 4 个连字符）。
+
+### 3. TUIC 节点为何在 Cloudflare Pages/Workers 上超时？
+- **技术原理**：TUIC 基于 UDP (QUIC)。Cloudflare Workers/Pages 边缘目前**仅支持 TCP 与 WebSocket 入站，不支持 QUIC 入站**。
+- 若需要原生使用 UDP / QUIC 协议：
+  - 方案 A：在面板中使用 **WireGuard (WARP)** 节点（调用 Cloudflare 官方 WireGuard UDP 服务，真实可用）；
+  - 方案 B：使用 Docker 方式部署在自己的 VPS 上。

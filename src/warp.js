@@ -129,7 +129,7 @@ function wgLink({ privateKey, v4, v6, peerPub, endpoint, reserved, name }) {
 export async function generateWarpNode(opts = {}) {
   const endpoint =
     opts.endpoint && WARP_ENDPOINTS.includes(opts.endpoint) ? opts.endpoint : WARP_ENDPOINTS[0];
-  const name = opts.name || '白极狐-WireGuard-WARP';
+  const name = opts.name || '北极狐-WireGuard-WARP';
 
   const { privateKey, publicKey } = await generateKeyPair();
   const reg = await registerWarp(publicKey);

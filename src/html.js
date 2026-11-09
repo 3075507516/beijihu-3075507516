@@ -1,5 +1,5 @@
 // HTML for the login screen and the admin panel.
-// Theme: arctic / aurora. Brand title 「白极狐」, banner 「北极欢迎你」.
+// Theme: arctic / aurora. Brand title 「北极狐」, banner 「北极欢迎你」.
 
 const STYLE = `
 :root{--bg:#0a0f1f;--bg2:#0e1733;--card:rgba(255,255,255,.06);--line:rgba(255,255,255,.12);
@@ -63,12 +63,12 @@ const QR_CDN = 'https://cdn.jsdelivr.net/npm/qrcodejs@1.0.0/qrcode.min.js';
 export function loginPage(error = '', base = '') {
   return `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>白极狐 · 登录</title><style>${STYLE}</style></head>
+<title>北极狐 · 登录</title><style>${STYLE}</style></head>
 <body><div class="aurora"></div>
 <div class="center"><div class="card login-box">
   <div class="brand" style="justify-content:center">
     <div class="logo">🦊</div>
-    <div><h1>白极狐</h1><div class="sub">Arctic Fox · Cloudflare 代理面板</div></div>
+    <div><h1>北极狐</h1><div class="sub">Arctic Fox · Cloudflare 代理面板</div></div>
   </div>
   <div class="banner">北 极 欢 迎 你</div>
   ${error ? `<div style="color:var(--err);text-align:center;margin-top:10px">${error}</div>` : ''}
@@ -86,7 +86,7 @@ export function loginPage(error = '', base = '') {
     <button type="button" class="btn ghost sm" onclick="copyUUID()">复制</button>
   </div>
   <div class="muted" style="font-size:12px;margin-top:8px">变量 = UUID + 绑定域名。把生成的 UUID 设置到部署平台的 <code>UUID</code> 环境变量后即可生成节点。</div>
-  <div class="foot">© 白极狐 · 北极欢迎你</div>
+  <div class="foot">© 北极狐 · 北极欢迎你</div>
 </div></div>
 <div class="toast" id="toast"></div>
 <script>
@@ -101,13 +101,13 @@ function toast(m){const t=document.getElementById('toast');t.textContent=m;t.cla
 export function panelPage({ uuid, host, passwordBackend, base = '' }) {
   return `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>白极狐 · 操作面板</title><style>${STYLE}</style>
+<title>北极狐 · 操作面板</title><style>${STYLE}</style>
 <script src="${QR_CDN}"></script></head>
 <body><div class="aurora"></div>
 <div class="wrap">
   <div class="row" style="justify-content:space-between;align-items:center">
     <div class="brand"><div class="logo">🦊</div>
-      <div><h1>白极狐</h1><div class="banner" style="text-align:left;margin:2px 0 0">北 极 欢 迎 你</div></div>
+      <div><h1>北极狐</h1><div class="banner" style="text-align:left;margin:2px 0 0">北 极 欢 迎 你</div></div>
     </div>
     <a class="btn ghost sm" href="${base}/logout">退出登录</a>
   </div>
@@ -124,6 +124,7 @@ export function panelPage({ uuid, host, passwordBackend, base = '' }) {
   <div class="tabs">
     <div class="tab active" data-pane="nodes" onclick="tab(this)">节点 (VLESS/TUIC)</div>
     <div class="tab" data-pane="wg" onclick="tab(this)">WireGuard (WARP)</div>
+    <div class="tab" data-pane="client-config" onclick="tab(this)">多客户端配置 (sing-box/Clash)</div>
     <div class="tab" data-pane="custom" onclick="tab(this)">自定义节点模板</div>
     <div class="tab" data-pane="docs" onclick="tab(this)">配置说明</div>
     <div class="tab" data-pane="settings" onclick="tab(this)">设置</div>
@@ -137,7 +138,30 @@ export function panelPage({ uuid, host, passwordBackend, base = '' }) {
         <button onclick="loadNodes()">生成节点</button>
         <button class="btn ghost" onclick="testAll()">测试全部连通/延迟</button>
       </div>
+      <div class="row" style="margin-top:12px;gap:8px">
+        <span class="pill v" style="font-size:12px;cursor:pointer" onclick="filterNodes('all')">全部节点</span>
+        <span class="pill" style="font-size:12px;cursor:pointer;color:var(--warn);border-color:var(--warn)" onclick="filterNodes('best')">⭐ 仅看最佳推荐</span>
+        <span class="pill v" style="font-size:12px;cursor:pointer" onclick="filterNodes('vless')">VLESS 节点</span>
+        <span class="pill t" style="font-size:12px;cursor:pointer" onclick="filterNodes('tuic')">TUIC 节点</span>
+      </div>
       <div id="nodeList"></div>
+    </div>
+  </div>
+
+  <div class="pane" id="pane-client-config">
+    <div class="card">
+      <div class="row" style="justify-content:space-between;align-items:center">
+        <b>sing-box Outbound 配置（前 5 个优选节点）</b>
+        <button class="btn ghost sm" onclick="copyText(window.__singboxCfg)">复制 sing-box 配置</button>
+      </div>
+      <pre id="singboxBox" style="max-height:260px"></pre>
+    </div>
+    <div class="card">
+      <div class="row" style="justify-content:space-between;align-items:center">
+        <b>Clash.Meta / Mihomo 配置（前 5 个优选节点）</b>
+        <button class="btn ghost sm" onclick="copyText(window.__clashCfg)">复制 Clash 配置</button>
+      </div>
+      <pre id="clashBox" style="max-height:260px"></pre>
     </div>
   </div>
 
@@ -170,7 +194,7 @@ export function panelPage({ uuid, host, passwordBackend, base = '' }) {
     </div>
   </div>
 
-  <div class="foot">© 白极狐 · 北极欢迎你 · Cloudflare 节点服务器</div>
+  <div class="foot">© 北极狐 · 北极欢迎你 · Cloudflare 节点服务器</div>
 </div>
 
 <div class="card" style="position:fixed;right:24px;bottom:24px;display:none" id="qrCard">
@@ -205,13 +229,29 @@ async function loadNodes(){
   const r=await fetch(BASE+'/api/nodes?uuid='+encodeURIComponent(uuid)+'&count='+count);
   const data=await r.json();
   const all=[...data.vless,...data.tuic];
-  document.getElementById('nodeList').innerHTML=all.map((n,i)=>nodeHtml(n,i)).join('');
   window.__nodes=all;
+  window.__allNodes=all;
+  window.__singboxCfg=data.singbox||'';
+  window.__clashCfg=data.clash||'';
+  if(document.getElementById('singboxBox'))document.getElementById('singboxBox').textContent=window.__singboxCfg;
+  if(document.getElementById('clashBox'))document.getElementById('clashBox').textContent=window.__clashCfg;
+  renderNodes(all);
+}
+function filterNodes(type){
+  if(!window.__allNodes)return;
+  if(type==='all')renderNodes(window.__allNodes);
+  else if(type==='best')renderNodes(window.__allNodes.filter(n=>n.isBest||n.name.includes('推荐')));
+  else renderNodes(window.__allNodes.filter(n=>n.type===type));
+}
+function renderNodes(list){
+  window.__nodes=list;
+  document.getElementById('nodeList').innerHTML=list.map((n,i)=>nodeHtml(n,i)).join('');
 }
 function nodeHtml(n,i){
   const cls=n.type==='vless'?'v':'t';
+  const bestBadge=n.isBest?'<span class="pill" style="color:var(--warn);border-color:var(--warn);margin-left:6px">⭐最佳推荐</span>':'';
   return '<div class="node"><div class="top">'+
-    '<div><span class="pill '+cls+'">'+n.type.toUpperCase()+'</span> <b>'+n.name+'</b><div class="muted" style="font-size:12px">'+n.address+':'+n.port+'</div></div>'+
+    '<div><span class="pill '+cls+'">'+n.type.toUpperCase()+'</span>'+bestBadge+' <b>'+n.name+'</b><div class="muted" style="font-size:12px">'+n.address+':'+n.port+'</div></div>'+
     '<div class="row"><span class="lat" id="lat'+i+'">—</span>'+
     '<button class="btn ghost sm" onclick="testOne('+i+')">测速</button>'+
     '<button class="btn ghost sm" onclick="copyText(window.__nodes['+i+'].link)">复制</button>'+
@@ -265,39 +305,35 @@ async function loadTemplates(){
     '<div class="lk">'+t.example+'</div></div>').join('');
 }
 
-const DOCS=\`<h3 style="margin-top:0">各类节点最精简正确配置说明</h3>
-<div class="kv"><div>客户端</div><div>推荐：v2rayN / NekoBox / sing-box / Shadowrocket / Clash Meta</div></div>
-<h4>① VLESS + WS + TLS（主力，CF 真正可用）</h4>
-<pre>地址(address): 你的部署域名 或 CF优选IP/域名
-端口(port): 443 / 2053 / 2083 / 2087 / 2096 (TLS)
+const DOCS=\`<h3 style="margin-top:0">各类节点最精简正确配置说明与最佳实践</h3>
+<div class="kv"><div>客户端推荐</div><div>v2rayN / NekoBox / sing-box / Shadowrocket / Clash Meta (Mihomo)</div></div>
+<h4>① VLESS + WS + TLS（主力 · ⭐最佳推荐）</h4>
+<pre>地址(address): 优先使用 104.16.0.0 (CF 官方 Anycast) 或你的部署域名
+端口(port): 443 / 8443 / 2053 (TLS)
 用户ID(id): 你的 UUID
-传输(network): ws
-路径(path): /?ed=2560
-TLS: 开启   SNI/Host: 你的部署域名(*.pages.dev / *.workers.dev / 自定义域)
-指纹(fp): randomized   allowInsecure: 关闭</pre>
-<div class="muted">国内连不上时，把 address 换成「优选 IP/域名」，SNI 与 Host 仍保持你的部署域名。</div>
-<h4>② TUIC v5（辅助）</h4>
-<pre>地址: 支持 QUIC 的后端地址   端口: 443
-UUID: 你的 UUID   password: 你的 UUID(或自定义)
+传输协议(network): ws
+路径(path): /?ed=2560 (开启 early-data 降低握手延迟)
+TLS: 开启   SNI / Host: 你的部署域名 (*.pages.dev / 自定义域名)
+客户端指纹(fp): chrome 或 randomized   allowInsecure: 关闭</pre>
+<div class="muted">💡 提示：国内访问如遇阻断，请将 address 设为 Anycast 优选 IP，保持 SNI 与 Host 为你的部署域名即可满速复活。</div>
+<h4>② WireGuard（WARP · CF 原生 UDP 服务）</h4>
+<pre>在面板「WireGuard (WARP)」标签点击生成：
+得到标准 .conf 配置文件 / sing-box 出站 / wireguard:// 链接
+客户端: WireGuard 官方客户端 / NekoBox / sing-box / Hiddify
+端点(Endpoint): engage.cloudflareclient.com:2408 或 162.159.192.1:2408
+关键参数: MTU=1280, DNS=1.1.1.1, AllowedIPs=0.0.0.0/0, ::/0</pre>
+<h4>③ TUIC v5（辅助协议 · 需 QUIC 后端）</h4>
+<pre>地址: 支持 QUIC 的后端 VPS 域名   端口: 443
+UUID: 你的 UUID   password: 你的 UUID
 alpn: h3   congestion_control: bbr   udp_relay_mode: native
-内核: 必须使用 sing-box（Xray 不支持 TUIC）</pre>
-<div class="muted">⚠️ Cloudflare Workers/Pages 不支持 QUIC 入站，TUIC 节点需配合自建/第三方 QUIC 后端；订阅里提供 TUIC 链接以便兼容多协议客户端。</div>
-<h4>③ WireGuard（WARP，调用 CF 的 UDP）</h4>
-<pre>在「WireGuard (WARP)」标签点「生成」→ 得到 .conf / sing-box / wireguard:// 链接
-客户端: WireGuard 官方App / NekoBox / sing-box / Hiddify
-端点(Endpoint): engage.cloudflareclient.com:2408 或 162.159.192.1:2408 (CF 的 UDP)
-MTU: 1280   AllowedIPs: 0.0.0.0/0, ::/0   DNS: 1.1.1.1
-WARP 为基于 WireGuard 的 UDP 服务，节点真实可用；如需解锁更多可叠加 WARP+。</pre>
-<h4>④ 抗探测/防侦测</h4>
-<pre>ADMIN_PATH=/你的私密路径   隐藏登录面板，根路径不暴露
-FAKE_WEBSITE=https://example.com   未授权访问反代到正常网站(防主动探测)
-WS_PATH=/你的ws路径   仅该路径接受 WS，其它伪装
-节点指纹 fp=randomized；建议用自定义域名 + 优选IP</pre>
-<h4>⑤ 国内访问 Google 等外网</h4>
-<pre>1) 部署本项目到 Cloudflare（Pages/Workers）
-2) 设置 UUID 环境变量；如有自定义域名解析到 CF 更稳
-3) 导入「VLESS 订阅」到客户端，选延迟低的节点
-4) 若默认 IP 被墙，使用优选 IP/域名 + 优选端口</pre>\`;
+⚠️ 注意: Cloudflare Pages/Workers 边缘不支持 QUIC 入站，TUIC 需配合自建 VPS 运行。</pre>
+<h4>④ 提高抗平台侦测与主动探测能力</h4>
+<pre>ADMIN_PATH=/你的私密路径       隐藏登录控制台，根路径不暴露特征
+FAKE_WEBSITE=https://example.com  未授权与普通请求透明反代到该网站，彻底混淆探测
+WS_PATH=/你的ws路径           仅该路径接受代理握手，未知路径全部伪装
+客户端指纹统一配置为 chrome / randomized，模拟正常浏览器访问。</pre>
+<h4>⑤ 多客户端开箱即用</h4>
+<div class="muted">请切换至上方「多客户端配置 (sing-box/Clash)」标签，直接一键复制 sing-box Outbound JSON 或 Clash.Meta YAML 节点规则！</div>\`;
 document.getElementById('docsBox').innerHTML=DOCS;
 
 async function changePw(){

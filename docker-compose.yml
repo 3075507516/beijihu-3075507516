@@ -1,7 +1,7 @@
 services:
-  baijihu:
+  beijihu:
     build: .
-    container_name: baijihu
+    container_name: beijihu
     restart: unless-stopped
     ports:
       - "8787:8787"

@@ -1,0 +1,14 @@
+services:
+  - type: web
+    name: beijihu-cf-vpn
+    env: docker
+    dockerfilePath: Dockerfile
+    plan: free
+    region: oregon
+    envVars:
+      - key: UUID
+        generateValue: true
+      - key: PASSWORD
+        sync: false
+      - key: PORT
+        value: 8787

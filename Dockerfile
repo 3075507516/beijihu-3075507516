@@ -1,4 +1,4 @@
-# 白极狐 · Docker 部署
+# 北极狐 · Docker 部署
 # 使用 Cloudflare 官方运行时 workerd（由 wrangler 驱动），因此 cloudflare:sockets
 # 与 WebSocket 在容器内同样可用——可把任意 VPS 当作节点服务器自建 VPN。
 FROM node:22-bookworm-slim

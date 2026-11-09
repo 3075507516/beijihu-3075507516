@@ -320,23 +320,27 @@ async function handleUDPOutBound(webSocket, vlessResponseHeader, log) {
 
 // src/nodes.js
 var DEFAULT_PREFERRED = [
-  { addr: "icook.hk", note: "CF\u4F18\u9009" },
-  { addr: "time.is", note: "CF\u4F18\u9009" },
-  { addr: "cf.090227.xyz", note: "\u4F18\u9009\u57DF\u540D" },
-  { addr: "visa.com.sg", note: "\u4F18\u9009\u57DF\u540D" },
-  { addr: "cdn.anycast.eu.org", note: "\u4F18\u9009\u57DF\u540D" },
-  { addr: "www.visa.com.tw", note: "\u4F18\u9009\u57DF\u540D" },
-  { addr: "japan.com", note: "\u4F18\u9009\u57DF\u540D" },
-  { addr: "www.wto.org", note: "\u4F18\u9009\u57DF\u540D" },
-  { addr: "fbi.gov", note: "\u4F18\u9009\u57DF\u540D" },
-  { addr: "www.csgo.com", note: "\u4F18\u9009\u57DF\u540D" }
+  { addr: "104.16.0.0", note: "\u2B50\u6700\u4F73\u63A8\u8350\xB7CF\u5B98\u65B9Anycast", tag: "best", port: 443 },
+  { addr: "104.17.0.0", note: "\u2B50\u6700\u4F73\u63A8\u8350\xB7\u5B98\u65B9\u9AD8\u901FIP", tag: "best", port: 443 },
+  { addr: "162.159.192.1", note: "\u26A1\u6781\u901F\xB7WARP\u4F18\u9009", tag: "speed", port: 443 },
+  { addr: "104.18.0.0", note: "\u{1F6E1}\uFE0F\u6297\u5C01\u9501\xB7\u5B98\u65B9IPv4", tag: "stable", port: 8443 },
+  { addr: "icook.hk", note: "\u7535\u4FE1/\u8054\u901A\u4F18\u9009\xB7\u9999\u6E2F\u8282\u70B9", tag: "speed", port: 443 },
+  { addr: "time.is", note: "\u901A\u7528\u4F18\u9009\xB7\u9AD8\u53EF\u7528", tag: "stable", port: 2053 },
+  { addr: "visa.com.sg", note: "\u79FB\u52A8\u4F18\u9009\xB7\u65B0\u52A0\u5761", tag: "speed", port: 2083 },
+  { addr: "www.visa.com.tw", note: "\u4E9A\u592A\u4F18\u9009\xB7\u53F0\u6E7E\u8282\u70B9", tag: "speed", port: 2087 },
+  { addr: "cf.090227.xyz", note: "\u793E\u533A\u7CBE\u9009\xB7\u4F4E\u5EF6\u8FDF", tag: "speed", port: 2096 },
+  { addr: "japan.com", note: "\u65E5\u672C\u4F18\u9009\xB7\u4E1C\u4EAC\u8282\u70B9", tag: "speed", port: 443 }
 ];
 var TLS_PORTS = [443, 8443, 2053, 2083, 2087, 2096];
 var DEFAULT_WS_PATH = "/?ed=2560";
 function normalizeWsPath(p) {
   if (!p) return DEFAULT_WS_PATH;
   let path = p.startsWith("/") ? p : `/${p}`;
-  if (!path.includes("?")) path += "?ed=2560";
+  if (!path.includes("?")) {
+    path += "?ed=2560";
+  } else if (!path.includes("ed=")) {
+    path += "&ed=2560";
+  }
   return path;
 }
 function parsePreferred(envValue) {
@@ -380,30 +384,99 @@ function buildNodes(cfg) {
   const vless = [];
   for (let i = 0; i < count; i++) {
     const p = preferred[i % preferred.length];
-    const port = TLS_PORTS[i % TLS_PORTS.length];
-    const name = `\u767D\u6781\u72D0-VLESS-${String(i + 1).padStart(2, "0")}-${p.note}`;
+    const port = p.port || (i < 2 ? 443 : TLS_PORTS[i % TLS_PORTS.length]);
+    const isBest = i < 2 || p.tag === "best" || p.note.includes("\u6700\u4F73\u63A8\u8350");
+    const prefix = isBest ? "\u5317\u6781\u72D0-\u2B50\u63A8\u8350" : "\u5317\u6781\u72D0";
+    const name = `${prefix}-VLESS-${String(i + 1).padStart(2, "0")}-${p.note}`;
     vless.push({
       type: "vless",
       name,
       address: p.addr,
       port,
+      isBest,
       link: vlessLink({ uuid, address: p.addr, port, host, name, wsPath })
     });
   }
   const tuic = [];
   for (let i = 0; i < count; i++) {
     const p = preferred[i % preferred.length];
-    const port = TLS_PORTS[i % TLS_PORTS.length];
-    const name = `\u767D\u6781\u72D0-TUIC-${String(i + 1).padStart(2, "0")}-${p.note}`;
+    const port = p.port || (i < 2 ? 443 : TLS_PORTS[i % TLS_PORTS.length]);
+    const isBest = i === 0;
+    const name = `\u5317\u6781\u72D0-TUIC-${String(i + 1).padStart(2, "0")}-${p.note}`;
     tuic.push({
       type: "tuic",
       name,
       address: p.addr,
       port,
+      isBest,
       link: tuicLink({ uuid, password, address: p.addr, port, host, name })
     });
   }
   return { vless, tuic };
+}
+function buildSingboxOutbounds(cfg) {
+  const { vless, tuic } = buildNodes({ ...cfg, count: 5 });
+  const outbounds = [];
+  for (const n of vless) {
+    outbounds.push({
+      type: "vless",
+      tag: n.name,
+      server: n.address,
+      server_port: n.port,
+      uuid: cfg.uuid,
+      tls: {
+        enabled: true,
+        server_name: cfg.host,
+        insecure: false,
+        utls: { enabled: true, fingerprint: "chrome" }
+      },
+      transport: {
+        type: "ws",
+        path: normalizeWsPath(cfg.wsPath),
+        headers: { Host: cfg.host }
+      }
+    });
+  }
+  for (const n of tuic) {
+    outbounds.push({
+      type: "tuic",
+      tag: n.name,
+      server: n.address,
+      server_port: n.port,
+      uuid: cfg.uuid,
+      password: cfg.password || cfg.uuid,
+      congestion_controller: "bbr",
+      udp_relay_mode: "native",
+      tls: {
+        enabled: true,
+        server_name: cfg.host,
+        insecure: true,
+        alpn: ["h3"]
+      }
+    });
+  }
+  return JSON.stringify(outbounds, null, 2);
+}
+function buildClashMetaProxies(cfg) {
+  const { vless } = buildNodes({ ...cfg, count: 5 });
+  const lines = ["proxies:"];
+  for (const n of vless) {
+    lines.push(`  - name: "${n.name}"`);
+    lines.push(`    type: vless`);
+    lines.push(`    server: ${n.address}`);
+    lines.push(`    port: ${n.port}`);
+    lines.push(`    uuid: ${cfg.uuid}`);
+    lines.push(`    udp: true`);
+    lines.push(`    tls: true`);
+    lines.push(`    servername: ${cfg.host}`);
+    lines.push(`    client-fingerprint: chrome`);
+    lines.push(`    network: ws`);
+    lines.push(`    ws-opts:`);
+    lines.push(`      path: "${normalizeWsPath(cfg.wsPath)}"`);
+    lines.push(`      headers:`);
+    lines.push(`        Host: ${cfg.host}`);
+  }
+  return lines.join("\n");
 }
 function b64encode(str) {
   const bytes = new TextEncoder().encode(str);
@@ -422,26 +495,33 @@ function buildSubscription(cfg, kind = "vless") {
   const text = list.map((n) => n.link).join("\n");
   return b64encode(text);
 }
-function nodeTemplates({ uuid, host, password }) {
+function nodeTemplates({ uuid, host, password, wsPath }) {
   const pw = password || uuid;
+  const path = normalizeWsPath(wsPath);
   return [
     {
-      id: "vless-ws-tls",
-      title: "VLESS + WS + TLS\uFF08\u63A8\u8350\uFF09",
-      desc: "Cloudflare \u4E0A\u771F\u6B63\u53EF\u7528\u7684\u4E3B\u529B\u8282\u70B9\u3002address \u53EF\u66FF\u6362\u4E3A\u4F18\u9009 IP/\u57DF\u540D\uFF0Csni/host \u5FC5\u987B\u4E3A\u4F60\u7684\u90E8\u7F72\u57DF\u540D\u3002",
-      example: vlessLink({ uuid, address: host, port: 443, host, name: "\u767D\u6781\u72D0-\u81EA\u5B9A\u4E49VLESS" })
+      id: "vless-ws-tls-best",
+      title: "\u2B50 VLESS + WS + TLS\uFF08\u6700\u4F73\u63A8\u8350\xB7CF\u5B98\u65B9Anycast\uFF09",
+      desc: "\u4F7F\u7528 Cloudflare \u5B98\u65B9 Anycast \u8282\u70B9 104.16.0.0 \u4F5C\u4E3A\u8FDE\u63A5\u5730\u5740\uFF0C\u5168\u7F51\u5EF6\u8FDF\u6700\u4F4E\u3001\u963B\u65AD\u7387\u6700\u4F4E\u3002",
+      example: vlessLink({ uuid, address: "104.16.0.0", port: 443, host, name: "\u5317\u6781\u72D0-\u2B50\u6700\u4F73\u63A8\u8350-Anycast", wsPath: path })
     },
     {
-      id: "vless-ws-tls-cdn",
-      title: "VLESS + WS + TLS\uFF08\u4F18\u9009IP\uFF09",
-      desc: "\u628A address \u6362\u6210\u4F18\u9009 IP\uFF08\u5982 104.16.0.0 \u6BB5\uFF09\u4EE5\u63D0\u5347\u56FD\u5185\u8FDE\u901A\u6027\u4E0E\u901F\u5EA6\u3002",
-      example: vlessLink({ uuid, address: "104.16.0.0", port: 443, host, name: "\u767D\u6781\u72D0-\u4F18\u9009IP" })
+      id: "vless-ws-tls",
+      title: "VLESS + WS + TLS\uFF08\u76F4\u8FDE\u539F\u751F\u57DF\u540D\uFF09",
+      desc: "Cloudflare \u8FB9\u7F18\u76F4\u63A5\u53EF\u7528\u7684\u6807\u51C6\u8282\u70B9\u3002\u76F4\u63A5\u8FDE\u63A5\u4F60\u7684\u90E8\u7F72\u57DF\u540D\uFF08\u9002\u5408\u56FD\u5916\u6216\u5DF2\u914D\u7F6E\u6297\u963B\u65AD\u81EA\u5B9A\u4E49\u57DF\u540D\uFF09\u3002",
+      example: vlessLink({ uuid, address: host, port: 443, host, name: "\u5317\u6781\u72D0-\u76F4\u8FDE\u57DF\u540D", wsPath: path })
+    },
+    {
+      id: "vless-ws-tls-warp",
+      title: "\u26A1 VLESS + WS + TLS\uFF08WARP\u4F18\u9009\u901A\u9053\uFF09",
+      desc: "\u4F7F\u7528 162.159.192.1 \u4F18\u9009\u7AEF\u70B9\uFF0C\u9002\u5408\u665A\u9AD8\u5CF0\u9AD8\u963B\u65AD\u573A\u666F\u5FEB\u901F\u6062\u590D\u3002",
+      example: vlessLink({ uuid, address: "162.159.192.1", port: 443, host, name: "\u5317\u6781\u72D0-WARP\u4F18\u9009", wsPath: path })
     },
     {
       id: "tuic-v5",
-      title: "TUIC v5\uFF08\u8F85\u52A9\uFF09",
-      desc: "\u9700\u8981\u652F\u6301 QUIC \u7684\u540E\u7AEF\uFF08CF Workers \u4E0D\u652F\u6301 QUIC \u5165\u7AD9\uFF09\u3002\u5BA2\u6237\u7AEF\u63A8\u8350 sing-box / v2rayN(Xray-core \u4E0D\u652F\u6301\uFF0C\u9700 sing-box \u5185\u6838)\u3002",
-      example: tuicLink({ uuid, password: pw, address: host, port: 443, host, name: "\u767D\u6781\u72D0-\u81EA\u5B9A\u4E49TUIC" })
+      title: "TUIC v5\uFF08\u8F85\u52A9\u534F\u8BAE\uFF0C\u9700QUIC\u540E\u7AEF\uFF09",
+      desc: "\u9700\u8981\u652F\u6301 QUIC \u7684\u540E\u7AEF\uFF08CF Workers \u4E0D\u652F\u6301 QUIC \u5165\u7AD9\uFF09\u3002\u5BA2\u6237\u7AEF\u63A8\u8350 sing-box / v2rayN(\u9700 sing-box \u5185\u6838)\u3002",
+      example: tuicLink({ uuid, password: pw, address: host, port: 443, host, name: "\u5317\u6781\u72D0-\u81EA\u5B9A\u4E49TUIC" })
     }
   ];
 }
@@ -602,12 +682,12 @@ var QR_CDN = "https://cdn.jsdelivr.net/npm/qrcodejs@1.0.0/qrcode.min.js";
 function loginPage(error = "", base = "") {
   return `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>\u767D\u6781\u72D0 \xB7 \u767B\u5F55</title><style>${STYLE}</style></head>
+<title>\u5317\u6781\u72D0 \xB7 \u767B\u5F55</title><style>${STYLE}</style></head>
 <body><div class="aurora"></div>
 <div class="center"><div class="card login-box">
   <div class="brand" style="justify-content:center">
     <div class="logo">\u{1F98A}</div>
-    <div><h1>\u767D\u6781\u72D0</h1><div class="sub">Arctic Fox \xB7 Cloudflare \u4EE3\u7406\u9762\u677F</div></div>
+    <div><h1>\u5317\u6781\u72D0</h1><div class="sub">Arctic Fox \xB7 Cloudflare \u4EE3\u7406\u9762\u677F</div></div>
   </div>
   <div class="banner">\u5317 \u6781 \u6B22 \u8FCE \u4F60</div>
   ${error ? `<div style="color:var(--err);text-align:center;margin-top:10px">${error}</div>` : ""}
@@ -625,7 +705,7 @@ function loginPage(error = "", base = "") {
     <button type="button" class="btn ghost sm" onclick="copyUUID()">\u590D\u5236</button>
   </div>
   <div class="muted" style="font-size:12px;margin-top:8px">\u53D8\u91CF = UUID + \u7ED1\u5B9A\u57DF\u540D\u3002\u628A\u751F\u6210\u7684 UUID \u8BBE\u7F6E\u5230\u90E8\u7F72\u5E73\u53F0\u7684 <code>UUID</code> \u73AF\u5883\u53D8\u91CF\u540E\u5373\u53EF\u751F\u6210\u8282\u70B9\u3002</div>
-  <div class="foot">\xA9 \u767D\u6781\u72D0 \xB7 \u5317\u6781\u6B22\u8FCE\u4F60</div>
+  <div class="foot">\xA9 \u5317\u6781\u72D0 \xB7 \u5317\u6781\u6B22\u8FCE\u4F60</div>
 </div></div>
 <div class="toast" id="toast"></div>
 <script>
@@ -639,13 +719,13 @@ function toast(m){const t=document.getElementById('toast');t.textContent=m;t.cla
 function panelPage({ uuid, host, passwordBackend, base = "" }) {
   return `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>\u767D\u6781\u72D0 \xB7 \u64CD\u4F5C\u9762\u677F</title><style>${STYLE}</style>
+<title>\u5317\u6781\u72D0 \xB7 \u64CD\u4F5C\u9762\u677F</title><style>${STYLE}</style>
 <script src="${QR_CDN}"></script></head>
 <body><div class="aurora"></div>
 <div class="wrap">
   <div class="row" style="justify-content:space-between;align-items:center">
     <div class="brand"><div class="logo">\u{1F98A}</div>
-      <div><h1>\u767D\u6781\u72D0</h1><div class="banner" style="text-align:left;margin:2px 0 0">\u5317 \u6781 \u6B22 \u8FCE \u4F60</div></div>
+      <div><h1>\u5317\u6781\u72D0</h1><div class="banner" style="text-align:left;margin:2px 0 0">\u5317 \u6781 \u6B22 \u8FCE \u4F60</div></div>
     </div>
     <a class="btn ghost sm" href="${base}/logout">\u9000\u51FA\u767B\u5F55</a>
   </div>
@@ -662,6 +742,7 @@ function panelPage({ uuid, host, passwordBackend, base = "" }) {
   <div class="tabs">
     <div class="tab active" data-pane="nodes" onclick="tab(this)">\u8282\u70B9 (VLESS/TUIC)</div>
     <div class="tab" data-pane="wg" onclick="tab(this)">WireGuard (WARP)</div>
+    <div class="tab" data-pane="client-config" onclick="tab(this)">\u591A\u5BA2\u6237\u7AEF\u914D\u7F6E (sing-box/Clash)</div>
     <div class="tab" data-pane="custom" onclick="tab(this)">\u81EA\u5B9A\u4E49\u8282\u70B9\u6A21\u677F</div>
     <div class="tab" data-pane="docs" onclick="tab(this)">\u914D\u7F6E\u8BF4\u660E</div>
     <div class="tab" data-pane="settings" onclick="tab(this)">\u8BBE\u7F6E</div>
@@ -675,7 +756,30 @@ function panelPage({ uuid, host, passwordBackend, base = "" }) {
         <button onclick="loadNodes()">\u751F\u6210\u8282\u70B9</button>
         <button class="btn ghost" onclick="testAll()">\u6D4B\u8BD5\u5168\u90E8\u8FDE\u901A/\u5EF6\u8FDF</button>
       </div>
+      <div class="row" style="margin-top:12px;gap:8px">
+        <span class="pill v" style="font-size:12px;cursor:pointer" onclick="filterNodes('all')">\u5168\u90E8\u8282\u70B9</span>
+        <span class="pill" style="font-size:12px;cursor:pointer;color:var(--warn);border-color:var(--warn)" onclick="filterNodes('best')">\u2B50 \u4EC5\u770B\u6700\u4F73\u63A8\u8350</span>
+        <span class="pill v" style="font-size:12px;cursor:pointer" onclick="filterNodes('vless')">VLESS \u8282\u70B9</span>
+        <span class="pill t" style="font-size:12px;cursor:pointer" onclick="filterNodes('tuic')">TUIC \u8282\u70B9</span>
+      </div>
       <div id="nodeList"></div>
+    </div>
+  </div>
+
+  <div class="pane" id="pane-client-config">
+    <div class="card">
+      <div class="row" style="justify-content:space-between;align-items:center">
+        <b>sing-box Outbound \u914D\u7F6E\uFF08\u524D 5 \u4E2A\u4F18\u9009\u8282\u70B9\uFF09</b>
+        <button class="btn ghost sm" onclick="copyText(window.__singboxCfg)">\u590D\u5236 sing-box \u914D\u7F6E</button>
+      </div>
+      <pre id="singboxBox" style="max-height:260px"></pre>
+    </div>
+    <div class="card">
+      <div class="row" style="justify-content:space-between;align-items:center">
+        <b>Clash.Meta / Mihomo \u914D\u7F6E\uFF08\u524D 5 \u4E2A\u4F18\u9009\u8282\u70B9\uFF09</b>
+        <button class="btn ghost sm" onclick="copyText(window.__clashCfg)">\u590D\u5236 Clash \u914D\u7F6E</button>
+      </div>
+      <pre id="clashBox" style="max-height:260px"></pre>
     </div>
   </div>
 
@@ -708,7 +812,7 @@ function panelPage({ uuid, host, passwordBackend, base = "" }) {
     </div>
   </div>
 
-  <div class="foot">\xA9 \u767D\u6781\u72D0 \xB7 \u5317\u6781\u6B22\u8FCE\u4F60 \xB7 Cloudflare \u8282\u70B9\u670D\u52A1\u5668</div>
+  <div class="foot">\xA9 \u5317\u6781\u72D0 \xB7 \u5317\u6781\u6B22\u8FCE\u4F60 \xB7 Cloudflare \u8282\u70B9\u670D\u52A1\u5668</div>
 </div>
 
 <div class="card" style="position:fixed;right:24px;bottom:24px;display:none" id="qrCard">
@@ -743,13 +847,29 @@ async function loadNodes(){
   const r=await fetch(BASE+'/api/nodes?uuid='+encodeURIComponent(uuid)+'&count='+count);
   const data=await r.json();
   const all=[...data.vless,...data.tuic];
-  document.getElementById('nodeList').innerHTML=all.map((n,i)=>nodeHtml(n,i)).join('');
   window.__nodes=all;
+  window.__allNodes=all;
+  window.__singboxCfg=data.singbox||'';
+  window.__clashCfg=data.clash||'';
+  if(document.getElementById('singboxBox'))document.getElementById('singboxBox').textContent=window.__singboxCfg;
+  if(document.getElementById('clashBox'))document.getElementById('clashBox').textContent=window.__clashCfg;
+  renderNodes(all);
+}
+function filterNodes(type){
+  if(!window.__allNodes)return;
+  if(type==='all')renderNodes(window.__allNodes);
+  else if(type==='best')renderNodes(window.__allNodes.filter(n=>n.isBest||n.name.includes('\u63A8\u8350')));
+  else renderNodes(window.__allNodes.filter(n=>n.type===type));
+}
+function renderNodes(list){
+  window.__nodes=list;
+  document.getElementById('nodeList').innerHTML=list.map((n,i)=>nodeHtml(n,i)).join('');
 }
 function nodeHtml(n,i){
   const cls=n.type==='vless'?'v':'t';
+  const bestBadge=n.isBest?'<span class="pill" style="color:var(--warn);border-color:var(--warn);margin-left:6px">\u2B50\u6700\u4F73\u63A8\u8350</span>':'';
   return '<div class="node"><div class="top">'+
-    '<div><span class="pill '+cls+'">'+n.type.toUpperCase()+'</span> <b>'+n.name+'</b><div class="muted" style="font-size:12px">'+n.address+':'+n.port+'</div></div>'+
+    '<div><span class="pill '+cls+'">'+n.type.toUpperCase()+'</span>'+bestBadge+' <b>'+n.name+'</b><div class="muted" style="font-size:12px">'+n.address+':'+n.port+'</div></div>'+
     '<div class="row"><span class="lat" id="lat'+i+'">\u2014</span>'+
     '<button class="btn ghost sm" onclick="testOne('+i+')">\u6D4B\u901F</button>'+
     '<button class="btn ghost sm" onclick="copyText(window.__nodes['+i+'].link)">\u590D\u5236</button>'+
@@ -803,39 +923,35 @@ async function loadTemplates(){
     '<div class="lk">'+t.example+'</div></div>').join('');
 }
 
-const DOCS=\`<h3 style="margin-top:0">\u5404\u7C7B\u8282\u70B9\u6700\u7CBE\u7B80\u6B63\u786E\u914D\u7F6E\u8BF4\u660E</h3>
-<div class="kv"><div>\u5BA2\u6237\u7AEF</div><div>\u63A8\u8350\uFF1Av2rayN / NekoBox / sing-box / Shadowrocket / Clash Meta</div></div>
-<h4>\u2460 VLESS + WS + TLS\uFF08\u4E3B\u529B\uFF0CCF \u771F\u6B63\u53EF\u7528\uFF09</h4>
-<pre>\u5730\u5740(address): \u4F60\u7684\u90E8\u7F72\u57DF\u540D \u6216 CF\u4F18\u9009IP/\u57DF\u540D
-\u7AEF\u53E3(port): 443 / 2053 / 2083 / 2087 / 2096 (TLS)
+const DOCS=\`<h3 style="margin-top:0">\u5404\u7C7B\u8282\u70B9\u6700\u7CBE\u7B80\u6B63\u786E\u914D\u7F6E\u8BF4\u660E\u4E0E\u6700\u4F73\u5B9E\u8DF5</h3>
+<div class="kv"><div>\u5BA2\u6237\u7AEF\u63A8\u8350</div><div>v2rayN / NekoBox / sing-box / Shadowrocket / Clash Meta (Mihomo)</div></div>
+<h4>\u2460 VLESS + WS + TLS\uFF08\u4E3B\u529B \xB7 \u2B50\u6700\u4F73\u63A8\u8350\uFF09</h4>
+<pre>\u5730\u5740(address): \u4F18\u5148\u4F7F\u7528 104.16.0.0 (CF \u5B98\u65B9 Anycast) \u6216\u4F60\u7684\u90E8\u7F72\u57DF\u540D
+\u7AEF\u53E3(port): 443 / 8443 / 2053 (TLS)
 \u7528\u6237ID(id): \u4F60\u7684 UUID
-\u4F20\u8F93(network): ws
-\u8DEF\u5F84(path): /?ed=2560
-TLS: \u5F00\u542F   SNI/Host: \u4F60\u7684\u90E8\u7F72\u57DF\u540D(*.pages.dev / *.workers.dev / \u81EA\u5B9A\u4E49\u57DF)
-\u6307\u7EB9(fp): randomized   allowInsecure: \u5173\u95ED</pre>
-<div class="muted">\u56FD\u5185\u8FDE\u4E0D\u4E0A\u65F6\uFF0C\u628A address \u6362\u6210\u300C\u4F18\u9009 IP/\u57DF\u540D\u300D\uFF0CSNI \u4E0E Host \u4ECD\u4FDD\u6301\u4F60\u7684\u90E8\u7F72\u57DF\u540D\u3002</div>
-<h4>\u2461 TUIC v5\uFF08\u8F85\u52A9\uFF09</h4>
-<pre>\u5730\u5740: \u652F\u6301 QUIC \u7684\u540E\u7AEF\u5730\u5740   \u7AEF\u53E3: 443
-UUID: \u4F60\u7684 UUID   password: \u4F60\u7684 UUID(\u6216\u81EA\u5B9A\u4E49)
+\u4F20\u8F93\u534F\u8BAE(network): ws
+\u8DEF\u5F84(path): /?ed=2560 (\u5F00\u542F early-data \u964D\u4F4E\u63E1\u624B\u5EF6\u8FDF)
+TLS: \u5F00\u542F   SNI / Host: \u4F60\u7684\u90E8\u7F72\u57DF\u540D (*.pages.dev / \u81EA\u5B9A\u4E49\u57DF\u540D)
+\u5BA2\u6237\u7AEF\u6307\u7EB9(fp): chrome \u6216 randomized   allowInsecure: \u5173\u95ED</pre>
+<div class="muted">\u{1F4A1} \u63D0\u793A\uFF1A\u56FD\u5185\u8BBF\u95EE\u5982\u9047\u963B\u65AD\uFF0C\u8BF7\u5C06 address \u8BBE\u4E3A Anycast \u4F18\u9009 IP\uFF0C\u4FDD\u6301 SNI \u4E0E Host \u4E3A\u4F60\u7684\u90E8\u7F72\u57DF\u540D\u5373\u53EF\u6EE1\u901F\u590D\u6D3B\u3002</div>
+<h4>\u2461 WireGuard\uFF08WARP \xB7 CF \u539F\u751F UDP \u670D\u52A1\uFF09</h4>
+<pre>\u5728\u9762\u677F\u300CWireGuard (WARP)\u300D\u6807\u7B7E\u70B9\u51FB\u751F\u6210\uFF1A
+\u5F97\u5230\u6807\u51C6 .conf \u914D\u7F6E\u6587\u4EF6 / sing-box \u51FA\u7AD9 / wireguard:// \u94FE\u63A5
+\u5BA2\u6237\u7AEF: WireGuard \u5B98\u65B9\u5BA2\u6237\u7AEF / NekoBox / sing-box / Hiddify
+\u7AEF\u70B9(Endpoint): engage.cloudflareclient.com:2408 \u6216 162.159.192.1:2408
+\u5173\u952E\u53C2\u6570: MTU=1280, DNS=1.1.1.1, AllowedIPs=0.0.0.0/0, ::/0</pre>
+<h4>\u2462 TUIC v5\uFF08\u8F85\u52A9\u534F\u8BAE \xB7 \u9700 QUIC \u540E\u7AEF\uFF09</h4>
+<pre>\u5730\u5740: \u652F\u6301 QUIC \u7684\u540E\u7AEF VPS \u57DF\u540D   \u7AEF\u53E3: 443
+UUID: \u4F60\u7684 UUID   password: \u4F60\u7684 UUID
 alpn: h3   congestion_control: bbr   udp_relay_mode: native
-\u5185\u6838: \u5FC5\u987B\u4F7F\u7528 sing-box\uFF08Xray \u4E0D\u652F\u6301 TUIC\uFF09</pre>
-<div class="muted">\u26A0\uFE0F Cloudflare Workers/Pages \u4E0D\u652F\u6301 QUIC \u5165\u7AD9\uFF0CTUIC \u8282\u70B9\u9700\u914D\u5408\u81EA\u5EFA/\u7B2C\u4E09\u65B9 QUIC \u540E\u7AEF\uFF1B\u8BA2\u9605\u91CC\u63D0\u4F9B TUIC \u94FE\u63A5\u4EE5\u4FBF\u517C\u5BB9\u591A\u534F\u8BAE\u5BA2\u6237\u7AEF\u3002</div>
-<h4>\u2462 WireGuard\uFF08WARP\uFF0C\u8C03\u7528 CF \u7684 UDP\uFF09</h4>
-<pre>\u5728\u300CWireGuard (WARP)\u300D\u6807\u7B7E\u70B9\u300C\u751F\u6210\u300D\u2192 \u5F97\u5230 .conf / sing-box / wireguard:// \u94FE\u63A5
-\u5BA2\u6237\u7AEF: WireGuard \u5B98\u65B9App / NekoBox / sing-box / Hiddify
-\u7AEF\u70B9(Endpoint): engage.cloudflareclient.com:2408 \u6216 162.159.192.1:2408 (CF \u7684 UDP)
-MTU: 1280   AllowedIPs: 0.0.0.0/0, ::/0   DNS: 1.1.1.1
-WARP \u4E3A\u57FA\u4E8E WireGuard \u7684 UDP \u670D\u52A1\uFF0C\u8282\u70B9\u771F\u5B9E\u53EF\u7528\uFF1B\u5982\u9700\u89E3\u9501\u66F4\u591A\u53EF\u53E0\u52A0 WARP+\u3002</pre>
-<h4>\u2463 \u6297\u63A2\u6D4B/\u9632\u4FA6\u6D4B</h4>
-<pre>ADMIN_PATH=/\u4F60\u7684\u79C1\u5BC6\u8DEF\u5F84   \u9690\u85CF\u767B\u5F55\u9762\u677F\uFF0C\u6839\u8DEF\u5F84\u4E0D\u66B4\u9732
-FAKE_WEBSITE=https://example.com   \u672A\u6388\u6743\u8BBF\u95EE\u53CD\u4EE3\u5230\u6B63\u5E38\u7F51\u7AD9(\u9632\u4E3B\u52A8\u63A2\u6D4B)
-WS_PATH=/\u4F60\u7684ws\u8DEF\u5F84   \u4EC5\u8BE5\u8DEF\u5F84\u63A5\u53D7 WS\uFF0C\u5176\u5B83\u4F2A\u88C5
-\u8282\u70B9\u6307\u7EB9 fp=randomized\uFF1B\u5EFA\u8BAE\u7528\u81EA\u5B9A\u4E49\u57DF\u540D + \u4F18\u9009IP</pre>
-<h4>\u2464 \u56FD\u5185\u8BBF\u95EE Google \u7B49\u5916\u7F51</h4>
-<pre>1) \u90E8\u7F72\u672C\u9879\u76EE\u5230 Cloudflare\uFF08Pages/Workers\uFF09
-2) \u8BBE\u7F6E UUID \u73AF\u5883\u53D8\u91CF\uFF1B\u5982\u6709\u81EA\u5B9A\u4E49\u57DF\u540D\u89E3\u6790\u5230 CF \u66F4\u7A33
-3) \u5BFC\u5165\u300CVLESS \u8BA2\u9605\u300D\u5230\u5BA2\u6237\u7AEF\uFF0C\u9009\u5EF6\u8FDF\u4F4E\u7684\u8282\u70B9
-4) \u82E5\u9ED8\u8BA4 IP \u88AB\u5899\uFF0C\u4F7F\u7528\u4F18\u9009 IP/\u57DF\u540D + \u4F18\u9009\u7AEF\u53E3</pre>\`;
+\u26A0\uFE0F \u6CE8\u610F: Cloudflare Pages/Workers \u8FB9\u7F18\u4E0D\u652F\u6301 QUIC \u5165\u7AD9\uFF0CTUIC \u9700\u914D\u5408\u81EA\u5EFA VPS \u8FD0\u884C\u3002</pre>
+<h4>\u2463 \u63D0\u9AD8\u6297\u5E73\u53F0\u4FA6\u6D4B\u4E0E\u4E3B\u52A8\u63A2\u6D4B\u80FD\u529B</h4>
+<pre>ADMIN_PATH=/\u4F60\u7684\u79C1\u5BC6\u8DEF\u5F84       \u9690\u85CF\u767B\u5F55\u63A7\u5236\u53F0\uFF0C\u6839\u8DEF\u5F84\u4E0D\u66B4\u9732\u7279\u5F81
+FAKE_WEBSITE=https://example.com  \u672A\u6388\u6743\u4E0E\u666E\u901A\u8BF7\u6C42\u900F\u660E\u53CD\u4EE3\u5230\u8BE5\u7F51\u7AD9\uFF0C\u5F7B\u5E95\u6DF7\u6DC6\u63A2\u6D4B
+WS_PATH=/\u4F60\u7684ws\u8DEF\u5F84           \u4EC5\u8BE5\u8DEF\u5F84\u63A5\u53D7\u4EE3\u7406\u63E1\u624B\uFF0C\u672A\u77E5\u8DEF\u5F84\u5168\u90E8\u4F2A\u88C5
+\u5BA2\u6237\u7AEF\u6307\u7EB9\u7EDF\u4E00\u914D\u7F6E\u4E3A chrome / randomized\uFF0C\u6A21\u62DF\u6B63\u5E38\u6D4F\u89C8\u5668\u8BBF\u95EE\u3002</pre>
+<h4>\u2464 \u591A\u5BA2\u6237\u7AEF\u5F00\u7BB1\u5373\u7528</h4>
+<div class="muted">\u8BF7\u5207\u6362\u81F3\u4E0A\u65B9\u300C\u591A\u5BA2\u6237\u7AEF\u914D\u7F6E (sing-box/Clash)\u300D\u6807\u7B7E\uFF0C\u76F4\u63A5\u4E00\u952E\u590D\u5236 sing-box Outbound JSON \u6216 Clash.Meta YAML \u8282\u70B9\u89C4\u5219\uFF01</div>\`;
 document.getElementById('docsBox').innerHTML=DOCS;
 
 async function changePw(){
@@ -950,7 +1066,7 @@ function wgLink({ privateKey, v4, v6, peerPub, endpoint, reserved, name }) {
 }
 async function generateWarpNode(opts = {}) {
   const endpoint = opts.endpoint && WARP_ENDPOINTS.includes(opts.endpoint) ? opts.endpoint : WARP_ENDPOINTS[0];
-  const name = opts.name || "\u767D\u6781\u72D0-WireGuard-WARP";
+  const name = opts.name || "\u5317\u6781\u72D0-WireGuard-WARP";
   const { privateKey, publicKey } = await generateKeyPair();
   const reg = await registerWarp(publicKey);
   const iface = reg.config && reg.config.interface;
@@ -971,18 +1087,43 @@ async function generateWarpNode(opts = {}) {
 }
 
 // src/camouflage.js
-var DEFAULT_PAGE = `<!doctype html><html><head><meta charset="utf-8">
-<title>Welcome to nginx!</title><style>body{width:35em;margin:0 auto;
-font-family:Tahoma,Verdana,Arial,sans-serif}</style></head><body>
-<h1>Welcome to nginx!</h1>
-<p>If you see this page, the nginx web server is successfully installed and
-working. Further configuration is required.</p>
-<p>For online documentation and support please refer to
-<a href="http://nginx.org/">nginx.org</a>.<br/>
-Commercial support is available at
-<a href="http://nginx.com/">nginx.com</a>.</p>
-<p><em>Thank you for using nginx.</em></p></body></html>`;
+var DEFAULT_CAMOUFLAGE_TEMPLATES = [
+  {
+    title: "Minimalist Blog - Tech Notes & Articles",
+    body: `<!doctype html><html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Tech Notes & Explorations</title>
+<style>
+body{max-width:720px;margin:50px auto;padding:0 20px;font-family:-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif;line-height:1.6;color:#24292e}
+h1{font-size:2rem;margin-bottom:.5rem}
+.date{color:#6a737d;font-size:0.9rem}
+hr{border:0;border-top:1px solid #e1e4e8;margin:2rem 0}
+a{color:#0366d6;text-decoration:none}
+footer{margin-top:3rem;font-size:0.85rem;color:#586069}
+</style></head><body>
+<header><h1>Tech Notes & Explorations</h1><div class="date">Personal engineering journal and open source notes.</div></header>
+<hr>
+<article>
+<h2>Understanding Modern Distributed Systems & Edge Runtimes</h2>
+<div class="date">Published on November 2024 \xB7 5 min read</div>
+<p>Modern serverless and edge computing architectures have fundamentally shifted the way web services are delivered. By moving compute closer to end-users across global points of presence, latency is minimized and resilience is naturally maximized.</p>
+<p>This space documents experiments in network routing, cache-control primitives, and minimal zero-dependency web applications.</p>
+</article>
+<footer><p>\xA9 2024 Tech Notes. Powered by open web standards.</p></footer>
+</body></html>`
+  },
+  {
+    title: "404 Not Found - Standard Nginx",
+    body: `<!doctype html><html><head><meta charset="utf-8"><title>404 Not Found</title></head>
+<body bgcolor="white"><center><h1>404 Not Found</h1></center><hr><center>nginx/1.24.0 (Ubuntu)</center></body></html>`
+  }
+];
 async function camouflage(request, env, url) {
+  const userAgent = (request.headers.get("user-agent") || "").toLowerCase();
+  const isScanner = /sqlmap|nikto|wappalyzer|censys|shodan|masscan|zgrab|nmap|acunetix/i.test(userAgent);
+  if (isScanner) {
+    return new Response(null, { status: 403 });
+  }
   const target = env.FAKE_WEBSITE;
   if (target) {
     try {
@@ -1000,20 +1141,29 @@ async function camouflage(request, env, url) {
       headers.delete("content-security-policy-report-only");
       headers.delete("content-encoding");
       headers.delete("content-length");
+      headers.set("server", "nginx/1.24.0");
       return new Response(res.body, { status: res.status, headers });
     } catch {
     }
   }
-  return new Response(DEFAULT_PAGE, {
-    status: 200,
-    headers: { "content-type": "text/html;charset=utf-8", server: "nginx" }
+  const tpl = url.pathname === "/" ? DEFAULT_CAMOUFLAGE_TEMPLATES[0] : DEFAULT_CAMOUFLAGE_TEMPLATES[1];
+  const status = url.pathname === "/" ? 200 : 404;
+  return new Response(tpl.body, {
+    status,
+    headers: {
+      "content-type": "text/html;charset=utf-8",
+      server: "nginx/1.24.0",
+      "cache-control": "public, max-age=3600"
+    }
   });
 }
 function filterHeaders(headers, host) {
   const out = new Headers();
   for (const [k, v] of headers) {
     const lk = k.toLowerCase();
-    if (lk === "host" || lk === "cf-connecting-ip" || lk.startsWith("cf-")) continue;
+    if (lk === "host" || lk === "cf-connecting-ip" || lk.startsWith("cf-") || lk === "x-forwarded-for" || lk === "x-real-ip") {
+      continue;
+    }
     out.set(k, v);
   }
   out.set("host", host);
@@ -1117,20 +1267,24 @@ async function handleAdmin(request, env, url, route, base, ctx) {
       const uuid = url.searchParams.get("uuid") || userID;
       if (!isValidUUID(uuid)) return json({ error: "invalid uuid" }, { status: 400 });
       const count = Math.min(Number(url.searchParams.get("count")) || 10, 50);
-      return json(
-        buildNodes({
-          uuid,
-          host,
-          password: env.TUIC_PASSWORD || uuid,
-          preferred: env.PREFERRED_IPS,
-          wsPath,
-          count
-        })
-      );
+      const cfg = {
+        uuid,
+        host,
+        password: env.TUIC_PASSWORD || uuid,
+        preferred: env.PREFERRED_IPS,
+        wsPath,
+        count
+      };
+      const nodesData = buildNodes(cfg);
+      return json({
+        ...nodesData,
+        singbox: buildSingboxOutbounds(cfg),
+        clash: buildClashMetaProxies(cfg)
+      });
     }
     if (route === "/api/templates") {
       const uuid = url.searchParams.get("uuid") || userID;
-      return json(nodeTemplates({ uuid, host, password: env.TUIC_PASSWORD || uuid }));
+      return json(nodeTemplates({ uuid, host, password: env.TUIC_PASSWORD || uuid, wsPath }));
     }
     if (route === "/api/test") {
       const target = url.searchParams.get("target") || "";

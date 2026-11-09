@@ -2,7 +2,7 @@
 // - WebSocket upgrade  -> VLESS proxy core (carries real traffic)
 // - HTTP routes        -> login page, admin panel, subscription, JSON APIs
 import { vlessOverWSHandler, isValidUUID } from './vless.js';
-import { buildNodes, buildSubscription, nodeTemplates } from './nodes.js';
+import { buildNodes, buildSubscription, nodeTemplates, buildSingboxOutbounds, buildClashMetaProxies } from './nodes.js';
 import {
   resolvePassword,
   savePassword,
@@ -137,21 +137,25 @@ async function handleAdmin(request, env, url, route, base, ctx) {
       const uuid = url.searchParams.get('uuid') || userID;
       if (!isValidUUID(uuid)) return json({ error: 'invalid uuid' }, { status: 400 });
       const count = Math.min(Number(url.searchParams.get('count')) || 10, 50);
-      return json(
-        buildNodes({
-          uuid,
-          host,
-          password: env.TUIC_PASSWORD || uuid,
-          preferred: env.PREFERRED_IPS,
-          wsPath,
-          count,
-        }),
-      );
+      const cfg = {
+        uuid,
+        host,
+        password: env.TUIC_PASSWORD || uuid,
+        preferred: env.PREFERRED_IPS,
+        wsPath,
+        count,
+      };
+      const nodesData = buildNodes(cfg);
+      return json({
+        ...nodesData,
+        singbox: buildSingboxOutbounds(cfg),
+        clash: buildClashMetaProxies(cfg),
+      });
     }
 
     if (route === '/api/templates') {
       const uuid = url.searchParams.get('uuid') || userID;
-      return json(nodeTemplates({ uuid, host, password: env.TUIC_PASSWORD || uuid }));
+      return json(nodeTemplates({ uuid, host, password: env.TUIC_PASSWORD || uuid, wsPath }));
     }
 
     if (route === '/api/test') {

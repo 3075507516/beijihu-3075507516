@@ -1,0 +1,43 @@
+services:
+  # 北极狐代理后端 (Node/workerd 核心，支持 WebSocket 与出站 TCP)
+  beijihu:
+    build: .
+    container_name: beijihu
+    restart: unless-stopped
+    environment:
+      # 必填核心变量
+      UUID: "86c50e3a-5b87-49dd-bd20-03c7f2735e40"
+      PASSWORD: "change-this-password"
+      # 绑定域名（解析到此 VPS 机器的实际域名）
+      DOMAIN: "vpn.example.com"
+      # 抗主动探测伪装站点（可选）
+      # FAKE_WEBSITE: "https://example.com"
+      # ADMIN_PATH: "/mysecret"
+      # WS_PATH: "/custom-ws"
+      PORT: "8787"
+    networks:
+      - vpn-net
+
+  # Caddy 自动申请 HTTPS 证书并反向代理 WebSocket
+  caddy:
+    image: caddy:2-alpine
+    container_name: beijihu-caddy
+    restart: unless-stopped
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile
+      - caddy_data:/data
+      - caddy_config:/config
+    depends_on:
+      - beijihu
+    networks:
+      - vpn-net
+
+networks:
+  vpn-net:
+
+volumes:
+  caddy_data:
+  caddy_config:
