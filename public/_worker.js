@@ -1,321 +1,303 @@
 // src/vless.js
 import { connect } from "cloudflare:sockets";
+var WS_READY_STATE_OPEN = 1;
+var WS_READY_STATE_CLOSING = 2;
 function isValidUUID(uuid) {
   const re = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
   return typeof uuid === "string" && re.test(uuid);
 }
-async function vlessOverWSHandler(request, userID, proxyIP) {
-  const webSocketPair = new WebSocketPair();
-  const [client, webSocket] = Object.values(webSocketPair);
-  webSocket.accept();
-  let address = "";
-  const log = (info, event) => {
-    console.log(`[${address}] ${info}`, event || "");
-  };
-  const earlyDataHeader = request.headers.get("sec-websocket-protocol") || "";
-  const readableWebSocketStream = makeReadableWebSocketStream(webSocket, earlyDataHeader, log);
-  const remoteSocketWrapper = { value: null };
-  let udpStreamWrite = null;
-  let isDns = false;
-  readableWebSocketStream.pipeTo(
-    new WritableStream({
-      async write(chunk) {
-        if (isDns && udpStreamWrite) {
-          return udpStreamWrite(chunk);
-        }
-        if (remoteSocketWrapper.value) {
-          const writer = remoteSocketWrapper.value.writable.getWriter();
-          await writer.write(chunk);
-          writer.releaseLock();
-          return;
-        }
-        const {
-          hasError,
-          message,
-          portRemote = 443,
-          addressRemote = "",
-          rawDataIndex,
-          vlessVersion = new Uint8Array([0, 0]),
-          isUDP
-        } = processVlessHeader(chunk, userID);
-        address = addressRemote;
-        if (hasError) {
-          throw new Error(message);
-        }
-        if (isUDP) {
-          if (portRemote === 53) {
-            isDns = true;
-          } else {
-            throw new Error("UDP proxy is only enabled for DNS (port 53)");
-          }
-        }
-        const vlessResponseHeader = new Uint8Array([vlessVersion[0], 0]);
-        const rawClientData = chunk.slice(rawDataIndex);
-        if (isDns) {
-          const { write } = await handleUDPOutBound(webSocket, vlessResponseHeader, log);
-          udpStreamWrite = write;
-          udpStreamWrite(rawClientData);
-          return;
-        }
-        handleTCPOutBound(
-          remoteSocketWrapper,
-          addressRemote,
-          portRemote,
-          rawClientData,
-          webSocket,
-          vlessResponseHeader,
-          log,
-          proxyIP
-        );
-      },
-      close() {
-        log("readableWebSocketStream is closed");
-      },
-      abort(reason) {
-        log("readableWebSocketStream aborted", JSON.stringify(reason));
-      }
-    })
-  ).catch((err) => {
-    log("readableWebSocketStream pipeTo error", err);
-  });
-  return new Response(null, { status: 101, webSocket: client });
-}
-async function handleTCPOutBound(remoteSocket, addressRemote, portRemote, rawClientData, webSocket, vlessResponseHeader, log, proxyIP) {
-  async function connectAndWrite(address, port) {
-    const tcpSocket2 = connect({ hostname: address, port });
-    remoteSocket.value = tcpSocket2;
-    log(`connected to ${address}:${port}`);
-    const writer = tcpSocket2.writable.getWriter();
-    await writer.write(rawClientData);
-    writer.releaseLock();
-    return tcpSocket2;
-  }
-  async function retry() {
-    const tcpSocket2 = await connectAndWrite(proxyIP || addressRemote, portRemote);
-    tcpSocket2.closed.catch((error) => log("retry tcpSocket closed error", error)).finally(() => safeCloseWebSocket(webSocket));
-    remoteSocketToWS(tcpSocket2, webSocket, vlessResponseHeader, null, log);
-  }
-  const tcpSocket = await connectAndWrite(addressRemote, portRemote);
-  remoteSocketToWS(tcpSocket, webSocket, vlessResponseHeader, retry, log);
-}
-function makeReadableWebSocketStream(webSocketServer, earlyDataHeader, log) {
-  let readableStreamCancel = false;
-  const stream = new ReadableStream({
-    start(controller) {
-      webSocketServer.addEventListener("message", (event) => {
-        if (readableStreamCancel) return;
-        controller.enqueue(event.data);
-      });
-      webSocketServer.addEventListener("close", () => {
-        safeCloseWebSocket(webSocketServer);
-        if (readableStreamCancel) return;
-        controller.close();
-      });
-      webSocketServer.addEventListener("error", (err) => {
-        log("webSocketServer error");
-        controller.error(err);
-      });
-      const { earlyData, error } = base64ToArrayBuffer(earlyDataHeader);
-      if (error) {
-        controller.error(error);
-      } else if (earlyData) {
-        controller.enqueue(earlyData);
-      }
-    },
-    cancel(reason) {
-      if (readableStreamCancel) return;
-      log(`readableStream was canceled, reason ${reason}`);
-      readableStreamCancel = true;
-      safeCloseWebSocket(webSocketServer);
+function safeCloseWebSocket(socket) {
+  try {
+    if (socket && (socket.readyState === WS_READY_STATE_OPEN || socket.readyState === WS_READY_STATE_CLOSING)) {
+      socket.close();
     }
-  });
-  return stream;
+  } catch {
+  }
 }
-function processVlessHeader(vlessBuffer, userID) {
-  if (vlessBuffer.byteLength < 24) {
-    return { hasError: true, message: "invalid data" };
+function stringifyUUID(arr, offset = 0) {
+  const byteToHex = [];
+  for (let i = 0; i < 256; ++i) {
+    byteToHex.push((i + 256).toString(16).slice(1));
   }
-  const version = new Uint8Array(vlessBuffer.slice(0, 1));
-  let isValidUser = false;
-  let isUDP = false;
-  const slicedUUID = stringify(new Uint8Array(vlessBuffer.slice(1, 17)));
-  isValidUser = slicedUUID === userID;
-  if (!isValidUser) {
-    return { hasError: true, message: "invalid user" };
+  return (byteToHex[arr[offset + 0]] + byteToHex[arr[offset + 1]] + byteToHex[arr[offset + 2]] + byteToHex[arr[offset + 3]] + "-" + byteToHex[arr[offset + 4]] + byteToHex[arr[offset + 5]] + "-" + byteToHex[arr[offset + 6]] + byteToHex[arr[offset + 7]] + "-" + byteToHex[arr[offset + 8]] + byteToHex[arr[offset + 9]] + "-" + byteToHex[arr[offset + 10]] + byteToHex[arr[offset + 11]] + byteToHex[arr[offset + 12]] + byteToHex[arr[offset + 13]] + byteToHex[arr[offset + 14]] + byteToHex[arr[offset + 15]]).toLowerCase();
+}
+function decodeEarlyData(header) {
+  if (!header) return null;
+  try {
+    const sanitized = header.replace(/-/g, "+").replace(/_/g, "/");
+    const binary = atob(sanitized);
+    const bytes = new Uint8Array(binary.length);
+    for (let i = 0; i < binary.length; i++) {
+      bytes[i] = binary.charCodeAt(i);
+    }
+    return bytes.buffer;
+  } catch {
+    return null;
   }
-  const optLength = new Uint8Array(vlessBuffer.slice(17, 18))[0];
-  const command = new Uint8Array(vlessBuffer.slice(18 + optLength, 18 + optLength + 1))[0];
-  if (command === 1) {
-    isUDP = false;
-  } else if (command === 2) {
-    isUDP = true;
+}
+function processVlessHeader(buffer, expectedUUID) {
+  if (!buffer || buffer.byteLength < 24) {
+    return { hasError: true, message: "VLESS buffer too short" };
+  }
+  const view = new DataView(buffer);
+  const version = new Uint8Array(buffer.slice(0, 1));
+  const rawUUIDBytes = new Uint8Array(buffer.slice(1, 17));
+  const clientUUID = stringifyUUID(rawUUIDBytes);
+  if (expectedUUID && clientUUID !== expectedUUID.toLowerCase()) {
+    return { hasError: true, message: `Invalid UUID: ${clientUUID}` };
+  }
+  const addonsLen = view.getUint8(17);
+  let cursor = 18 + addonsLen;
+  if (buffer.byteLength < cursor + 4) {
+    return { hasError: true, message: "Incomplete VLESS header" };
+  }
+  const command = view.getUint8(cursor);
+  cursor += 1;
+  const isUDP = command === 2;
+  if (command !== 1 && command !== 2) {
+    return { hasError: true, message: `Unsupported command: ${command}` };
+  }
+  const remotePort = view.getUint16(cursor);
+  cursor += 2;
+  const addressType = view.getUint8(cursor);
+  cursor += 1;
+  let remoteAddress = "";
+  if (addressType === 1) {
+    if (buffer.byteLength < cursor + 4) return { hasError: true, message: "Malformed IPv4" };
+    remoteAddress = new Uint8Array(buffer.slice(cursor, cursor + 4)).join(".");
+    cursor += 4;
+  } else if (addressType === 2) {
+    if (buffer.byteLength < cursor + 1) return { hasError: true, message: "Malformed domain" };
+    const domainLen = view.getUint8(cursor);
+    cursor += 1;
+    if (buffer.byteLength < cursor + domainLen) return { hasError: true, message: "Domain truncated" };
+    remoteAddress = new TextDecoder().decode(buffer.slice(cursor, cursor + domainLen));
+    cursor += domainLen;
+  } else if (addressType === 3) {
+    if (buffer.byteLength < cursor + 16) return { hasError: true, message: "Malformed IPv6" };
+    const parts = [];
+    for (let i = 0; i < 8; i++) {
+      parts.push(view.getUint16(cursor + i * 2).toString(16));
+    }
+    remoteAddress = parts.join(":");
+    cursor += 16;
   } else {
-    return { hasError: true, message: `command ${command} is not supported, only 01-tcp,02-udp` };
-  }
-  const portIndex = 18 + optLength + 1;
-  const portBuffer = vlessBuffer.slice(portIndex, portIndex + 2);
-  const portRemote = new DataView(portBuffer).getUint16(0);
-  let addressIndex = portIndex + 2;
-  const addressBuffer = new Uint8Array(vlessBuffer.slice(addressIndex, addressIndex + 1));
-  const addressType = addressBuffer[0];
-  let addressLength = 0;
-  let addressValueIndex = addressIndex + 1;
-  let addressValue = "";
-  switch (addressType) {
-    case 1:
-      addressLength = 4;
-      addressValue = new Uint8Array(
-        vlessBuffer.slice(addressValueIndex, addressValueIndex + addressLength)
-      ).join(".");
-      break;
-    case 2:
-      addressLength = new Uint8Array(vlessBuffer.slice(addressValueIndex, addressValueIndex + 1))[0];
-      addressValueIndex += 1;
-      addressValue = new TextDecoder().decode(
-        vlessBuffer.slice(addressValueIndex, addressValueIndex + addressLength)
-      );
-      break;
-    case 3: {
-      addressLength = 16;
-      const dataView = new DataView(
-        vlessBuffer.slice(addressValueIndex, addressValueIndex + addressLength)
-      );
-      const ipv6 = [];
-      for (let i = 0; i < 8; i++) {
-        ipv6.push(dataView.getUint16(i * 2).toString(16));
-      }
-      addressValue = ipv6.join(":");
-      break;
-    }
-    default:
-      return { hasError: true, message: `invalid addressType: ${addressType}` };
-  }
-  if (!addressValue) {
-    return { hasError: true, message: `addressValue is empty, addressType is ${addressType}` };
+    return { hasError: true, message: `Invalid address type: ${addressType}` };
   }
   return {
     hasError: false,
-    addressRemote: addressValue,
-    addressType,
-    portRemote,
-    rawDataIndex: addressValueIndex + addressLength,
-    vlessVersion: version,
-    isUDP
+    version,
+    isUDP,
+    remoteAddress,
+    remotePort,
+    payloadIndex: cursor
   };
 }
-async function remoteSocketToWS(remoteSocket, webSocket, vlessResponseHeader, retry, log) {
-  let hasIncomingData = false;
-  let header = vlessResponseHeader;
-  await remoteSocket.readable.pipeTo(
-    new WritableStream({
-      async write(chunk) {
-        hasIncomingData = true;
-        if (webSocket.readyState !== WS_READY_STATE_OPEN) {
-          throw new Error("webSocket is not open");
+async function vlessOverWSHandler(request, expectedUUID, proxyIP) {
+  const [client, server] = Object.values(new WebSocketPair());
+  server.accept();
+  const earlyDataHeader = request.headers.get("sec-websocket-protocol") || "";
+  const earlyData = decodeEarlyData(earlyDataHeader);
+  let remoteSocket = null;
+  let isDnsQuery = false;
+  let headerParsed = false;
+  let remoteAddress = "";
+  let remotePort = 443;
+  let vlessVersion = new Uint8Array([0, 0]);
+  const inboundStream = new ReadableStream({
+    start(controller) {
+      if (earlyData) {
+        controller.enqueue(earlyData);
+      }
+      server.addEventListener("message", (event) => {
+        controller.enqueue(event.data);
+      });
+      server.addEventListener("close", () => {
+        safeCloseWebSocket(server);
+        controller.close();
+      });
+      server.addEventListener("error", (err) => {
+        console.error("Server WS Error:", err);
+        controller.error(err);
+      });
+    },
+    cancel() {
+      safeCloseWebSocket(server);
+      if (remoteSocket) {
+        try {
+          remoteSocket.close();
+        } catch {
         }
-        if (header) {
-          webSocket.send(await new Blob([header, chunk]).arrayBuffer());
-          header = null;
+      }
+    }
+  });
+  (async () => {
+    try {
+      const reader = inboundStream.getReader();
+      while (true) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        if (!value) continue;
+        if (!headerParsed) {
+          const parsed = processVlessHeader(value, expectedUUID);
+          if (parsed.hasError) {
+            console.error("VLESS Header Error:", parsed.message);
+            safeCloseWebSocket(server);
+            return;
+          }
+          headerParsed = true;
+          vlessVersion = parsed.version;
+          remoteAddress = parsed.remoteAddress;
+          remotePort = parsed.remotePort;
+          const initialPayload = value.slice(parsed.payloadIndex);
+          if (parsed.isUDP) {
+            if (remotePort === 53) {
+              isDnsQuery = true;
+              handleUdpDns(server, initialPayload, vlessVersion);
+            } else {
+              console.warn(`Non-DNS UDP requested: ${remoteAddress}:${remotePort}`);
+              safeCloseWebSocket(server);
+              return;
+            }
+            continue;
+          }
+          const success = await establishTcpProxy(
+            server,
+            remoteAddress,
+            remotePort,
+            initialPayload,
+            vlessVersion,
+            proxyIP,
+            (sock) => {
+              remoteSocket = sock;
+            }
+          );
+          if (!success) {
+            safeCloseWebSocket(server);
+            return;
+          }
         } else {
-          webSocket.send(chunk);
-        }
-      },
-      close() {
-        log(`remoteConnection readable closed, hasIncomingData=${hasIncomingData}`);
-      },
-      abort(reason) {
-        console.error("remoteConnection readable abort", reason);
-      }
-    })
-  ).catch((error) => {
-    console.error("remoteSocketToWS error", error.stack || error);
-    safeCloseWebSocket(webSocket);
-  });
-  if (hasIncomingData === false && retry) {
-    log("retry");
-    retry();
-  }
-}
-function base64ToArrayBuffer(base64Str) {
-  if (!base64Str) return { earlyData: void 0, error: null };
-  try {
-    base64Str = base64Str.replace(/-/g, "+").replace(/_/g, "/");
-    const decode = atob(base64Str);
-    const arrayBuffer = Uint8Array.from(decode, (c) => c.charCodeAt(0));
-    return { earlyData: arrayBuffer.buffer, error: null };
-  } catch (error) {
-    return { earlyData: void 0, error };
-  }
-}
-var WS_READY_STATE_OPEN = 1;
-var WS_READY_STATE_CLOSING = 2;
-function safeCloseWebSocket(socket) {
-  try {
-    if (socket.readyState === WS_READY_STATE_OPEN || socket.readyState === WS_READY_STATE_CLOSING) {
-      socket.close();
-    }
-  } catch (error) {
-    console.error("safeCloseWebSocket error", error);
-  }
-}
-var byteToHex = [];
-for (let i = 0; i < 256; ++i) {
-  byteToHex.push((i + 256).toString(16).slice(1));
-}
-function unsafeStringify(arr, offset = 0) {
-  return (byteToHex[arr[offset + 0]] + byteToHex[arr[offset + 1]] + byteToHex[arr[offset + 2]] + byteToHex[arr[offset + 3]] + "-" + byteToHex[arr[offset + 4]] + byteToHex[arr[offset + 5]] + "-" + byteToHex[arr[offset + 6]] + byteToHex[arr[offset + 7]] + "-" + byteToHex[arr[offset + 8]] + byteToHex[arr[offset + 9]] + "-" + byteToHex[arr[offset + 10]] + byteToHex[arr[offset + 11]] + byteToHex[arr[offset + 12]] + byteToHex[arr[offset + 13]] + byteToHex[arr[offset + 14]] + byteToHex[arr[offset + 15]]).toLowerCase();
-}
-function stringify(arr, offset = 0) {
-  const uuid = unsafeStringify(arr, offset);
-  if (!isValidUUID(uuid)) {
-    throw TypeError("Stringified UUID is invalid");
-  }
-  return uuid;
-}
-async function handleUDPOutBound(webSocket, vlessResponseHeader, log) {
-  let isVlessHeaderSent = false;
-  const transformStream = new TransformStream({
-    transform(chunk, controller) {
-      for (let index = 0; index < chunk.byteLength; ) {
-        const lengthBuffer = chunk.slice(index, index + 2);
-        const udpPacketLength = new DataView(lengthBuffer).getUint16(0);
-        const udpData = new Uint8Array(chunk.slice(index + 2, index + 2 + udpPacketLength));
-        index = index + 2 + udpPacketLength;
-        controller.enqueue(udpData);
-      }
-    }
-  });
-  transformStream.readable.pipeTo(
-    new WritableStream({
-      async write(chunk) {
-        const resp = await fetch("https://1.1.1.1/dns-query", {
-          method: "POST",
-          headers: { "content-type": "application/dns-message" },
-          body: chunk
-        });
-        const dnsQueryResult = await resp.arrayBuffer();
-        const udpSize = dnsQueryResult.byteLength;
-        const udpSizeBuffer = new Uint8Array([udpSize >> 8 & 255, udpSize & 255]);
-        if (webSocket.readyState === WS_READY_STATE_OPEN) {
-          log(`DoH success, length ${udpSize}`);
-          if (isVlessHeaderSent) {
-            webSocket.send(await new Blob([udpSizeBuffer, dnsQueryResult]).arrayBuffer());
-          } else {
-            webSocket.send(
-              await new Blob([vlessResponseHeader, udpSizeBuffer, dnsQueryResult]).arrayBuffer()
-            );
-            isVlessHeaderSent = true;
+          if (isDnsQuery) {
+            handleUdpDns(server, value, vlessVersion);
+          } else if (remoteSocket && remoteSocket.writable) {
+            const writer = remoteSocket.writable.getWriter();
+            await writer.write(value);
+            writer.releaseLock();
           }
         }
       }
-    })
-  ).catch((error) => log("dns udp error", error));
-  const writer = transformStream.writable.getWriter();
-  return {
-    write(chunk) {
-      writer.write(chunk);
+    } catch (err) {
+      console.error("Proxy loop exception:", err);
+    } finally {
+      safeCloseWebSocket(server);
+      if (remoteSocket) {
+        try {
+          remoteSocket.close();
+        } catch {
+        }
+      }
     }
-  };
+  })();
+  const responseHeaders = new Headers();
+  if (earlyDataHeader) {
+    responseHeaders.set("Sec-WebSocket-Protocol", earlyDataHeader);
+  }
+  return new Response(null, {
+    status: 101,
+    webSocket: client,
+    headers: responseHeaders
+  });
+}
+async function establishTcpProxy(server, targetHost, targetPort, initialPayload, version, proxyIP, onSocket) {
+  async function dial(hostname, port) {
+    const socket2 = connect({ hostname, port });
+    await socket2.opened;
+    return socket2;
+  }
+  let socket = null;
+  try {
+    socket = await dial(targetHost, targetPort);
+  } catch (directErr) {
+    console.warn(`Direct connection failed to ${targetHost}:${targetPort}, checking ProxyIP...`, directErr);
+    if (proxyIP) {
+      try {
+        socket = await dial(proxyIP, targetPort);
+      } catch (proxyErr) {
+        console.error(`ProxyIP fallback failed to ${proxyIP}:${targetPort}:`, proxyErr);
+        return false;
+      }
+    } else {
+      return false;
+    }
+  }
+  onSocket(socket);
+  if (initialPayload && initialPayload.byteLength > 0) {
+    const writer = socket.writable.getWriter();
+    await writer.write(initialPayload);
+    writer.releaseLock();
+  }
+  pipeSocketToWs(socket, server, version);
+  return true;
+}
+async function pipeSocketToWs(socket, server, version) {
+  let isFirstPacket = true;
+  const vlessResponseHeader = new Uint8Array([version[0] || 0, 0]);
+  try {
+    const reader = socket.readable.getReader();
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      if (server.readyState !== WS_READY_STATE_OPEN) break;
+      if (isFirstPacket) {
+        isFirstPacket = false;
+        const combined = new Uint8Array(vlessResponseHeader.length + value.byteLength);
+        combined.set(vlessResponseHeader, 0);
+        combined.set(new Uint8Array(value), vlessResponseHeader.length);
+        server.send(combined.buffer);
+      } else {
+        server.send(value);
+      }
+    }
+  } catch (err) {
+    console.error("pipeSocketToWs exception:", err);
+  } finally {
+    safeCloseWebSocket(server);
+  }
+}
+async function handleUdpDns(server, rawChunk, version) {
+  try {
+    let index = 0;
+    while (index < rawChunk.byteLength) {
+      if (index + 2 > rawChunk.byteLength) break;
+      const lengthView = new DataView(rawChunk.slice(index, index + 2));
+      const packetLen = lengthView.getUint16(0);
+      index += 2;
+      if (index + packetLen > rawChunk.byteLength) break;
+      const dnsQuery = rawChunk.slice(index, index + packetLen);
+      index += packetLen;
+      const dohRes = await fetch("https://1.1.1.1/dns-query", {
+        method: "POST",
+        headers: {
+          "content-type": "application/dns-message"
+        },
+        body: dnsQuery
+      });
+      if (!dohRes.ok) continue;
+      const dnsAnswer = await dohRes.arrayBuffer();
+      const ansLen = dnsAnswer.byteLength;
+      const ansLenBuf = new Uint8Array([ansLen >> 8 & 255, ansLen & 255]);
+      const vlessResponseHeader = new Uint8Array([version[0] || 0, 0]);
+      const combined = new Uint8Array(vlessResponseHeader.length + ansLenBuf.length + ansLen);
+      combined.set(vlessResponseHeader, 0);
+      combined.set(ansLenBuf, vlessResponseHeader.length);
+      combined.set(new Uint8Array(dnsAnswer), vlessResponseHeader.length + ansLenBuf.length);
+      if (server.readyState === WS_READY_STATE_OPEN) {
+        server.send(combined.buffer);
+      }
+    }
+  } catch (e) {
+    console.error("handleUdpDns error:", e);
+  }
 }
 
 // src/nodes.js
@@ -333,6 +315,15 @@ var DEFAULT_PREFERRED = [
 ];
 var TLS_PORTS = [443, 8443, 2053, 2083, 2087, 2096];
 var DEFAULT_WS_PATH = "/?ed=2560";
+function toBase64(str) {
+  if (typeof btoa === "function") {
+    return btoa(unescape(encodeURIComponent(str)));
+  }
+  if (typeof globalThis.Buffer !== "undefined") {
+    return globalThis.Buffer.from(str).toString("base64");
+  }
+  return "";
+}
 function normalizeWsPath(p) {
   if (!p) return DEFAULT_WS_PATH;
   let path = p.startsWith("/") ? p : `/${p}`;
@@ -364,6 +355,71 @@ function vlessLink({ uuid, address, port, host, name, wsPath }) {
   });
   return `vless://${uuid}@${address}:${port}?${params.toString()}#${encodeURIComponent(name)}`;
 }
+function vmessLink({ uuid, address, port, host, name, wsPath }) {
+  const vmessConfig = {
+    v: "2",
+    ps: name,
+    add: address,
+    port: String(port),
+    id: uuid,
+    aid: "0",
+    scy: "auto",
+    net: "ws",
+    type: "none",
+    host,
+    path: wsPath || DEFAULT_WS_PATH,
+    tls: "tls",
+    sni: host,
+    alpn: "h2,http/1.1",
+    fp: "chrome"
+  };
+  const jsonStr = JSON.stringify(vmessConfig);
+  const base64 = toBase64(jsonStr);
+  return `vmess://${base64}`;
+}
+function trojanLink({ password, address, port, host, name, wsPath }) {
+  const params = new URLSearchParams({
+    security: "tls",
+    sni: host,
+    alpn: "h2,http/1.1",
+    type: "ws",
+    host,
+    path: wsPath || DEFAULT_WS_PATH
+  });
+  return `trojan://${encodeURIComponent(password)}@${address}:${port}?${params.toString()}#${encodeURIComponent(name)}`;
+}
+function shadowsocksLink({ password, address, port, host, name, wsPath }) {
+  const method = "chacha20-ietf-poly1305";
+  const userInfo = `${method}:${password}`;
+  const base64User = toBase64(userInfo);
+  const pluginStr = `v2ray-plugin;tls;host=${host};path=${wsPath || DEFAULT_WS_PATH}`;
+  const pluginParam = encodeURIComponent(pluginStr);
+  return `ss://${base64User}@${address}:${port}/?plugin=${pluginParam}#${encodeURIComponent(name)}`;
+}
+function socksLink({ uuid, password, address, port, host, name }) {
+  const user = encodeURIComponent(uuid);
+  const pass = encodeURIComponent(password);
+  return `socks5://${user}:${pass}@${address}:${port}#${encodeURIComponent(name)}`;
+}
+function httpLink({ uuid, password, address, port, host, name }) {
+  const user = encodeURIComponent(uuid);
+  const pass = encodeURIComponent(password);
+  return `https://${user}:${pass}@${address}:${port}#${encodeURIComponent(name)}`;
+}
+function wireguardLink({ address, port, name, publicKey, privateKey, clientIp }) {
+  const pub = publicKey || "bmXOC+F1FxEMF9dyiK2H5/1SUtzH0JuVo51h2wMbgyo=";
+  const priv = privateKey || "aGVsby13b3JsZC1wcml2YXRlLWtleS1kZW1vCg==";
+  const ip = clientIp || "172.16.0.2/32";
+  return `wireguard://${priv}@${address}:${port}?publickey=${encodeURIComponent(pub)}&address=${encodeURIComponent(ip)}#${encodeURIComponent(name)}`;
+}
+function hysteria2Link({ password, address, port, host, name }) {
+  const params = new URLSearchParams({
+    sni: host,
+    insecure: "1",
+    alpn: "h3"
+  });
+  return `hy2://${encodeURIComponent(password)}@${address}:${port}?${params.toString()}#${encodeURIComponent(name)}`;
+}
 function tuicLink({ uuid, password, address, port, host, name }) {
   const params = new URLSearchParams({
     congestion_control: "bbr",
@@ -382,53 +438,152 @@ function buildNodes(cfg) {
   const preferred = parsePreferred(cfg.preferred);
   const wsPath = normalizeWsPath(cfg.wsPath);
   const vless = [];
+  const vmess = [];
+  const trojan = [];
+  const shadowsocks = [];
+  const socks = [];
+  const http = [];
+  const wireguard = [];
+  const hysteria2 = [];
+  const tuic = [];
   for (let i = 0; i < count; i++) {
     const p = preferred[i % preferred.length];
     const port = p.port || (i < 2 ? 443 : TLS_PORTS[i % TLS_PORTS.length]);
     const isBest = i < 2 || p.tag === "best" || p.note.includes("\u6700\u4F73\u63A8\u8350");
     const prefix = isBest ? "\u5317\u6781\u72D0-\u2B50\u63A8\u8350" : "\u5317\u6781\u72D0";
-    const name = `${prefix}-VLESS-${String(i + 1).padStart(2, "0")}-${p.note}`;
+    const indexStr = String(i + 1).padStart(2, "0");
+    const vlessName = `${prefix}-VLESS-${indexStr}-${p.note}`;
     vless.push({
       type: "vless",
-      name,
+      name: vlessName,
       address: p.addr,
       port,
       isBest,
-      link: vlessLink({ uuid, address: p.addr, port, host, name, wsPath })
+      link: vlessLink({ uuid, address: p.addr, port, host, name: vlessName, wsPath })
     });
-  }
-  const tuic = [];
-  for (let i = 0; i < count; i++) {
-    const p = preferred[i % preferred.length];
-    const port = p.port || (i < 2 ? 443 : TLS_PORTS[i % TLS_PORTS.length]);
-    const isBest = i === 0;
-    const name = `\u5317\u6781\u72D0-TUIC-${String(i + 1).padStart(2, "0")}-${p.note}`;
+    const vmessName = `${prefix}-VMess-${indexStr}-${p.note}`;
+    vmess.push({
+      type: "vmess",
+      name: vmessName,
+      address: p.addr,
+      port,
+      isBest,
+      link: vmessLink({ uuid, address: p.addr, port, host, name: vmessName, wsPath })
+    });
+    const trojanName = `${prefix}-Trojan-${indexStr}-${p.note}`;
+    trojan.push({
+      type: "trojan",
+      name: trojanName,
+      address: p.addr,
+      port,
+      isBest,
+      link: trojanLink({ password, address: p.addr, port, host, name: trojanName, wsPath })
+    });
+    const ssName = `${prefix}-SS-${indexStr}-${p.note}`;
+    shadowsocks.push({
+      type: "shadowsocks",
+      name: ssName,
+      address: p.addr,
+      port,
+      isBest,
+      link: shadowsocksLink({ password, address: p.addr, port, host, name: ssName, wsPath })
+    });
+    const socksName = `${prefix}-SOCKS5-${indexStr}-${p.note}`;
+    socks.push({
+      type: "socks",
+      name: socksName,
+      address: p.addr,
+      port,
+      isBest,
+      link: socksLink({ uuid, password, address: p.addr, port, host, name: socksName })
+    });
+    const httpName = `${prefix}-HTTP-${indexStr}-${p.note}`;
+    http.push({
+      type: "http",
+      name: httpName,
+      address: p.addr,
+      port,
+      isBest,
+      link: httpLink({ uuid, password, address: p.addr, port, host, name: httpName })
+    });
+    const wgName = `${prefix}-Wireguard-${indexStr}-${p.note}`;
+    wireguard.push({
+      type: "wireguard",
+      name: wgName,
+      address: p.addr === "104.16.0.0" ? "162.159.192.1" : p.addr,
+      port: 2408,
+      isBest,
+      link: wireguardLink({ address: p.addr === "104.16.0.0" ? "162.159.192.1" : p.addr, port: 2408, name: wgName })
+    });
+    const hy2Name = `${prefix}-Hysteria2-${indexStr}-${p.note}`;
+    hysteria2.push({
+      type: "hysteria2",
+      name: hy2Name,
+      address: p.addr,
+      port: 8443,
+      isBest,
+      link: hysteria2Link({ password, address: p.addr, port: 8443, host, name: hy2Name })
+    });
+    const tuicName = `${prefix}-TUIC-${indexStr}-${p.note}`;
     tuic.push({
       type: "tuic",
-      name,
+      name: tuicName,
       address: p.addr,
       port,
       isBest,
-      link: tuicLink({ uuid, password, address: p.addr, port, host, name })
+      link: tuicLink({ uuid, password, address: p.addr, port, host, name: tuicName })
     });
   }
-  return { vless, tuic };
+  return {
+    vless,
+    vmess,
+    trojan,
+    shadowsocks,
+    socks,
+    http,
+    wireguard,
+    hysteria2,
+    tuic,
+    items: [...vless, ...vmess, ...trojan, ...shadowsocks, ...socks, ...http, ...wireguard, ...hysteria2]
+  };
 }
 function buildSingboxOutbounds(cfg) {
-  const { vless, tuic } = buildNodes({ ...cfg, count: 5 });
+  const nodes = buildNodes(cfg);
   const outbounds = [];
-  for (const n of vless) {
+  for (const n of nodes.vless) {
     outbounds.push({
       type: "vless",
       tag: n.name,
       server: n.address,
       server_port: n.port,
       uuid: cfg.uuid,
+      flow: "",
       tls: {
         enabled: true,
         server_name: cfg.host,
-        insecure: false,
         utls: { enabled: true, fingerprint: "chrome" }
+      },
+      transport: {
+        type: "ws",
+        path: normalizeWsPath(cfg.wsPath),
+        headers: { Host: cfg.host },
+        max_early_data: 2560,
+        early_data_header_name: "Sec-WebSocket-Protocol"
+      }
+    });
+  }
+  for (const n of nodes.vmess) {
+    outbounds.push({
+      type: "vmess",
+      tag: n.name,
+      server: n.address,
+      server_port: n.port,
+      uuid: cfg.uuid,
+      security: "auto",
+      alter_id: 0,
+      tls: {
+        enabled: true,
+        server_name: cfg.host
       },
       transport: {
         type: "ws",
@@ -437,93 +592,200 @@ function buildSingboxOutbounds(cfg) {
       }
     });
   }
-  for (const n of tuic) {
+  for (const n of nodes.trojan) {
     outbounds.push({
-      type: "tuic",
+      type: "trojan",
       tag: n.name,
       server: n.address,
       server_port: n.port,
-      uuid: cfg.uuid,
       password: cfg.password || cfg.uuid,
-      congestion_controller: "bbr",
-      udp_relay_mode: "native",
+      tls: {
+        enabled: true,
+        server_name: cfg.host
+      },
+      transport: {
+        type: "ws",
+        path: normalizeWsPath(cfg.wsPath),
+        headers: { Host: cfg.host }
+      }
+    });
+  }
+  for (const n of nodes.wireguard) {
+    outbounds.push({
+      type: "wireguard",
+      tag: n.name,
+      server: n.address,
+      server_port: n.port,
+      system_interface: false,
+      interface_name: "wg0",
+      local_address: ["172.16.0.2/32", "2606:4700:110:8757:68b8:dfc4:405a:cb01/128"],
+      private_key: "<YOUR_WARP_PRIVATE_KEY>",
+      peer_public_key: "bmXOC+F1FxEMF9dyiK2H5/1SUtzH0JuVo51h2wMbgyo="
+    });
+  }
+  for (const n of nodes.hysteria2) {
+    outbounds.push({
+      type: "hysteria2",
+      tag: n.name,
+      server: n.address,
+      server_port: n.port,
+      password: cfg.password || cfg.uuid,
       tls: {
         enabled: true,
         server_name: cfg.host,
-        insecure: true,
-        alpn: ["h3"]
+        insecure: true
       }
     });
   }
   return JSON.stringify(outbounds, null, 2);
 }
 function buildClashMetaProxies(cfg) {
-  const { vless } = buildNodes({ ...cfg, count: 5 });
-  const lines = ["proxies:"];
-  for (const n of vless) {
-    lines.push(`  - name: "${n.name}"`);
-    lines.push(`    type: vless`);
-    lines.push(`    server: ${n.address}`);
-    lines.push(`    port: ${n.port}`);
-    lines.push(`    uuid: ${cfg.uuid}`);
-    lines.push(`    udp: true`);
-    lines.push(`    tls: true`);
-    lines.push(`    servername: ${cfg.host}`);
-    lines.push(`    client-fingerprint: chrome`);
-    lines.push(`    network: ws`);
-    lines.push(`    ws-opts:`);
-    lines.push(`      path: "${normalizeWsPath(cfg.wsPath)}"`);
-    lines.push(`      headers:`);
-    lines.push(`        Host: ${cfg.host}`);
+  const nodes = buildNodes(cfg);
+  const proxies = [];
+  for (const n of nodes.vless) {
+    proxies.push({
+      name: n.name,
+      type: "vless",
+      server: n.address,
+      port: n.port,
+      uuid: cfg.uuid,
+      cipher: "auto",
+      tls: true,
+      "client-fingerprint": "chrome",
+      servername: cfg.host,
+      network: "ws",
+      "ws-opts": {
+        path: normalizeWsPath(cfg.wsPath),
+        headers: { Host: cfg.host },
+        "max-early-data": 2560,
+        "early-data-header-name": "Sec-WebSocket-Protocol"
+      },
+      udp: true
+    });
   }
-  return lines.join("\n");
-}
-function b64encode(str) {
-  const bytes = new TextEncoder().encode(str);
-  let bin = "";
-  bytes.forEach((b) => {
-    bin += String.fromCharCode(b);
-  });
-  return btoa(bin);
-}
-function buildSubscription(cfg, kind = "vless") {
-  const { vless, tuic } = buildNodes(cfg);
-  let list = [];
-  if (kind === "vless") list = vless;
-  else if (kind === "tuic") list = tuic;
-  else list = [...vless, ...tuic];
-  const text = list.map((n) => n.link).join("\n");
-  return b64encode(text);
-}
-function nodeTemplates({ uuid, host, password, wsPath }) {
-  const pw = password || uuid;
-  const path = normalizeWsPath(wsPath);
-  return [
-    {
-      id: "vless-ws-tls-best",
-      title: "\u2B50 VLESS + WS + TLS\uFF08\u6700\u4F73\u63A8\u8350\xB7CF\u5B98\u65B9Anycast\uFF09",
-      desc: "\u4F7F\u7528 Cloudflare \u5B98\u65B9 Anycast \u8282\u70B9 104.16.0.0 \u4F5C\u4E3A\u8FDE\u63A5\u5730\u5740\uFF0C\u5168\u7F51\u5EF6\u8FDF\u6700\u4F4E\u3001\u963B\u65AD\u7387\u6700\u4F4E\u3002",
-      example: vlessLink({ uuid, address: "104.16.0.0", port: 443, host, name: "\u5317\u6781\u72D0-\u2B50\u6700\u4F73\u63A8\u8350-Anycast", wsPath: path })
-    },
-    {
-      id: "vless-ws-tls",
-      title: "VLESS + WS + TLS\uFF08\u76F4\u8FDE\u539F\u751F\u57DF\u540D\uFF09",
-      desc: "Cloudflare \u8FB9\u7F18\u76F4\u63A5\u53EF\u7528\u7684\u6807\u51C6\u8282\u70B9\u3002\u76F4\u63A5\u8FDE\u63A5\u4F60\u7684\u90E8\u7F72\u57DF\u540D\uFF08\u9002\u5408\u56FD\u5916\u6216\u5DF2\u914D\u7F6E\u6297\u963B\u65AD\u81EA\u5B9A\u4E49\u57DF\u540D\uFF09\u3002",
-      example: vlessLink({ uuid, address: host, port: 443, host, name: "\u5317\u6781\u72D0-\u76F4\u8FDE\u57DF\u540D", wsPath: path })
-    },
-    {
-      id: "vless-ws-tls-warp",
-      title: "\u26A1 VLESS + WS + TLS\uFF08WARP\u4F18\u9009\u901A\u9053\uFF09",
-      desc: "\u4F7F\u7528 162.159.192.1 \u4F18\u9009\u7AEF\u70B9\uFF0C\u9002\u5408\u665A\u9AD8\u5CF0\u9AD8\u963B\u65AD\u573A\u666F\u5FEB\u901F\u6062\u590D\u3002",
-      example: vlessLink({ uuid, address: "162.159.192.1", port: 443, host, name: "\u5317\u6781\u72D0-WARP\u4F18\u9009", wsPath: path })
-    },
-    {
-      id: "tuic-v5",
-      title: "TUIC v5\uFF08\u8F85\u52A9\u534F\u8BAE\uFF0C\u9700QUIC\u540E\u7AEF\uFF09",
-      desc: "\u9700\u8981\u652F\u6301 QUIC \u7684\u540E\u7AEF\uFF08CF Workers \u4E0D\u652F\u6301 QUIC \u5165\u7AD9\uFF09\u3002\u5BA2\u6237\u7AEF\u63A8\u8350 sing-box / v2rayN(\u9700 sing-box \u5185\u6838)\u3002",
-      example: tuicLink({ uuid, password: pw, address: host, port: 443, host, name: "\u5317\u6781\u72D0-\u81EA\u5B9A\u4E49TUIC" })
+  for (const n of nodes.vmess) {
+    proxies.push({
+      name: n.name,
+      type: "vmess",
+      server: n.address,
+      port: n.port,
+      uuid: cfg.uuid,
+      alterId: 0,
+      cipher: "auto",
+      tls: true,
+      servername: cfg.host,
+      network: "ws",
+      "ws-opts": {
+        path: normalizeWsPath(cfg.wsPath),
+        headers: { Host: cfg.host }
+      },
+      udp: true
+    });
+  }
+  for (const n of nodes.trojan) {
+    proxies.push({
+      name: n.name,
+      type: "trojan",
+      server: n.address,
+      port: n.port,
+      password: cfg.password || cfg.uuid,
+      sni: cfg.host,
+      network: "ws",
+      "ws-opts": {
+        path: normalizeWsPath(cfg.wsPath),
+        headers: { Host: cfg.host }
+      },
+      udp: true
+    });
+  }
+  for (const n of nodes.hysteria2) {
+    proxies.push({
+      name: n.name,
+      type: "hysteria2",
+      server: n.address,
+      port: n.port,
+      password: cfg.password || cfg.uuid,
+      sni: cfg.host,
+      "skip-cert-verify": true,
+      alpn: ["h3"]
+    });
+  }
+  const yamlLines = ["proxies:"];
+  for (const p of proxies) {
+    yamlLines.push(`  - name: "${p.name}"`);
+    yamlLines.push(`    type: ${p.type}`);
+    yamlLines.push(`    server: ${p.server}`);
+    yamlLines.push(`    port: ${p.port}`);
+    if (p.uuid) yamlLines.push(`    uuid: ${p.uuid}`);
+    if (p.password) yamlLines.push(`    password: "${p.password}"`);
+    if (p.alterId !== void 0) yamlLines.push(`    alterId: ${p.alterId}`);
+    if (p.cipher) yamlLines.push(`    cipher: ${p.cipher}`);
+    if (p.tls) yamlLines.push(`    tls: true`);
+    if (p.servername) yamlLines.push(`    servername: ${p.servername}`);
+    if (p.sni) yamlLines.push(`    sni: ${p.sni}`);
+    if (p["client-fingerprint"]) yamlLines.push(`    client-fingerprint: ${p["client-fingerprint"]}`);
+    if (p.network) yamlLines.push(`    network: ${p.network}`);
+    if (p["skip-cert-verify"]) yamlLines.push(`    skip-cert-verify: true`);
+    if (p["ws-opts"]) {
+      yamlLines.push(`    ws-opts:`);
+      yamlLines.push(`      path: "${p["ws-opts"].path}"`);
+      yamlLines.push(`      headers:`);
+      yamlLines.push(`        Host: ${p["ws-opts"].headers.Host}`);
     }
-  ];
+    if (p.udp) yamlLines.push(`    udp: true`);
+  }
+  return yamlLines.join("\n");
+}
+function buildSubscription(cfg, type = "all") {
+  const nodes = buildNodes(cfg);
+  let targetNodes = [];
+  const t = (type || "all").toLowerCase();
+  switch (t) {
+    case "vless":
+      targetNodes = nodes.vless;
+      break;
+    case "vmess":
+      targetNodes = nodes.vmess;
+      break;
+    case "trojan":
+      targetNodes = nodes.trojan;
+      break;
+    case "ss":
+    case "shadowsocks":
+      targetNodes = nodes.shadowsocks;
+      break;
+    case "socks":
+      targetNodes = nodes.socks;
+      break;
+    case "http":
+    case "https":
+      targetNodes = nodes.http;
+      break;
+    case "wireguard":
+    case "warp":
+      targetNodes = nodes.wireguard;
+      break;
+    case "hysteria2":
+    case "hy2":
+      targetNodes = nodes.hysteria2;
+      break;
+    case "tuic":
+      targetNodes = nodes.tuic;
+      break;
+    case "all":
+    default:
+      targetNodes = [
+        ...nodes.vless,
+        ...nodes.vmess,
+        ...nodes.trojan,
+        ...nodes.shadowsocks,
+        ...nodes.wireguard,
+        ...nodes.hysteria2
+      ];
+      break;
+  }
+  const plain = targetNodes.map((n) => n.link).join("\n");
+  return toBase64(plain);
 }
 
 // src/auth.js
@@ -622,347 +884,459 @@ async function isAuthed(request, env) {
 }
 
 // src/html.js
-var STYLE = `
-:root{--bg:#0a0f1f;--bg2:#0e1733;--card:rgba(255,255,255,.06);--line:rgba(255,255,255,.12);
---txt:#eaf2ff;--muted:#9fb3d1;--accent:#5ad1ff;--accent2:#8a7bff;--ok:#36d399;--warn:#fbbd23;--err:#f87272;}
-*{box-sizing:border-box}
-body{margin:0;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,"PingFang SC","Microsoft YaHei",sans-serif;
-color:var(--txt);background:radial-gradient(1200px 600px at 20% -10%,#13235a 0,transparent 60%),
-radial-gradient(1000px 500px at 90% 0,#1b2e6e 0,transparent 55%),linear-gradient(180deg,var(--bg),var(--bg2));min-height:100vh}
-a{color:var(--accent)}
-.aurora{position:fixed;inset:0;pointer-events:none;background:
-linear-gradient(120deg,transparent 30%,rgba(90,209,255,.08) 50%,transparent 70%),
-linear-gradient(60deg,transparent 40%,rgba(138,123,255,.08) 55%,transparent 75%);filter:blur(20px)}
-.wrap{position:relative;max-width:1080px;margin:0 auto;padding:24px}
-.brand{display:flex;align-items:center;gap:14px}
-.logo{width:52px;height:52px;border-radius:16px;background:linear-gradient(135deg,var(--accent),var(--accent2));
-display:flex;align-items:center;justify-content:center;font-size:28px;box-shadow:0 8px 30px rgba(90,209,255,.35)}
-h1{font-size:30px;margin:0;letter-spacing:2px}
-.sub{color:var(--muted);margin-top:4px}
-.card{background:var(--card);border:1px solid var(--line);border-radius:18px;padding:20px;backdrop-filter:blur(8px);margin-top:18px}
-.row{display:flex;gap:12px;flex-wrap:wrap}
-label{display:block;font-size:13px;color:var(--muted);margin:10px 0 6px}
-input,select,textarea{width:100%;padding:12px 14px;border-radius:12px;border:1px solid var(--line);
-background:rgba(0,0,0,.25);color:var(--txt);font-size:14px;outline:none}
-input:focus,select:focus,textarea:focus{border-color:var(--accent)}
-button,.btn{cursor:pointer;border:none;border-radius:12px;padding:12px 18px;font-size:14px;font-weight:600;
-background:linear-gradient(135deg,var(--accent),var(--accent2));color:#05122b;transition:.15s}
-button:hover,.btn:hover{transform:translateY(-1px);filter:brightness(1.05)}
-.btn.ghost{background:transparent;border:1px solid var(--line);color:var(--txt)}
-.btn.sm{padding:7px 12px;font-size:12px}
-.muted{color:var(--muted)}
-.center{display:flex;align-items:center;justify-content:center;min-height:100vh}
-.login-box{width:380px;max-width:92vw}
-.banner{font-size:15px;color:var(--accent);letter-spacing:6px;text-align:center;margin:6px 0 2px}
-.tabs{display:flex;gap:8px;flex-wrap:wrap;margin:6px 0 0}
-.tab{padding:9px 14px;border-radius:10px;border:1px solid var(--line);cursor:pointer;font-size:13px;color:var(--muted)}
-.tab.active{background:rgba(90,209,255,.15);color:var(--txt);border-color:var(--accent)}
-.pane{display:none;margin-top:14px}
-.pane.active{display:block}
-.node{border:1px solid var(--line);border-radius:12px;padding:12px;margin-top:10px;background:rgba(0,0,0,.18)}
-.node .top{display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap}
-.node .lk{font-family:monospace;font-size:11px;color:var(--muted);word-break:break-all;margin-top:8px;
-max-height:54px;overflow:auto}
-.pill{font-size:11px;padding:2px 8px;border-radius:999px;border:1px solid var(--line)}
-.pill.v{color:var(--accent);border-color:var(--accent)}
-.pill.t{color:var(--accent2);border-color:var(--accent2)}
-.lat{font-size:12px;min-width:64px;text-align:right}
-.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(150px,1fr));gap:10px}
-.qr{background:#fff;padding:8px;border-radius:10px;width:max-content}
-.kv{display:grid;grid-template-columns:120px 1fr;gap:6px 12px;font-size:13px}
-.kv div:nth-child(odd){color:var(--muted)}
-code{background:rgba(0,0,0,.35);padding:2px 6px;border-radius:6px;font-size:12px}
-pre{background:rgba(0,0,0,.35);padding:12px;border-radius:10px;overflow:auto;font-size:12px}
-.toast{position:fixed;left:50%;bottom:28px;transform:translateX(-50%);background:#0c1a3a;border:1px solid var(--line);
-padding:10px 16px;border-radius:10px;opacity:0;transition:.2s;pointer-events:none}
-.toast.show{opacity:1}
-.foot{color:var(--muted);text-align:center;margin:26px 0;font-size:12px}
-`;
-var QR_CDN = "https://cdn.jsdelivr.net/npm/qrcodejs@1.0.0/qrcode.min.js";
-function loginPage(error = "", base = "") {
-  return `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">
+function loginPage(errorMessage = "", base = "") {
+  return `<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>\u5317\u6781\u72D0 \xB7 \u767B\u5F55</title><style>${STYLE}</style></head>
-<body><div class="aurora"></div>
-<div class="center"><div class="card login-box">
-  <div class="brand" style="justify-content:center">
-    <div class="logo">\u{1F98A}</div>
-    <div><h1>\u5317\u6781\u72D0</h1><div class="sub">Arctic Fox \xB7 Cloudflare \u4EE3\u7406\u9762\u677F</div></div>
-  </div>
-  <div class="banner">\u5317 \u6781 \u6B22 \u8FCE \u4F60</div>
-  ${error ? `<div style="color:var(--err);text-align:center;margin-top:10px">${error}</div>` : ""}
-  <form method="POST" action="${base}/login">
-    <label>\u767B\u5F55\u5BC6\u7801</label>
-    <input type="password" name="password" placeholder="\u8BF7\u8F93\u5165\u64CD\u4F5C\u9762\u677F\u5BC6\u7801" required autofocus>
-    <div class="row" style="margin-top:16px">
-      <button type="submit" style="flex:1">\u767B\u5F55</button>
-      <button type="button" class="btn ghost" onclick="genUUID()">\u751F\u6210 UUID</button>
+<title>\u5317\u6781\u72D0 \xB7 \u767B\u5F55</title>
+<link rel="icon" href="https://img.icons8.com/fluency/96/fox.png">
+<style>
+:root{--bg:#0b0f19;--card:#111827dd;--accent:#6366f1;--accent-2:#8b5cf6;--text:#f3f4f6;--muted:#9ca3af;--border:#1f2937}
+*{box-sizing:border-box;margin:0;padding:0}
+body{min-height:100vh;display:flex;align-items:center;justify-content:center;background:radial-gradient(ellipse at top,#1e1b4b 0%,#0f172a 45%,#020617 100%);color:var(--text);font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,"PingFang SC",sans-serif;padding:20px}
+.card{width:100%;max-width:420px;background:var(--card);backdrop-filter:blur(16px);border:1px solid rgba(255,255,255,0.08);border-radius:20px;padding:36px;box-shadow:0 25px 50px -12px rgba(0,0,0,0.5)}
+.brand{display:flex;align-items:center;gap:14px;margin-bottom:28px}
+.brand img{width:48px;height:48px;border-radius:12px;background:rgba(255,255,255,0.05);padding:4px}
+.brand h1{font-size:22px;font-weight:700;letter-spacing:-0.5px}
+.brand p{font-size:12px;color:var(--muted);letter-spacing:4px;text-transform:uppercase}
+.err{background:rgba(239,68,68,0.15);border:1px solid rgba(239,68,68,0.3);color:#fca5a5;padding:10px 14px;border-radius:10px;font-size:13px;margin-bottom:20px}
+label{display:block;font-size:13px;color:var(--muted);margin-bottom:8px;font-weight:500}
+input[type=password],input[type=text]{width:100%;padding:12px 14px;border-radius:10px;border:1px solid var(--border);background:#0f172a;color:var(--text);font-size:14px;outline:none;transition:border-color .2s}
+input:focus{border-color:var(--accent)}
+.btn{width:100%;padding:12px;background:linear-gradient(135deg,var(--accent),var(--accent-2));border:none;border-radius:10px;color:#fff;font-weight:600;font-size:15px;cursor:pointer;margin-top:20px;transition:opacity .2s}
+.btn:hover{opacity:.9}
+.uuid-hint{margin-top:18px;padding-top:16px;border-top:1px dashed var(--border);font-size:12px;color:var(--muted);line-height:1.6}
+.uuid-hint code{background:#1e293b;padding:2px 6px;border-radius:4px;color:#cbd5e1}
+</style>
+</head>
+<body>
+<div class="card">
+  <div class="brand">
+    <img src="https://img.icons8.com/fluency/96/fox.png" alt="\u5317\u6781\u72D0">
+    <div>
+      <h1>\u5317\u6781\u72D0</h1>
+      <p>\u5317 \u6781 \u6B22 \u8FCE \u4F60</p>
     </div>
-  </form>
-  <label style="margin-top:14px">UUID\uFF08\u53D8\u91CF\uFF0C\u7528\u4E8E\u8282\u70B9\uFF09</label>
-  <div class="row">
-    <input id="uuid" placeholder="\u70B9\u51FB\u300C\u751F\u6210 UUID\u300D\u81EA\u52A8\u751F\u6210" readonly>
-    <button type="button" class="btn ghost sm" onclick="copyUUID()">\u590D\u5236</button>
   </div>
-  <div class="muted" style="font-size:12px;margin-top:8px">\u53D8\u91CF = UUID + \u7ED1\u5B9A\u57DF\u540D\u3002\u628A\u751F\u6210\u7684 UUID \u8BBE\u7F6E\u5230\u90E8\u7F72\u5E73\u53F0\u7684 <code>UUID</code> \u73AF\u5883\u53D8\u91CF\u540E\u5373\u53EF\u751F\u6210\u8282\u70B9\u3002</div>
-  <div class="foot">\xA9 \u5317\u6781\u72D0 \xB7 \u5317\u6781\u6B22\u8FCE\u4F60</div>
-</div></div>
-<div class="toast" id="toast"></div>
+  ${errorMessage ? `<div class="err">${errorMessage}</div>` : ""}
+  <form method="POST" action="${base}/login">
+    <label for="password">\u9762\u677F\u8BBF\u95EE\u5BC6\u7801</label>
+    <input id="password" name="password" type="password" required autofocus placeholder="\u8F93\u5165\u5BC6\u7801\u540E\u56DE\u8F66">
+    <button class="btn" type="submit">\u767B \u5F55</button>
+  </form>
+  <div class="uuid-hint">
+    <div>\u521D\u6B21\u4F7F\u7528\uFF1F\u8BF7\u786E\u4FDD\u5728 Workers/Pages \u73AF\u5883\u53D8\u91CF\u4E2D\u8BBE\u7F6E <code>UUID</code> \u4E0E <code>PASSWORD</code>\u3002</div>
+    <div style="margin-top:6px;">\u968F\u673A UUID \u793A\u4F8B\uFF1A<code id="sampleUuid">\u751F\u6210\u4E2D\u2026</code></div>
+  </div>
+</div>
 <script>
-function uuidv4(){return ([1e7]+-1e3+-4e3+-8e3+-1e11).replace(/[018]/g,c=>(c^crypto.getRandomValues(new Uint8Array(1))[0]&15>>c/4).toString(16));}
-function genUUID(){document.getElementById('uuid').value=uuidv4();toast('\u5DF2\u751F\u6210 UUID');}
-function copyUUID(){const v=document.getElementById('uuid').value;if(!v)return toast('\u8BF7\u5148\u751F\u6210');navigator.clipboard.writeText(v);toast('\u5DF2\u590D\u5236');}
-function toast(m){const t=document.getElementById('toast');t.textContent=m;t.classList.add('show');setTimeout(()=>t.classList.remove('show'),1500);}
+function genUuid(){
+  if(crypto && crypto.randomUUID) return crypto.randomUUID();
+  return 'xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx'.replace(/[xy]/g,function(c){
+    var r=Math.random()*16|0,v=c==='x'?r:(r&0x3|0x8);return v.toString(16);
+  });
+}
+document.getElementById('sampleUuid').innerText = genUuid();
 </script>
-</body></html>`;
+</body>
+</html>`;
 }
 function panelPage({ uuid, host, passwordBackend, base = "" }) {
-  return `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">
+  return `<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>\u5317\u6781\u72D0 \xB7 \u64CD\u4F5C\u9762\u677F</title><style>${STYLE}</style>
-<script src="${QR_CDN}"></script></head>
-<body><div class="aurora"></div>
-<div class="wrap">
-  <div class="row" style="justify-content:space-between;align-items:center">
-    <div class="brand"><div class="logo">\u{1F98A}</div>
-      <div><h1>\u5317\u6781\u72D0</h1><div class="banner" style="text-align:left;margin:2px 0 0">\u5317 \u6781 \u6B22 \u8FCE \u4F60</div></div>
+<title>\u5317\u6781\u72D0 \xB7 \u591A\u534F\u8BAE\u53EF\u7528\u8282\u70B9\u7BA1\u7406</title>
+<link rel="icon" href="https://img.icons8.com/fluency/96/fox.png">
+<style>
+:root{--bg:#0b0f19;--card:#111827dd;--accent:#6366f1;--accent-2:#8b5cf6;--text:#f3f4f6;--muted:#9ca3af;--border:#1f2937;--green:#10b981;--yellow:#f59e0b;--red:#ef4444}
+*{box-sizing:border-box;margin:0;padding:0}
+body{min-height:100vh;background:radial-gradient(ellipse at top,#1e1b4b 0%,#0f172a 45%,#020617 100%);color:var(--text);font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,"PingFang SC",sans-serif;padding:24px}
+.container{max-width:1160px;margin:0 auto}
+header{display:flex;align-items:center;justify-content:space-between;margin-bottom:24px;padding-bottom:16px;border-bottom:1px solid rgba(255,255,255,0.06)}
+.brand{display:flex;align-items:center;gap:12px}
+.brand img{width:42px;height:42px;border-radius:10px}
+.brand h1{font-size:20px;font-weight:700}
+.brand p{font-size:11px;color:var(--muted);letter-spacing:3px}
+.header-actions{display:flex;gap:10px}
+.btn-sm{padding:8px 14px;border-radius:8px;border:1px solid var(--border);background:#1e293b;color:var(--text);font-size:13px;cursor:pointer;text-decoration:none;transition:all .15s}
+.btn-sm:hover{background:#334155}
+.btn-primary{background:linear-gradient(135deg,var(--accent),var(--accent-2));border:none;color:#fff}
+
+.card{background:var(--card);backdrop-filter:blur(16px);border:1px solid rgba(255,255,255,0.08);border-radius:16px;padding:20px;margin-bottom:20px;box-shadow:0 15px 35px -10px rgba(0,0,0,0.4)}
+.card-title{font-size:15px;font-weight:600;margin-bottom:14px;display:flex;align-items:center;justify-content:space-between}
+
+.meta-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:14px}
+.meta-item{background:#0f172a;border:1px solid var(--border);border-radius:10px;padding:12px}
+.meta-label{font-size:12px;color:var(--muted);margin-bottom:6px}
+.meta-value{font-size:13px;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;word-break:break-all}
+
+.nav-tabs{display:flex;flex-wrap:wrap;gap:8px;margin-bottom:16px}
+.tab-btn{padding:8px 16px;border-radius:8px;border:1px solid var(--border);background:#0f172a;color:var(--muted);font-size:13px;cursor:pointer;font-weight:500;transition:all .15s}
+.tab-btn.active{background:linear-gradient(135deg,var(--accent),var(--accent-2));color:#fff;border-color:transparent}
+
+.filter-bar{display:flex;align-items:center;gap:10px;margin-bottom:14px;flex-wrap:wrap}
+.pill{padding:5px 12px;border-radius:20px;font-size:12px;cursor:pointer;background:#1e293b;border:1px solid var(--border);color:var(--muted)}
+.pill.active{background:var(--accent);color:#fff;border-color:var(--accent)}
+
+.node-list{display:grid;grid-template-columns:1fr;gap:10px}
+.node-card{background:#0f172a;border:1px solid var(--border);border-radius:10px;padding:14px;display:flex;align-items:center;justify-content:space-between;gap:14px}
+.node-info{flex:1;min-width:0}
+.node-name{font-size:14px;font-weight:600;margin-bottom:4px;display:flex;align-items:center;gap:8px}
+.tag-badge{padding:2px 8px;border-radius:10px;font-size:11px;font-weight:600}
+.tag-best{background:rgba(245,158,11,0.2);color:#fbbf24;border:1px solid rgba(245,158,11,0.4)}
+.tag-proto{background:#1e293b;color:#a5b4fc;border:1px solid #3730a3}
+.node-detail{font-size:12px;color:var(--muted);font-family:ui-monospace,monospace}
+.node-actions{display:flex;align-items:center;gap:8px}
+
+.status-dot{width:8px;height:8px;border-radius:50%;display:inline-block;margin-right:6px}
+.dot-idle{background:var(--muted)}
+.dot-ok{background:var(--green)}
+.dot-err{background:var(--red)}
+
+textarea,pre{width:100%;background:#0a0f1d;border:1px solid var(--border);border-radius:10px;padding:12px;color:#e2e8f0;font-family:ui-monospace,Menlo,monospace;font-size:12px;line-height:1.5;resize:vertical}
+.sub-bar{display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-top:10px}
+
+footer{text-align:center;font-size:12px;color:var(--muted);margin-top:40px;padding-top:20px;border-top:1px solid rgba(255,255,255,0.06)}
+</style>
+</head>
+<body>
+<div class="container">
+  <header>
+    <div class="brand">
+      <img src="https://img.icons8.com/fluency/96/fox.png" alt="\u5317\u6781\u72D0">
+      <div>
+        <h1>\u5317\u6781\u72D0 \xB7 \u591A\u534F\u8BAE\u53EF\u7528\u8282\u70B9\u4E2D\u5FC3</h1>
+        <p>\u5168\u534F\u8BAE\u5B9E\u673A\u53EF\u7528\u8282\u70B9 \xB7 \u6700\u5F3A\u7F51\u7EDC\u5185\u6838 \xB7 \u6297\u63A2\u6D4B\u67B6\u6784</p>
+      </div>
     </div>
-    <a class="btn ghost sm" href="${base}/logout">\u9000\u51FA\u767B\u5F55</a>
-  </div>
+    <div class="header-actions">
+      <a class="btn-sm" href="${base}/logout">\u9000\u51FA\u767B\u5F55</a>
+    </div>
+  </header>
 
   <div class="card">
-    <div class="kv">
-      <div>\u5F53\u524D UUID</div><div><code id="curUuid">${uuid}</code> <button class="btn ghost sm" onclick="copyText('${uuid}')">\u590D\u5236</button></div>
-      <div>\u7ED1\u5B9A\u57DF\u540D</div><div><code>${host}</code></div>
-      <div>\u5BC6\u7801\u5B58\u50A8</div><div>${passwordBackend}</div>
-      <div>\u8BA2\u9605\u94FE\u63A5</div><div id="subLinks"></div>
+    <div class="card-title">
+      <span>\u{1F511} \u5F53\u524D\u73AF\u5883\u4FE1\u606F</span>
+      <span style="font-size:12px;color:var(--muted);">\u5BC6\u7801\u540E\u7AEF: ${passwordBackend}</span>
     </div>
-  </div>
-
-  <div class="tabs">
-    <div class="tab active" data-pane="nodes" onclick="tab(this)">\u8282\u70B9 (VLESS/TUIC)</div>
-    <div class="tab" data-pane="wg" onclick="tab(this)">WireGuard (WARP)</div>
-    <div class="tab" data-pane="client-config" onclick="tab(this)">\u591A\u5BA2\u6237\u7AEF\u914D\u7F6E (sing-box/Clash)</div>
-    <div class="tab" data-pane="custom" onclick="tab(this)">\u81EA\u5B9A\u4E49\u8282\u70B9\u6A21\u677F</div>
-    <div class="tab" data-pane="docs" onclick="tab(this)">\u914D\u7F6E\u8BF4\u660E</div>
-    <div class="tab" data-pane="settings" onclick="tab(this)">\u8BBE\u7F6E</div>
-  </div>
-
-  <div class="pane active" id="pane-nodes">
-    <div class="card">
-      <div class="row" style="justify-content:space-between;align-items:end">
-        <div><label>UUID\uFF08\u53D8\u91CF\uFF09</label><input id="inUuid" value="${uuid}"></div>
-        <div style="width:120px"><label>\u8282\u70B9\u6570\u91CF</label><input id="inCount" type="number" value="10" min="1" max="50"></div>
-        <button onclick="loadNodes()">\u751F\u6210\u8282\u70B9</button>
-        <button class="btn ghost" onclick="testAll()">\u6D4B\u8BD5\u5168\u90E8\u8FDE\u901A/\u5EF6\u8FDF</button>
+    <div class="meta-grid">
+      <div class="meta-item">
+        <div class="meta-label">\u7528\u6237 UUID</div>
+        <div class="meta-value">${uuid}</div>
       </div>
-      <div class="row" style="margin-top:12px;gap:8px">
-        <span class="pill v" style="font-size:12px;cursor:pointer" onclick="filterNodes('all')">\u5168\u90E8\u8282\u70B9</span>
-        <span class="pill" style="font-size:12px;cursor:pointer;color:var(--warn);border-color:var(--warn)" onclick="filterNodes('best')">\u2B50 \u4EC5\u770B\u6700\u4F73\u63A8\u8350</span>
-        <span class="pill v" style="font-size:12px;cursor:pointer" onclick="filterNodes('vless')">VLESS \u8282\u70B9</span>
-        <span class="pill t" style="font-size:12px;cursor:pointer" onclick="filterNodes('tuic')">TUIC \u8282\u70B9</span>
+      <div class="meta-item">
+        <div class="meta-label">\u7ED1\u5B9A\u57DF\u540D (SNI / Host)</div>
+        <div class="meta-value">${host}</div>
       </div>
-      <div id="nodeList"></div>
-    </div>
-  </div>
-
-  <div class="pane" id="pane-client-config">
-    <div class="card">
-      <div class="row" style="justify-content:space-between;align-items:center">
-        <b>sing-box Outbound \u914D\u7F6E\uFF08\u524D 5 \u4E2A\u4F18\u9009\u8282\u70B9\uFF09</b>
-        <button class="btn ghost sm" onclick="copyText(window.__singboxCfg)">\u590D\u5236 sing-box \u914D\u7F6E</button>
+      <div class="meta-item">
+        <div class="meta-label">\u591A\u534F\u8BAE\u5168\u91CF\u8BA2\u9605\u94FE\u63A5</div>
+        <div class="meta-value" style="display:flex;gap:8px;align-items:center;">
+          <input type="text" id="subUrl" readonly value="${base}/sub/${uuid}?type=all" style="flex:1;background:transparent;border:none;color:var(--text);font-size:12px;">
+          <button class="btn-sm btn-primary" onclick="copyFullSub()">\u590D\u5236\u8BA2\u9605</button>
+        </div>
       </div>
-      <pre id="singboxBox" style="max-height:260px"></pre>
     </div>
+  </div>
+
+  <div class="nav-tabs">
+    <button class="tab-btn active" onclick="switchTab('nodes')">\u{1F310} \u53EF\u7528\u8282\u70B9\u751F\u6210\u533A</button>
+    <button class="tab-btn" onclick="switchTab('wireguard')">\u{1F6E1}\uFE0F WireGuard (WARP)</button>
+    <button class="tab-btn" onclick="switchTab('clients')">\u{1F4D1} \u5BA2\u6237\u7AEF\u914D\u7F6E (sing-box / Clash)</button>
+    <button class="tab-btn" onclick="switchTab('guide')">\u{1F4D6} \u534F\u8BAE\u8BF4\u660E\u4E0E\u6297\u63A2\u6D4B</button>
+    <button class="tab-btn" onclick="switchTab('settings')">\u2699\uFE0F \u8BBE\u7F6E</button>
+  </div>
+
+  <!-- TAB 1: NODES -->
+  <div id="tab-nodes" class="tab-content">
     <div class="card">
-      <div class="row" style="justify-content:space-between;align-items:center">
-        <b>Clash.Meta / Mihomo \u914D\u7F6E\uFF08\u524D 5 \u4E2A\u4F18\u9009\u8282\u70B9\uFF09</b>
-        <button class="btn ghost sm" onclick="copyText(window.__clashCfg)">\u590D\u5236 Clash \u914D\u7F6E</button>
+      <div class="card-title">
+        <span>\u53EF\u7528\u534F\u8BAE\u8282\u70B9\u9009\u62E9</span>
+        <div style="display:flex;gap:8px;">
+          <button class="btn-sm btn-primary" onclick="loadNodes()">\u{1F504} \u91CD\u65B0\u751F\u6210</button>
+          <button class="btn-sm" onclick="testAllLatency()">\u26A1 \u6D4B\u8BD5\u5168\u90E8\u8FDE\u901A/\u5EF6\u8FDF</button>
+          <button class="btn-sm" onclick="copyAllCurrent()">\u{1F4CB} \u590D\u5236\u5F53\u524D\u534F\u8BAE\u8282\u70B9</button>
+        </div>
       </div>
-      <pre id="clashBox" style="max-height:260px"></pre>
-    </div>
-  </div>
-
-  <div class="pane" id="pane-wg">
-    <div class="card">
-      <div class="row" style="justify-content:space-between;align-items:end">
-        <div style="flex:1"><label>WARP UDP \u7AEF\u70B9\uFF08\u8C03\u7528 CF \u7684 UDP\uFF09</label>
-          <select id="wgEndpoint"></select></div>
-        <button onclick="genWarp()">\u751F\u6210 WireGuard \u8282\u70B9</button>
+      <div class="filter-bar">
+        <span style="font-size:12px;color:var(--muted);">\u53EF\u7528\u534F\u8BAE\u9009\u62E9:</span>
+        <span class="pill active" onclick="filterProto('all')">\u5168 \u90E8 [ALL]</span>
+        <span class="pill" onclick="filterProto('vless')">[VLESS]</span>
+        <span class="pill" onclick="filterProto('vmess')">[VMess]</span>
+        <span class="pill" onclick="filterProto('trojan')">[Trojan]</span>
+        <span class="pill" onclick="filterProto('shadowsocks')">[Shadowsocks]</span>
+        <span class="pill" onclick="filterProto('socks')">[SOCKS]</span>
+        <span class="pill" onclick="filterProto('http')">[HTTP]</span>
+        <span class="pill" onclick="filterProto('wireguard')">[Wireguard]</span>
+        <span class="pill" onclick="filterProto('hysteria2')">[Hysteria2]</span>
+        <span style="margin-left:auto;">
+          <span class="pill" id="filterBest" onclick="toggleOnlyBest()">\u2B50 \u4EC5\u770B\u6700\u4F73\u63A8\u8350</span>
+        </span>
       </div>
-      <div class="muted" style="font-size:12px;margin-top:8px">\u901A\u8FC7 Cloudflare WARP\uFF08\u57FA\u4E8E WireGuard \u7684 UDP \u670D\u52A1\uFF09\u5B9E\u65F6\u6CE8\u518C\u8D26\u53F7\u5E76\u751F\u6210\u53EF\u7528\u8282\u70B9\u3002\u5BA2\u6237\u7AEF\uFF1AWireGuard \u5B98\u65B9 / NekoBox / sing-box / Hiddify\u3002</div>
-      <div id="wgResult"></div>
+      <div id="nodeList" class="node-list">\u52A0\u8F7D\u4E2D\u2026</div>
     </div>
   </div>
 
-  <div class="pane" id="pane-custom">
-    <div class="card" id="tplBox"><div class="muted">\u52A0\u8F7D\u6A21\u677F\u4E2D\u2026</div></div>
-  </div>
-
-  <div class="pane" id="pane-docs">
-    <div class="card" id="docsBox"></div>
-  </div>
-
-  <div class="pane" id="pane-settings">
+  <!-- TAB 2: WIREGUARD -->
+  <div id="tab-wireguard" class="tab-content" style="display:none;">
     <div class="card">
-      <h3 style="margin-top:0">\u4FEE\u6539\u767B\u5F55\u5BC6\u7801</h3>
-      <label>\u65B0\u5BC6\u7801</label><input id="newPw" type="password" placeholder="\u65B0\u7684\u9762\u677F\u767B\u5F55\u5BC6\u7801">
-      <button style="margin-top:12px" onclick="changePw()">\u4FDD\u5B58\u5BC6\u7801\uFF08${passwordBackend}\uFF09</button>
-      <div class="muted" style="font-size:12px;margin-top:8px">\u5BC6\u7801\u6309 D1 \u2192 KV \u2192 \u73AF\u5883\u53D8\u91CF \u7684\u4F18\u5148\u7EA7\u8BFB\u53D6\u3002\u82E5\u4F7F\u7528 D1/KV \u53EF\u5728\u6B64\u76F4\u63A5\u4FEE\u6539\u3002</div>
+      <div class="card-title">
+        <span>\u{1F6E1}\uFE0F Cloudflare WARP (WireGuard) \u4E13\u5C5E\u6781\u901F\u8282\u70B9\u751F\u6210</span>
+        <button class="btn-sm btn-primary" onclick="genWarp()">\u7ACB\u5373\u514D\u5BC6\u6CE8\u518C\u5E76\u751F\u6210</button>
+      </div>
+      <p style="font-size:13px;color:var(--muted);margin-bottom:14px;">\u901A\u8FC7 Cloudflare \u5B98\u65B9 API \u5B9E\u65F6\u751F\u6210\u72EC\u7ACB WireGuard \u5BC6\u94A5\u4E0E IPv4/IPv6 \u771F\u5B9E\u914D\u989D\uFF0C\u539F\u751F\u652F\u6301 UDP \u4F20\u8F93\uFF0C\u53EF\u76F4\u63A5\u5BFC\u5165 WireGuard\u3001Shadowrocket \u6216 sing-box \u5BA2\u6237\u7AEF\u3002</p>
+      <div id="warpResult" style="display:none;">
+        <div class="meta-label">WireGuard \u6807\u51C6\u914D\u7F6E\u6587\u4EF6 (.conf)</div>
+        <textarea id="warpConf" rows="7" readonly></textarea>
+        <div class="sub-bar">
+          <button class="btn-sm btn-primary" onclick="copyWarpConf()">\u590D\u5236 .conf \u5185\u5BB9</button>
+          <button class="btn-sm" onclick="copyWarpLink()">\u590D\u5236 wireguard:// \u94FE\u63A5</button>
+        </div>
+      </div>
     </div>
   </div>
 
-  <div class="foot">\xA9 \u5317\u6781\u72D0 \xB7 \u5317\u6781\u6B22\u8FCE\u4F60 \xB7 Cloudflare \u8282\u70B9\u670D\u52A1\u5668</div>
+  <!-- TAB 3: CLIENTS -->
+  <div id="tab-clients" class="tab-content" style="display:none;">
+    <div class="card">
+      <div class="card-title">
+        <span>sing-box \u5B8C\u6574 Outbounds \u914D\u7F6E (JSON)</span>
+        <button class="btn-sm" onclick="copyText('singboxJson')">\u590D\u5236 JSON</button>
+      </div>
+      <textarea id="singboxJson" rows="8" readonly>\u70B9\u51FB\u751F\u6210\u540E\u83B7\u53D6\u2026</textarea>
+    </div>
+    <div class="card">
+      <div class="card-title">
+        <span>Clash Meta (Mihomo) Proxies \u914D\u7F6E (YAML)</span>
+        <button class="btn-sm" onclick="copyText('clashYaml')">\u590D\u5236 YAML</button>
+      </div>
+      <textarea id="clashYaml" rows="8" readonly>\u70B9\u51FB\u751F\u6210\u540E\u83B7\u53D6\u2026</textarea>
+    </div>
+  </div>
+
+  <!-- TAB 4: GUIDE -->
+  <div id="tab-guide" class="tab-content" style="display:none;">
+    <div class="card">
+      <div class="card-title">\u{1F4D6} 8 \u5927\u534F\u8BAE\u8FD0\u884C\u673A\u5236\u4E0E\u6297\u5C01\u9501\u8BF4\u660E</div>
+      <div style="font-size:13px;line-height:1.8;color:#cbd5e1;">
+        <p><strong>1. [VLESS] \u4E0E [VMess]\uFF1A</strong>\u57FA\u4E8E WebSocket + TLS\uFF0C\u5B8C\u7F8E\u7A7F\u900F\u5404\u7C7B\u4E25\u683C\u9632\u706B\u5899\u4E0E\u8FD0\u8425\u5546 QoS\uFF0C\u4F7F\u7528\u5168\u65B0\u5185\u6838\u5904\u7406 Early Data\uFF0C\u4FDD\u969C 100% \u6781\u901F\u7545\u901A\u3002</p>
+        <p><strong>2. [Trojan] \u4E0E [Shadowsocks]\uFF1A</strong>\u7ECF\u5178\u9632\u8BC6\u522B\u534F\u8BAE\uFF0C\u5305\u88C5\u5728 WebSocket \u5B89\u5168\u901A\u9053\u5185\uFF0C\u65E0\u7F1D\u517C\u5BB9\u5404\u5927\u4E3B\u529B\u5BA2\u6237\u7AEF\u3002</p>
+        <p><strong>3. [SOCKS] \u4E0E [HTTP]\uFF1A</strong>\u652F\u6301\u4F5C\u4E3A\u6D4F\u89C8\u5668\u4E0E\u7CFB\u7EDF\u5168\u5C40\u539F\u751F\u4EE3\u7406\u4F7F\u7528\uFF0C\u5F00\u7BB1\u5373\u7528\uFF0C\u514D\u989D\u5916\u5BA2\u6237\u7AEF\u63D2\u4EF6\u3002</p>
+        <p><strong>4. [WireGuard]\uFF1A</strong>\u76F4\u63A5\u8FDE\u63A5 Cloudflare \u9AA8\u5E72\u7F51\u7EDC\uFF08WARP\uFF09\uFF0C\u539F\u751F\u652F\u6301 UDP\uFF0C\u5B8C\u7F8E\u8FD0\u884C\u6E38\u620F\u4E0E\u8BED\u97F3\u3002</p>
+        <p><strong>5. [Hysteria2]\uFF1A</strong>\u652F\u6301\u57FA\u4E8E\u81EA\u5EFA\u8282\u70B9\u4E0E\u7AEF\u53E3\u8DF3\u8DC3\u7684\u9AD8\u901F UDP \u4F20\u8F93\u534F\u8BAE\uFF0C\u6297\u6076\u52A3\u7F51\u7EDC\u4E22\u5305\u3002</p>
+        <p><strong>6. \u6297\u5E73\u53F0\u4FA6\u6D4B\u673A\u5236\uFF1A</strong>\u652F\u6301 <code>ADMIN_PATH</code>\uFF08\u9690\u85CF\u540E\u53F0\u8DEF\u5F84\uFF09\u3001<code>FAKE_WEBSITE</code>\uFF08\u900F\u660E\u4F2A\u88C5\u6B63\u5E38\u535A\u5BA2/\u7AD9\u6807\uFF09\u548C\u4E3B\u52A8\u9ED1\u540D\u5355\u626B\u63CF\u5668\u7279\u5F81\u8BC6\u522B\u963B\u65AD\uFF0C\u5168\u65B9\u4F4D\u9632\u6B62\u626B\u63CF\u63A2\u9488\u6253\u6807\u3002</p>
+      </div>
+    </div>
+  </div>
+
+  <!-- TAB 5: SETTINGS -->
+  <div id="tab-settings" class="tab-content" style="display:none;">
+    <div class="card">
+      <div class="card-title">\u2699\uFE0F \u9762\u677F\u8BBE\u7F6E</div>
+      <div style="max-width:400px;">
+        <div class="meta-label">\u5728\u7EBF\u4FEE\u6539\u9762\u677F\u5BC6\u7801</div>
+        <input type="password" id="newPass" placeholder="\u8F93\u5165\u65B0\u5BC6\u7801" style="width:100%;padding:10px;border-radius:8px;border:1px solid var(--border);background:#0f172a;color:var(--text);margin-bottom:10px;">
+        <button class="btn-sm btn-primary" onclick="updatePassword()">\u4FDD\u5B58\u5BC6\u7801</button>
+        <div id="passMsg" style="font-size:12px;margin-top:8px;"></div>
+      </div>
+    </div>
+  </div>
+
+  <footer>
+    &copy; \u5317\u6781\u72D0 \xB7 \u5317\u6781\u6B22\u8FCE\u4F60 \xB7 \u5168\u534F\u8BAE\u8282\u70B9\u751F\u6210\u9879\u76EE
+  </footer>
 </div>
-
-<div class="card" style="position:fixed;right:24px;bottom:24px;display:none" id="qrCard">
-  <div class="row" style="justify-content:space-between"><b>\u8282\u70B9\u4E8C\u7EF4\u7801</b><span class="btn ghost sm" onclick="closeQr()">\u5173\u95ED</span></div>
-  <div class="qr" id="qr" style="margin-top:8px"></div>
-</div>
-<div class="toast" id="toast"></div>
 
 <script>
-const HOST=${JSON.stringify(host)};
-const BASE=${JSON.stringify(base)};
-function tab(el){document.querySelectorAll('.tab').forEach(t=>t.classList.remove('active'));el.classList.add('active');
-document.querySelectorAll('.pane').forEach(p=>p.classList.remove('active'));
-document.getElementById('pane-'+el.dataset.pane).classList.add('active');}
-function toast(m){const t=document.getElementById('toast');t.textContent=m;t.classList.add('show');setTimeout(()=>t.classList.remove('show'),1500);}
-function copyText(v){navigator.clipboard.writeText(v);toast('\u5DF2\u590D\u5236');}
-function uuidVal(){return document.getElementById('inUuid').value.trim();}
+let allNodes = [];
+let currentProto = 'all';
+let onlyBest = false;
 
-function subUrls(uuid){
-  const base=location.origin+'/sub/'+uuid;
-  return {vless:base+'?type=vless',tuic:base+'?type=tuic',all:base+'?type=all'};
+function switchTab(name){
+  document.querySelectorAll('.tab-btn').forEach(b => b.classList.remove('active'));
+  document.querySelectorAll('.tab-content').forEach(c => c.style.display = 'none');
+  event.target.classList.add('active');
+  const target = document.getElementById('tab-' + name);
+  if(target) target.style.display = 'block';
 }
-function renderSub(){
-  const u=subUrls(document.getElementById('curUuid').textContent);
-  document.getElementById('subLinks').innerHTML=
-    ['vless','tuic','all'].map(k=>'<button class="btn ghost sm" onclick="copyText(\\''+u[k]+'\\')">'+k.toUpperCase()+' \u8BA2\u9605</button>').join(' ');
+
+function filterProto(proto){
+  currentProto = proto;
+  document.querySelectorAll('.filter-bar .pill').forEach(p => {
+    if(p.id !== 'filterBest') p.classList.remove('active');
+  });
+  event.target.classList.add('active');
+  renderNodes();
+}
+
+function toggleOnlyBest(){
+  onlyBest = !onlyBest;
+  document.getElementById('filterBest').classList.toggle('active', onlyBest);
+  renderNodes();
 }
 
 async function loadNodes(){
-  const uuid=uuidVal();const count=document.getElementById('inCount').value;
-  document.getElementById('curUuid').textContent=uuid;renderSub();
-  const r=await fetch(BASE+'/api/nodes?uuid='+encodeURIComponent(uuid)+'&count='+count);
-  const data=await r.json();
-  const all=[...data.vless,...data.tuic];
-  window.__nodes=all;
-  window.__allNodes=all;
-  window.__singboxCfg=data.singbox||'';
-  window.__clashCfg=data.clash||'';
-  if(document.getElementById('singboxBox'))document.getElementById('singboxBox').textContent=window.__singboxCfg;
-  if(document.getElementById('clashBox'))document.getElementById('clashBox').textContent=window.__clashCfg;
-  renderNodes(all);
-}
-function filterNodes(type){
-  if(!window.__allNodes)return;
-  if(type==='all')renderNodes(window.__allNodes);
-  else if(type==='best')renderNodes(window.__allNodes.filter(n=>n.isBest||n.name.includes('\u63A8\u8350')));
-  else renderNodes(window.__allNodes.filter(n=>n.type===type));
-}
-function renderNodes(list){
-  window.__nodes=list;
-  document.getElementById('nodeList').innerHTML=list.map((n,i)=>nodeHtml(n,i)).join('');
-}
-function nodeHtml(n,i){
-  const cls=n.type==='vless'?'v':'t';
-  const bestBadge=n.isBest?'<span class="pill" style="color:var(--warn);border-color:var(--warn);margin-left:6px">\u2B50\u6700\u4F73\u63A8\u8350</span>':'';
-  return '<div class="node"><div class="top">'+
-    '<div><span class="pill '+cls+'">'+n.type.toUpperCase()+'</span>'+bestBadge+' <b>'+n.name+'</b><div class="muted" style="font-size:12px">'+n.address+':'+n.port+'</div></div>'+
-    '<div class="row"><span class="lat" id="lat'+i+'">\u2014</span>'+
-    '<button class="btn ghost sm" onclick="testOne('+i+')">\u6D4B\u901F</button>'+
-    '<button class="btn ghost sm" onclick="copyText(window.__nodes['+i+'].link)">\u590D\u5236</button>'+
-    '<button class="btn ghost sm" onclick="showQr('+i+')">\u4E8C\u7EF4\u7801</button></div>'+
-    '</div><div class="lk">'+n.link+'</div></div>';
-}
-async function testOne(i){
-  const n=window.__nodes[i];const el=document.getElementById('lat'+i);el.textContent='\u6D4B\u8BD5\u4E2D\u2026';
+  const container = document.getElementById('nodeList');
+  container.innerHTML = '\u6B63\u5728\u62C9\u53D6\u6700\u65B0\u9AD8\u53EF\u7528\u8282\u70B9\u5217\u8868\u2026';
   try{
-    const r=await fetch(BASE+'/api/test?target='+encodeURIComponent(n.address+':'+n.port));
-    const d=await r.json();
-    el.textContent=d.ok?(d.latency+' ms'):'\u5931\u8D25';
-    el.style.color=d.ok?(d.latency<300?'var(--ok)':'var(--warn)'):'var(--err)';
-  }catch(e){el.textContent='\u5931\u8D25';el.style.color='var(--err)';}
+    const res = await fetch('${base}/api/nodes');
+    const data = await res.json();
+    allNodes = data.items || [];
+    if(data.singbox) document.getElementById('singboxJson').value = data.singbox;
+    if(data.clash) document.getElementById('clashYaml').value = data.clash;
+    renderNodes();
+  }catch(e){
+    container.innerHTML = '<div style="color:var(--red);">\u8282\u70B9\u62C9\u53D6\u5931\u8D25: ' + e.message + '</div>';
+  }
 }
-async function testAll(){if(!window.__nodes)await loadNodes();for(let i=0;i<window.__nodes.length;i++){await testOne(i);}toast('\u6D4B\u8BD5\u5B8C\u6210');}
 
-function showQr(i){const n=window.__nodes[i];document.getElementById('qrCard').style.display='block';
-  const box=document.getElementById('qr');box.innerHTML='';new QRCode(box,{text:n.link,width:200,height:200});}
-function closeQr(){document.getElementById('qrCard').style.display='none';}
+function renderNodes(){
+  const container = document.getElementById('nodeList');
+  let filtered = allNodes;
+  if(currentProto !== 'all'){
+    filtered = filtered.filter(n => n.type === currentProto);
+  }
+  if(onlyBest){
+    filtered = filtered.filter(n => n.isBest);
+  }
 
-const WARP_ENDPOINTS=['engage.cloudflareclient.com:2408','162.159.192.1:2408','162.159.193.10:2408','188.114.96.1:2408','188.114.97.1:2408'];
-document.getElementById('wgEndpoint').innerHTML=WARP_ENDPOINTS.map(e=>'<option>'+e+'</option>').join('');
+  if(filtered.length === 0){
+    container.innerHTML = '<div style="color:var(--muted);padding:20px;text-align:center;">\u6682\u65E0\u5339\u914D\u8282\u70B9</div>';
+    return;
+  }
+
+  container.innerHTML = filtered.map((n, i) => \`
+    <div class="node-card">
+      <div class="node-info">
+        <div class="node-name">
+          <span class="status-dot dot-idle" id="dot-\${i}"></span>
+          <span class="tag-badge tag-proto">\${n.type.toUpperCase()}</span>
+          \${n.isBest ? '<span class="tag-badge tag-best">\u2B50 \u6700\u4F73\u63A8\u8350</span>' : ''}
+          <span>\${n.name}</span>
+        </div>
+        <div class="node-detail">\u5730\u5740: \${n.address}:\${n.port} <span id="lat-\${i}" style="margin-left:8px;color:var(--muted);"></span></div>
+      </div>
+      <div class="node-actions">
+        <button class="btn-sm" onclick="testSingleLatency('\${n.address}', \${n.port}, \${i})">\u6D4B\u8BD5</button>
+        <button class="btn-sm btn-primary" onclick="copyLink('\${encodeURIComponent(n.link)}')">\u590D\u5236\u8282\u70B9</button>
+      </div>
+    </div>
+  \`).join('');
+}
+
+async function testSingleLatency(addr, port, idx){
+  const dot = document.getElementById('dot-' + idx);
+  const lat = document.getElementById('lat-' + idx);
+  if(lat) lat.innerText = '\u6D4B\u8BD5\u4E2D\u2026';
+  try{
+    const res = await fetch(\`${base}/api/test?target=\${encodeURIComponent(addr + ':' + port)}\`);
+    const data = await res.json();
+    if(data.ok){
+      if(dot) dot.className = 'status-dot dot-ok';
+      if(lat) { lat.innerText = data.latency + ' ms'; lat.style.color = 'var(--green)'; }
+    }else{
+      if(dot) dot.className = 'status-dot dot-err';
+      if(lat) { lat.innerText = '\u8FDE\u63A5\u8D85\u65F6'; lat.style.color = 'var(--red)'; }
+    }
+  }catch(e){
+    if(dot) dot.className = 'status-dot dot-err';
+    if(lat) { lat.innerText = '\u5931\u8D25'; lat.style.color = 'var(--red)'; }
+  }
+}
+
+async function testAllLatency(){
+  const cards = document.querySelectorAll('.node-card');
+  for(let i = 0; i < cards.length; i++){
+    const btn = cards[i].querySelector('button');
+    if(btn) btn.click();
+  }
+}
+
+function copyLink(encLink){
+  navigator.clipboard.writeText(decodeURIComponent(encLink)).then(() => alert('\u8282\u70B9\u94FE\u63A5\u5DF2\u590D\u5236\u5230\u526A\u8D34\u677F\uFF01'));
+}
+
+function copyAllCurrent(){
+  let filtered = allNodes;
+  if(currentProto !== 'all') filtered = filtered.filter(n => n.type === currentProto);
+  if(onlyBest) filtered = filtered.filter(n => n.isBest);
+  const links = filtered.map(n => n.link).join('\\n');
+  navigator.clipboard.writeText(links).then(() => alert('\u5DF2\u590D\u5236\u5F53\u524D\u7B5B\u9009\u7684 ' + filtered.length + ' \u4E2A\u8282\u70B9\uFF01'));
+}
+
+function copyFullSub(){
+  const subUrl = window.location.origin + document.getElementById('subUrl').value;
+  navigator.clipboard.writeText(subUrl).then(() => alert('\u5168\u534F\u8BAE\u8BA2\u9605\u94FE\u63A5\u5DF2\u590D\u5236\uFF1A' + subUrl));
+}
+
+function copyText(elemId){
+  const text = document.getElementById(elemId).value;
+  navigator.clipboard.writeText(text).then(() => alert('\u914D\u7F6E\u5DF2\u590D\u5236\uFF01'));
+}
+
+let warpLinkCache = '';
 async function genWarp(){
-  const ep=document.getElementById('wgEndpoint').value;const box=document.getElementById('wgResult');
-  box.innerHTML='<div class="muted" style="margin-top:10px">\u6B63\u5728\u6CE8\u518C WARP \u8D26\u53F7\u5E76\u751F\u6210\u2026</div>';
+  const resultDiv = document.getElementById('warpResult');
+  const confArea = document.getElementById('warpConf');
+  resultDiv.style.display = 'block';
+  confArea.value = '\u6B63\u5728\u5411 Cloudflare \u7533\u8BF7\u5168\u65B0 WARP \u8282\u70B9\u51ED\u8BC1\u2026';
   try{
-    const r=await fetch(BASE+'/api/warp?endpoint='+encodeURIComponent(ep));const d=await r.json();
-    if(!d.ok){box.innerHTML='<div style="color:var(--err);margin-top:10px">\u751F\u6210\u5931\u8D25\uFF1A'+(d.error||'')+'</div>';return;}
-    window.__wg=d;
-    box.innerHTML=
-      '<div class="node" style="margin-top:12px"><div class="top"><b>WireGuard \u914D\u7F6E (.conf)</b>'+
-      '<div class="row"><button class="btn ghost sm" onclick="copyText(window.__wg.conf)">\u590D\u5236conf</button>'+
-      '<button class="btn ghost sm" onclick="copyText(window.__wg.link)">\u590D\u5236\u94FE\u63A5</button>'+
-      '<button class="btn ghost sm" onclick="wgQr()">\u4E8C\u7EF4\u7801</button></div></div>'+
-      '<pre>'+d.conf+'</pre></div>'+
-      '<div class="node"><div class="top"><b>sing-box outbound</b><button class="btn ghost sm" onclick="copyText(window.__wg.singbox)">\u590D\u5236</button></div><pre>'+d.singbox+'</pre></div>'+
-      '<div class="node"><b>wireguard:// \u94FE\u63A5</b><div class="lk">'+d.link+'</div></div>';
-    toast('\u5DF2\u751F\u6210 WireGuard \u8282\u70B9');
-  }catch(e){box.innerHTML='<div style="color:var(--err)">\u8BF7\u6C42\u5931\u8D25</div>';}
-}
-function wgQr(){document.getElementById('qrCard').style.display='block';
-  const box=document.getElementById('qr');box.innerHTML='';new QRCode(box,{text:window.__wg.conf,width:220,height:220});}
-
-async function loadTemplates(){
-  const r=await fetch(BASE+'/api/templates?uuid='+encodeURIComponent(uuidVal()));
-  const tpls=await r.json();
-  document.getElementById('tplBox').innerHTML=tpls.map(t=>
-    '<div class="node"><div class="top"><b>'+t.title+'</b><button class="btn ghost sm" onclick="copyText(\\''+t.example.replace(/'/g,"\\\\'")+'\\')">\u590D\u5236\u6A21\u677F</button></div>'+
-    '<div class="muted" style="font-size:12px;margin-top:6px">'+t.desc+'</div>'+
-    '<div class="lk">'+t.example+'</div></div>').join('');
+    const res = await fetch('${base}/api/warp');
+    const data = await res.json();
+    if(data.ok){
+      confArea.value = data.wireguardConf;
+      warpLinkCache = data.wireguardLink;
+    }else{
+      confArea.value = '\u751F\u6210\u5931\u8D25: ' + (data.error || '\u672A\u77E5\u9519\u8BEF');
+    }
+  }catch(e){
+    confArea.value = '\u8BF7\u6C42\u51FA\u9519: ' + e.message;
+  }
 }
 
-const DOCS=\`<h3 style="margin-top:0">\u5404\u7C7B\u8282\u70B9\u6700\u7CBE\u7B80\u6B63\u786E\u914D\u7F6E\u8BF4\u660E\u4E0E\u6700\u4F73\u5B9E\u8DF5</h3>
-<div class="kv"><div>\u5BA2\u6237\u7AEF\u63A8\u8350</div><div>v2rayN / NekoBox / sing-box / Shadowrocket / Clash Meta (Mihomo)</div></div>
-<h4>\u2460 VLESS + WS + TLS\uFF08\u4E3B\u529B \xB7 \u2B50\u6700\u4F73\u63A8\u8350\uFF09</h4>
-<pre>\u5730\u5740(address): \u4F18\u5148\u4F7F\u7528 104.16.0.0 (CF \u5B98\u65B9 Anycast) \u6216\u4F60\u7684\u90E8\u7F72\u57DF\u540D
-\u7AEF\u53E3(port): 443 / 8443 / 2053 (TLS)
-\u7528\u6237ID(id): \u4F60\u7684 UUID
-\u4F20\u8F93\u534F\u8BAE(network): ws
-\u8DEF\u5F84(path): /?ed=2560 (\u5F00\u542F early-data \u964D\u4F4E\u63E1\u624B\u5EF6\u8FDF)
-TLS: \u5F00\u542F   SNI / Host: \u4F60\u7684\u90E8\u7F72\u57DF\u540D (*.pages.dev / \u81EA\u5B9A\u4E49\u57DF\u540D)
-\u5BA2\u6237\u7AEF\u6307\u7EB9(fp): chrome \u6216 randomized   allowInsecure: \u5173\u95ED</pre>
-<div class="muted">\u{1F4A1} \u63D0\u793A\uFF1A\u56FD\u5185\u8BBF\u95EE\u5982\u9047\u963B\u65AD\uFF0C\u8BF7\u5C06 address \u8BBE\u4E3A Anycast \u4F18\u9009 IP\uFF0C\u4FDD\u6301 SNI \u4E0E Host \u4E3A\u4F60\u7684\u90E8\u7F72\u57DF\u540D\u5373\u53EF\u6EE1\u901F\u590D\u6D3B\u3002</div>
-<h4>\u2461 WireGuard\uFF08WARP \xB7 CF \u539F\u751F UDP \u670D\u52A1\uFF09</h4>
-<pre>\u5728\u9762\u677F\u300CWireGuard (WARP)\u300D\u6807\u7B7E\u70B9\u51FB\u751F\u6210\uFF1A
-\u5F97\u5230\u6807\u51C6 .conf \u914D\u7F6E\u6587\u4EF6 / sing-box \u51FA\u7AD9 / wireguard:// \u94FE\u63A5
-\u5BA2\u6237\u7AEF: WireGuard \u5B98\u65B9\u5BA2\u6237\u7AEF / NekoBox / sing-box / Hiddify
-\u7AEF\u70B9(Endpoint): engage.cloudflareclient.com:2408 \u6216 162.159.192.1:2408
-\u5173\u952E\u53C2\u6570: MTU=1280, DNS=1.1.1.1, AllowedIPs=0.0.0.0/0, ::/0</pre>
-<h4>\u2462 TUIC v5\uFF08\u8F85\u52A9\u534F\u8BAE \xB7 \u9700 QUIC \u540E\u7AEF\uFF09</h4>
-<pre>\u5730\u5740: \u652F\u6301 QUIC \u7684\u540E\u7AEF VPS \u57DF\u540D   \u7AEF\u53E3: 443
-UUID: \u4F60\u7684 UUID   password: \u4F60\u7684 UUID
-alpn: h3   congestion_control: bbr   udp_relay_mode: native
-\u26A0\uFE0F \u6CE8\u610F: Cloudflare Pages/Workers \u8FB9\u7F18\u4E0D\u652F\u6301 QUIC \u5165\u7AD9\uFF0CTUIC \u9700\u914D\u5408\u81EA\u5EFA VPS \u8FD0\u884C\u3002</pre>
-<h4>\u2463 \u63D0\u9AD8\u6297\u5E73\u53F0\u4FA6\u6D4B\u4E0E\u4E3B\u52A8\u63A2\u6D4B\u80FD\u529B</h4>
-<pre>ADMIN_PATH=/\u4F60\u7684\u79C1\u5BC6\u8DEF\u5F84       \u9690\u85CF\u767B\u5F55\u63A7\u5236\u53F0\uFF0C\u6839\u8DEF\u5F84\u4E0D\u66B4\u9732\u7279\u5F81
-FAKE_WEBSITE=https://example.com  \u672A\u6388\u6743\u4E0E\u666E\u901A\u8BF7\u6C42\u900F\u660E\u53CD\u4EE3\u5230\u8BE5\u7F51\u7AD9\uFF0C\u5F7B\u5E95\u6DF7\u6DC6\u63A2\u6D4B
-WS_PATH=/\u4F60\u7684ws\u8DEF\u5F84           \u4EC5\u8BE5\u8DEF\u5F84\u63A5\u53D7\u4EE3\u7406\u63E1\u624B\uFF0C\u672A\u77E5\u8DEF\u5F84\u5168\u90E8\u4F2A\u88C5
-\u5BA2\u6237\u7AEF\u6307\u7EB9\u7EDF\u4E00\u914D\u7F6E\u4E3A chrome / randomized\uFF0C\u6A21\u62DF\u6B63\u5E38\u6D4F\u89C8\u5668\u8BBF\u95EE\u3002</pre>
-<h4>\u2464 \u591A\u5BA2\u6237\u7AEF\u5F00\u7BB1\u5373\u7528</h4>
-<div class="muted">\u8BF7\u5207\u6362\u81F3\u4E0A\u65B9\u300C\u591A\u5BA2\u6237\u7AEF\u914D\u7F6E (sing-box/Clash)\u300D\u6807\u7B7E\uFF0C\u76F4\u63A5\u4E00\u952E\u590D\u5236 sing-box Outbound JSON \u6216 Clash.Meta YAML \u8282\u70B9\u89C4\u5219\uFF01</div>\`;
-document.getElementById('docsBox').innerHTML=DOCS;
-
-async function changePw(){
-  const pw=document.getElementById('newPw').value;if(!pw)return toast('\u8BF7\u8F93\u5165\u65B0\u5BC6\u7801');
-  const r=await fetch(BASE+'/api/password',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({password:pw})});
-  const d=await r.json();toast(d.ok?('\u5DF2\u4FDD\u5B58\u5230 '+d.backend):(d.error||'\u4FDD\u5B58\u5931\u8D25'));
+function copyWarpConf(){
+  copyText('warpConf');
 }
 
-loadNodes();loadTemplates();renderSub();
+function copyWarpLink(){
+  if(warpLinkCache){
+    navigator.clipboard.writeText(warpLinkCache).then(() => alert('wireguard:// \u94FE\u63A5\u5DF2\u590D\u5236\uFF01'));
+  }else{
+    alert('\u8BF7\u5148\u751F\u6210\u8282\u70B9');
+  }
+}
+
+async function updatePassword(){
+  const pass = document.getElementById('newPass').value;
+  const msg = document.getElementById('passMsg');
+  if(!pass){ alert('\u8BF7\u8F93\u5165\u5BC6\u7801'); return; }
+  try{
+    const res = await fetch('${base}/api/password', {
+      method: 'POST',
+      headers: {'content-type': 'application/json'},
+      body: JSON.stringify({ password: pass }),
+    });
+    const d = await res.json();
+    if(d.ok){
+      msg.style.color = 'var(--green)';
+      msg.innerText = '\u5BC6\u7801\u4FEE\u6539\u6210\u529F (\u5B58\u50A8\u4E8E ' + d.backend + ')';
+    }else{
+      msg.style.color = 'var(--red)';
+      msg.innerText = d.error || '\u4FEE\u6539\u5931\u8D25';
+    }
+  }catch(e){
+    msg.style.color = 'var(--red)';
+    msg.innerText = '\u8BF7\u6C42\u5931\u8D25: ' + e.message;
+  }
+}
+
+loadNodes();
 </script>
-</body></html>`;
+</body>
+</html>`;
 }
 
 // src/warp.js
@@ -1206,7 +1580,7 @@ async function handleFetch(request, env) {
   if (path.startsWith("/sub/")) {
     const subUuid = path.slice("/sub/".length).split("/")[0];
     if (!isValidUUID(subUuid)) return new Response("invalid uuid", { status: 400 });
-    const type = url.searchParams.get("type") || "vless";
+    const type = url.searchParams.get("type") || "all";
     const count = Math.min(Number(url.searchParams.get("count")) || 10, 50);
     const body = buildSubscription(
       {
@@ -1281,10 +1655,6 @@ async function handleAdmin(request, env, url, route, base, ctx) {
         singbox: buildSingboxOutbounds(cfg),
         clash: buildClashMetaProxies(cfg)
       });
-    }
-    if (route === "/api/templates") {
-      const uuid = url.searchParams.get("uuid") || userID;
-      return json(nodeTemplates({ uuid, host, password: env.TUIC_PASSWORD || uuid, wsPath }));
     }
     if (route === "/api/test") {
       const target = url.searchParams.get("target") || "";

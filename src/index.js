@@ -1,8 +1,13 @@
 // Entry point / HTTP router for both Cloudflare Workers and Pages.
-// - WebSocket upgrade  -> VLESS proxy core (carries real traffic)
-// - HTTP routes        -> login page, admin panel, subscription, JSON APIs
+// - WebSocket upgrade  -> Modern VLESS proxy core (carries real traffic)
+// - HTTP routes        -> login page, admin panel, multi-protocol subscriptions, JSON APIs
 import { vlessOverWSHandler, isValidUUID } from './vless.js';
-import { buildNodes, buildSubscription, nodeTemplates, buildSingboxOutbounds, buildClashMetaProxies } from './nodes.js';
+import {
+  buildNodes,
+  buildSubscription,
+  buildSingboxOutbounds,
+  buildClashMetaProxies,
+} from './nodes.js';
 import {
   resolvePassword,
   savePassword,
@@ -49,7 +54,7 @@ async function handleFetch(request, env) {
   const host = env.DOMAIN || url.hostname;
   const path = url.pathname;
 
-  // 1) VLESS over WebSocket — the actual proxy traffic.
+  // 1) WebSocket upgrade — VLESS proxy core.
   if (request.headers.get('Upgrade') === 'websocket') {
     if (wsPath && !path.startsWith(wsPath.split('?')[0])) {
       return camouflage(request, env, url);
@@ -57,11 +62,11 @@ async function handleFetch(request, env) {
     return vlessOverWSHandler(request, userID, proxyIP);
   }
 
-  // 2) Public subscription: /sub/{uuid}?type=vless|tuic|all&count=10
+  // 2) Public multi-protocol subscription: /sub/{uuid}?type=all|vless|vmess|trojan|ss|socks|http|wireguard|hysteria2
   if (path.startsWith('/sub/')) {
     const subUuid = path.slice('/sub/'.length).split('/')[0];
     if (!isValidUUID(subUuid)) return new Response('invalid uuid', { status: 400 });
-    const type = url.searchParams.get('type') || 'vless';
+    const type = url.searchParams.get('type') || 'all';
     const count = Math.min(Number(url.searchParams.get('count')) || 10, 50);
     const body = buildSubscription(
       {
@@ -103,8 +108,6 @@ async function handleFetch(request, env) {
 
 /**
  * Handle admin routes. `route` is the path relative to the admin base.
- * Returns null (only when adminBase is empty) if the route is not an admin route,
- * so the caller can fall back to camouflage.
  */
 async function handleAdmin(request, env, url, route, base, ctx) {
   const { userID, host, wsPath } = ctx;
@@ -153,11 +156,6 @@ async function handleAdmin(request, env, url, route, base, ctx) {
       });
     }
 
-    if (route === '/api/templates') {
-      const uuid = url.searchParams.get('uuid') || userID;
-      return json(nodeTemplates({ uuid, host, password: env.TUIC_PASSWORD || uuid, wsPath }));
-    }
-
     if (route === '/api/test') {
       const target = url.searchParams.get('target') || '';
       return json(await tcpLatencyTest(target));
@@ -193,7 +191,6 @@ async function handleAdmin(request, env, url, route, base, ctx) {
     return html(loginPage('', base));
   }
 
-  // Unknown admin route. With a hidden base, camouflage it; at root, let caller fall back.
   return base ? camouflage(request, env, url) : null;
 }
 
@@ -203,7 +200,6 @@ function redirectTo(loc) {
 
 /**
  * Server-side TCP connectivity + latency test using cloudflare:sockets.
- * @param {string} target "host:port"
  */
 async function tcpLatencyTest(target) {
   const [host, portStr] = target.split(':');
