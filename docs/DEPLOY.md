@@ -286,3 +286,39 @@ server {
 - 若需要原生使用 UDP / QUIC 协议：
   - 方案 A：在面板中使用 **WireGuard (WARP)** 节点（调用 Cloudflare 官方 WireGuard UDP 服务，真实可用）；
   - 方案 B：使用 Docker 方式部署在自己的 VPS 上。
+
+---
+
+## 常见排错：部署成功却没有网页 / 访问 404 / 访问显示伪装博客
+
+若您在 Cloudflare Pages、Workers 或 VPS/PaaS 部署成功后，浏览器打开发现「没有网页」或「不是后台页面」，请依序排查以下 4 个原因：
+
+### 1. 启用了 `ADMIN_PATH`（隐藏后台防探测）
+* **现象**：访问根域名 `https://your-domain.pages.dev/` 显示的是精美的科技博客页面，或标准 Nginx 404 页面，而不是登录面板。
+* **原因**：本项目内置防探测与主动扫描防护机制。如果您在环境变量中配置了 `ADMIN_PATH`（例如 `ADMIN_PATH=/myadmin`），根路径会自动转入安全伪装模式。
+* **解决办法**：
+  * 请访问带有后台路径的完整地址：`https://your-domain.pages.dev/myadmin`。
+  * 若您希望直接在根目录打开管理后台，请前往平台控制台的「环境变量」设置，**删除 `ADMIN_PATH` 环境变量**，然后重新部署即可。
+
+### 2. Cloudflare Pages 上传压缩包缺少静态文件
+* **现象**：Pages 部署成功提示 Success，但访问根域名直接提示 Cloudflare 平台的 404。
+* **原因**：Cloudflare Pages Direct Upload 要求上传的 zip 中包含有效的静态入口文件（或 `_worker.js` 与静态文件同级）。如果仅包含独立 worker 文件，部分旧版本 Pages 会因找不到静态资源而回退到 404。
+* **解决办法**：
+  * 使用本项目最新提供的打包命令：
+    ```bash
+    npm run package:pages
+    ```
+  * 生成的 `beijihu-pages.zip` 同时包含 `_worker.js` 与 `index.html` 静态入口，上传后 Cloudflare Pages 会即刻无缝识别 Functions，直接正常加载网页。
+
+### 3. VPS 反向代理 WebSocket 与 HOST 头部丢失
+* **现象**：VPS Docker 容器显示 running，但浏览器打开空白或 502 Bad Gateway。
+* **原因**：Nginx/Caddy 未正确向容器转发 `Host` 头部和 `Upgrade` / `Connection` 头部。
+* **解决办法**：
+  * 建议直接使用本项目自带的 `docker-compose.caddy.yml`，Caddy 会全自动申请 TLS 证书并正确处理双向协议转发：
+    ```bash
+    DOMAIN=yourdomain.com docker compose -f docker-compose.caddy.yml up -d
+    ```
+
+### 4. 首次登录默认密码
+* 默认初始登录密码为：`admin`。
+* 您可通过环境变量 `PASSWORD` 覆盖默认密码，或在控制台绑定 D1/KV 后在线修改。
