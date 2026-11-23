@@ -20,7 +20,6 @@ import { loginPage, panelPage } from './html.js';
 import { generateWarpNode, WARP_ENDPOINTS } from './warp.js';
 import { camouflage } from './camouflage.js';
 
-const DEFAULT_UUID = '86c50e3a-5b87-49dd-bd20-03c7f2735e40';
 
 function json(data, init = {}) {
   return new Response(JSON.stringify(data), {
@@ -43,7 +42,9 @@ function passwordBackendLabel(env) {
 }
 
 async function handleFetch(request, env) {
-  const userID = (env.UUID && isValidUUID(env.UUID) ? env.UUID : DEFAULT_UUID).toLowerCase();
+  const userID = env.UUID && isValidUUID(env.UUID) ? env.UUID.toLowerCase() : '';
+  if (!userID) return new Response('配置错误：请在部署平台设置 UUID（标准 UUIDv4）和 PASSWORD。', { status: 503 });
+  if (!env.PASSWORD && !env.DB && !env.KV) return new Response('配置错误：请在部署平台设置 PASSWORD。', { status: 503 });
   const proxyIP = env.PROXYIP || '';
   const wsPath = env.WS_PATH || '';
   // Admin panel base path. Default '' = served at root. Set ADMIN_PATH=/secret
@@ -116,6 +117,7 @@ async function handleAdmin(request, env, url, route, base, ctx) {
     const form = await request.formData();
     const password = String(form.get('password') || '');
     const real = await resolvePassword(env);
+    if (!real) return html(loginPage('请先在平台配置有效的 PASSWORD Secret。', base), { status: 503 });
     if (password && password === real) {
       const token = await createToken(env, real);
       return html(redirectTo(base + '/'), {
@@ -156,11 +158,6 @@ async function handleAdmin(request, env, url, route, base, ctx) {
       });
     }
 
-    if (route === '/api/test') {
-      const target = url.searchParams.get('target') || '';
-      return json(await tcpLatencyTest(target));
-    }
-
     if (route === '/api/warp') {
       try {
         const endpoint = url.searchParams.get('endpoint') || WARP_ENDPOINTS[0];
@@ -186,7 +183,7 @@ async function handleAdmin(request, env, url, route, base, ctx) {
 
   if (route === '/' || route === '') {
     if (await isAuthed(request, env)) {
-      return html(panelPage({ uuid: userID, host, passwordBackend: passwordBackendLabel(env), base }));
+      return html(panelPage({ uuid: userID, host, wsPath, passwordBackend: passwordBackendLabel(env), base }));
     }
     return html(loginPage('', base));
   }
@@ -196,26 +193,6 @@ async function handleAdmin(request, env, url, route, base, ctx) {
 
 function redirectTo(loc) {
   return `<!doctype html><meta http-equiv="refresh" content="0;url=${loc}">跳转中…`;
-}
-
-/**
- * Server-side TCP connectivity + latency test using cloudflare:sockets.
- */
-async function tcpLatencyTest(target) {
-  const [host, portStr] = target.split(':');
-  const port = Number(portStr) || 443;
-  if (!host) return { ok: false, error: 'invalid target' };
-  try {
-    const { connect } = await import('cloudflare:sockets');
-    const start = Date.now();
-    const socket = connect({ hostname: host, port });
-    await socket.opened;
-    const latency = Date.now() - start;
-    await socket.close();
-    return { ok: true, latency, host, port };
-  } catch (e) {
-    return { ok: false, error: String(e && e.message ? e.message : e), host, port };
-  }
 }
 
 export default {

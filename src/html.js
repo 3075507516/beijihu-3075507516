@@ -1,5 +1,7 @@
 // HTML templates for login & admin panel.
-// Aurora / deep-space glassmorphism UI styled for modern browsers.
+// Accessible glass UI with local theme preference and inline branding.
+
+const escapeHtml = (value) => String(value).replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;').replaceAll('\"', '&quot;').replaceAll("'", '&#39;');
 
 export function loginPage(errorMessage = '', base = '') {
   return `<!doctype html>
@@ -8,12 +10,12 @@ export function loginPage(errorMessage = '', base = '') {
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>北极狐 · 登录</title>
-<link rel="icon" href="https://img.icons8.com/fluency/96/fox.png">
+<meta name="theme-color" content="#111827">
 <style>
 :root{--bg:#0b0f19;--card:#111827dd;--accent:#6366f1;--accent-2:#8b5cf6;--text:#f3f4f6;--muted:#9ca3af;--border:#1f2937}
 *{box-sizing:border-box;margin:0;padding:0}
 body{min-height:100vh;display:flex;align-items:center;justify-content:center;background:radial-gradient(ellipse at top,#1e1b4b 0%,#0f172a 45%,#020617 100%);color:var(--text);font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,"PingFang SC",sans-serif;padding:20px}
-.card{width:100%;max-width:420px;background:var(--card);backdrop-filter:blur(16px);border:1px solid rgba(255,255,255,0.08);border-radius:20px;padding:36px;box-shadow:0 25px 50px -12px rgba(0,0,0,0.5)}
+.card{position:relative;width:100%;max-width:420px;background:var(--card);backdrop-filter:blur(16px);border:1px solid rgba(255,255,255,0.08);border-radius:20px;padding:36px;box-shadow:0 25px 50px -12px rgba(0,0,0,0.5)}
 .brand{display:flex;align-items:center;gap:14px;margin-bottom:28px}
 .brand img{width:48px;height:48px;border-radius:12px;background:rgba(255,255,255,0.05);padding:4px}
 .brand h1{font-size:22px;font-weight:700;letter-spacing:-0.5px}
@@ -24,14 +26,34 @@ input[type=password],input[type=text]{width:100%;padding:12px 14px;border-radius
 input:focus{border-color:var(--accent)}
 .btn{width:100%;padding:12px;background:linear-gradient(135deg,var(--accent),var(--accent-2));border:none;border-radius:10px;color:#fff;font-weight:600;font-size:15px;cursor:pointer;margin-top:20px;transition:opacity .2s}
 .btn:hover{opacity:.9}
+.card>.theme-toggle{position:absolute;top:14px;right:14px;border:1px solid var(--border);background:#1e293b;color:var(--text);border-radius:999px;padding:8px 12px;cursor:pointer;font-size:12px}
+.btn-sm{padding:7px 10px;border-radius:8px;border:1px solid var(--border);background:#1e293b;color:var(--text);font-size:12px;cursor:pointer}
 .uuid-hint{margin-top:18px;padding-top:16px;border-top:1px dashed var(--border);font-size:12px;color:var(--muted);line-height:1.6}
 .uuid-hint code{background:#1e293b;padding:2px 6px;border-radius:4px;color:#cbd5e1}
+
+.brand-avatar{width:48px;height:48px;display:grid;place-items:center;border-radius:15px;background:linear-gradient(135deg,#fb923c,#e11d48);box-shadow:0 8px 24px #fb718544;flex:none}.brand-avatar svg{width:40px;height:40px}
+.theme-toggle{font-weight:700;white-space:nowrap}
+.uuid-tools{display:flex;align-items:center;gap:7px;margin-top:9px;flex-wrap:wrap}
+.uuid-tools input{min-width:180px;flex:1;padding:9px 10px;border:1px solid var(--border);border-radius:8px;background:#0f172a;color:var(--text);font:12px ui-monospace,monospace}
+.help-note{font-size:11px;color:var(--muted);margin-top:8px}
+.card{box-shadow:0 22px 60px -25px rgba(0,0,0,.55);border-color:rgba(148,163,184,.18)}
+.node-card,.meta-item,.tab-btn,.pill{transition:background .2s,border-color .2s,transform .2s}
+.node-card:hover{transform:translateY(-1px);border-color:var(--accent)}
+body.theme-light{--bg:#f3f6fc;--card:#ffffffee;--accent:#4f46e5;--accent-2:#7c3aed;--text:#172033;--muted:#5c687b;--border:#d7dfeb;--green:#059669;--yellow:#b45309;--red:#dc2626;background:radial-gradient(ellipse at top,#e8edff 0%,#f6f8fc 56%,#eef2f8 100%);color:var(--text)}
+body.theme-light .card{background:rgba(255,255,255,.9);border-color:#dbe3ef;box-shadow:0 18px 44px -25px #34415d44}
+body.theme-light .meta-item,body.theme-light .tab-btn,body.theme-light .pill,body.theme-light .node-card{background:#f5f7fb;color:var(--text);border-color:#dbe3ef}
+body.theme-light input,body.theme-light textarea,body.theme-light pre{background:#fff!important;color:#172033!important;border-color:#d7dfeb!important}
+body.theme-light .tag-proto{background:#eef2ff;color:#4338ca;border-color:#c7d2fe}
+body.theme-light .tag-best{background:#fff7db;color:#92400e;border-color:#fde68a}
+body.theme-light .uuid-hint code{background:#eef2f7;color:#334155}
+@media(max-width:640px){body{padding:14px}.card{padding:16px}.brand h1{font-size:17px}.node-card{align-items:flex-start;flex-direction:column}.node-actions{width:100%}.node-actions button{flex:1}.header-actions{gap:6px}}
 </style>
 </head>
 <body>
 <div class="card">
+  <button class="theme-toggle" type="button" onclick="toggleTheme()" aria-label="切换日间或夜间模式">☼ / ☾</button>
   <div class="brand">
-    <img src="https://img.icons8.com/fluency/96/fox.png" alt="北极狐">
+    <div class="brand-avatar" role="img" aria-label="北极狐"><svg viewBox="0 0 64 64" aria-hidden="true"><path d="M9 8 27 17q5-3 10 0L55 8l-3 22q6 8 1 18L32 59 11 48q-5-10 1-18L9 8Z" fill="#fb923c"/><path d="M15 31q17-11 34 0-1 13-17 22Q16 44 15 31Z" fill="#fff7ed"/><path d="M20 34q5-4 10 0-1 7-5 8-5-2-5-8Zm14 0q5-4 10 0-1 7-5 8-5-2-5-8Z" fill="#1f2937"/><path d="m28 44 4-3 4 3-4 4-4-4Z" fill="#e11d48"/></svg></div>
     <div>
       <h1>北极狐</h1>
       <p>北 极 欢 迎 你</p>
@@ -44,31 +66,30 @@ input:focus{border-color:var(--accent)}
     <button class="btn" type="submit">登 录</button>
   </form>
   <div class="uuid-hint">
-    <div>初次使用？请确保在 Workers/Pages 环境变量中设置 <code>UUID</code> 与 <code>PASSWORD</code>。</div>
-    <div style="margin-top:6px;">随机 UUID 示例：<code id="sampleUuid">生成中…</code></div>
+    <div>首次部署请生成 UUID，并将其设置为平台的 <code>UUID</code> 加密变量；登录密码设置为 <code>PASSWORD</code>。</div>
+    <div class="uuid-tools"><input id="sampleUuid" type="text" readonly aria-label="新生成的 UUID"><button type="button" class="btn-sm" onclick="generateUuid()">重新生成</button><button type="button" class="btn-sm" onclick="copyUuid()">复制</button></div>
+    <div class="help-note">生成 UUID 只会显示一次，不会自动修改服务端配置。更换后，旧订阅将不再通过鉴权。</div>
   </div>
 </div>
 <script>
-function genUuid(){
-  if(crypto && crypto.randomUUID) return crypto.randomUUID();
-  return 'xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx'.replace(/[xy]/g,function(c){
-    var r=Math.random()*16|0,v=c==='x'?r:(r&0x3|0x8);return v.toString(16);
-  });
-}
-document.getElementById('sampleUuid').innerText = genUuid();
+function generateUuid(){document.getElementById('sampleUuid').value=crypto.randomUUID();}
+async function copyUuid(){const input=document.getElementById('sampleUuid');try{await navigator.clipboard.writeText(input.value);alert('UUID 已复制');}catch{input.select();document.execCommand('copy');alert('UUID 已复制');}}
+function toggleTheme(){const light=document.body.classList.toggle('theme-light');localStorage.setItem('bjh-theme',light?'light':'dark');}
+if(localStorage.getItem('bjh-theme')==='light')document.body.classList.add('theme-light');
+generateUuid();
 </script>
 </body>
 </html>`;
 }
 
-export function panelPage({ uuid, host, passwordBackend, base = '' }) {
+export function panelPage({ uuid, host, wsPath = '', passwordBackend, base = '' }) {
   return `<!doctype html>
 <html lang="zh-CN">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>北极狐 · 多协议可用节点管理</title>
-<link rel="icon" href="https://img.icons8.com/fluency/96/fox.png">
+<title>北极狐 · VLESS 节点中心</title>
+<meta name="theme-color" content="#111827">
 <style>
 :root{--bg:#0b0f19;--card:#111827dd;--accent:#6366f1;--accent-2:#8b5cf6;--text:#f3f4f6;--muted:#9ca3af;--border:#1f2937;--green:#10b981;--yellow:#f59e0b;--red:#ef4444}
 *{box-sizing:border-box;margin:0;padding:0}
@@ -119,19 +140,37 @@ textarea,pre{width:100%;background:#0a0f1d;border:1px solid var(--border);border
 .sub-bar{display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-top:10px}
 
 footer{text-align:center;font-size:12px;color:var(--muted);margin-top:40px;padding-top:20px;border-top:1px solid rgba(255,255,255,0.06)}
+
+.brand-avatar{width:48px;height:48px;display:grid;place-items:center;border-radius:15px;background:linear-gradient(135deg,#fb923c,#e11d48);box-shadow:0 8px 24px #fb718544;flex:none}.brand-avatar svg{width:40px;height:40px}
+.theme-toggle{font-weight:700;white-space:nowrap}
+.uuid-tools{display:flex;align-items:center;gap:7px;margin-top:9px;flex-wrap:wrap}
+.uuid-tools input{min-width:180px;flex:1;padding:9px 10px;border:1px solid var(--border);border-radius:8px;background:#0f172a;color:var(--text);font:12px ui-monospace,monospace}
+.help-note{font-size:11px;color:var(--muted);margin-top:8px}
+.card{box-shadow:0 22px 60px -25px rgba(0,0,0,.55);border-color:rgba(148,163,184,.18)}
+.node-card,.meta-item,.tab-btn,.pill{transition:background .2s,border-color .2s,transform .2s}
+.node-card:hover{transform:translateY(-1px);border-color:var(--accent)}
+body.theme-light{--bg:#f3f6fc;--card:#ffffffee;--accent:#4f46e5;--accent-2:#7c3aed;--text:#172033;--muted:#5c687b;--border:#d7dfeb;--green:#059669;--yellow:#b45309;--red:#dc2626;background:radial-gradient(ellipse at top,#e8edff 0%,#f6f8fc 56%,#eef2f8 100%);color:var(--text)}
+body.theme-light .card{background:rgba(255,255,255,.9);border-color:#dbe3ef;box-shadow:0 18px 44px -25px #34415d44}
+body.theme-light .meta-item,body.theme-light .tab-btn,body.theme-light .pill,body.theme-light .node-card{background:#f5f7fb;color:var(--text);border-color:#dbe3ef}
+body.theme-light input,body.theme-light textarea,body.theme-light pre{background:#fff!important;color:#172033!important;border-color:#d7dfeb!important}
+body.theme-light .tag-proto{background:#eef2ff;color:#4338ca;border-color:#c7d2fe}
+body.theme-light .tag-best{background:#fff7db;color:#92400e;border-color:#fde68a}
+body.theme-light .uuid-hint code{background:#eef2f7;color:#334155}
+@media(max-width:640px){body{padding:14px}.card{padding:16px}.brand h1{font-size:17px}.node-card{align-items:flex-start;flex-direction:column}.node-actions{width:100%}.node-actions button{flex:1}.header-actions{gap:6px}}
 </style>
 </head>
 <body>
 <div class="container">
   <header>
     <div class="brand">
-      <img src="https://img.icons8.com/fluency/96/fox.png" alt="北极狐">
+      <div class="brand-avatar" role="img" aria-label="北极狐"><svg viewBox="0 0 64 64" aria-hidden="true"><path d="M9 8 27 17q5-3 10 0L55 8l-3 22q6 8 1 18L32 59 11 48q-5-10 1-18L9 8Z" fill="#fb923c"/><path d="M15 31q17-11 34 0-1 13-17 22Q16 44 15 31Z" fill="#fff7ed"/><path d="M20 34q5-4 10 0-1 7-5 8-5-2-5-8Zm14 0q5-4 10 0-1 7-5 8-5-2-5-8Z" fill="#1f2937"/><path d="m28 44 4-3 4 3-4 4-4-4Z" fill="#e11d48"/></svg></div>
       <div>
-        <h1>北极狐 · 多协议可用节点中心</h1>
-        <p>全协议实机可用节点 · 最强网络内核 · 抗探测架构</p>
+        <h1>北极狐 · VLESS 节点中心</h1>
+        <p>VLESS over WebSocket · 在当前网络实测隧道</p>
       </div>
     </div>
     <div class="header-actions">
+      <button class="btn-sm theme-toggle" type="button" onclick="toggleTheme()" aria-label="切换日间或夜间模式">☼ / ☾</button>
       <a class="btn-sm" href="${base}/logout">退出登录</a>
     </div>
   </header>
@@ -148,10 +187,10 @@ footer{text-align:center;font-size:12px;color:var(--muted);margin-top:40px;paddi
       </div>
       <div class="meta-item">
         <div class="meta-label">绑定域名 (SNI / Host)</div>
-        <div class="meta-value">${host}</div>
+        <div class="meta-value">${escapeHtml(host)}</div>
       </div>
       <div class="meta-item">
-        <div class="meta-label">多协议全量订阅链接</div>
+        <div class="meta-label">VLESS 订阅地址</div>
         <div class="meta-value" style="display:flex;gap:8px;align-items:center;">
           <input type="text" id="subUrl" readonly value="${base}/sub/${uuid}?type=all" style="flex:1;background:transparent;border:none;color:var(--text);font-size:12px;">
           <button class="btn-sm btn-primary" onclick="copyFullSub()">复制订阅</button>
@@ -161,40 +200,29 @@ footer{text-align:center;font-size:12px;color:var(--muted);margin-top:40px;paddi
   </div>
 
   <div class="nav-tabs">
-    <button class="tab-btn active" onclick="switchTab('nodes')">🌐 可用节点生成区</button>
-    <button class="tab-btn" onclick="switchTab('wireguard')">🛡️ WireGuard (WARP)</button>
-    <button class="tab-btn" onclick="switchTab('clients')">📑 客户端配置 (sing-box / Clash)</button>
-    <button class="tab-btn" onclick="switchTab('guide')">📖 协议说明与抗探测</button>
-    <button class="tab-btn" onclick="switchTab('settings')">⚙️ 设置</button>
+    <button class="tab-btn active" onclick="switchTab('nodes',this)">🌐 VLESS 节点</button>
+    <button class="tab-btn" onclick="switchTab('wireguard',this)">🛡️ WARP 账户</button>
+    <button class="tab-btn" onclick="switchTab('clients',this)">📑 客户端配置 (sing-box / Clash)</button>
+    <button class="tab-btn" onclick="switchTab('guide',this)">📖 协议说明与抗探测</button>
+    <button class="tab-btn" onclick="switchTab('settings',this)">⚙️ 设置</button>
   </div>
 
   <!-- TAB 1: NODES -->
   <div id="tab-nodes" class="tab-content">
     <div class="card">
       <div class="card-title">
-        <span>可用协议节点选择</span>
+        <span>VLESS over WebSocket 节点</span>
         <div style="display:flex;gap:8px;">
           <button class="btn-sm btn-primary" onclick="loadNodes()">🔄 重新生成</button>
-          <button class="btn-sm" onclick="testAllLatency()">⚡ 测试全部连通/延迟</button>
+          <button class="btn-sm" onclick="testAllLatency()">⚡ 从本机测试隧道</button>
           <button class="btn-sm" onclick="copyAllCurrent()">📋 复制当前协议节点</button>
         </div>
       </div>
       <div class="filter-bar">
-        <span style="font-size:12px;color:var(--muted);">可用协议选择:</span>
-        <span class="pill active" onclick="filterProto('all')">全 部 [ALL]</span>
-        <span class="pill" onclick="filterProto('vless')">[VLESS]</span>
-        <span class="pill" onclick="filterProto('vmess')">[VMess]</span>
-        <span class="pill" onclick="filterProto('trojan')">[Trojan]</span>
-        <span class="pill" onclick="filterProto('shadowsocks')">[Shadowsocks]</span>
-        <span class="pill" onclick="filterProto('socks')">[SOCKS]</span>
-        <span class="pill" onclick="filterProto('http')">[HTTP]</span>
-        <span class="pill" onclick="filterProto('wireguard')">[Wireguard]</span>
-        <span class="pill" onclick="filterProto('hysteria2')">[Hysteria2]</span>
-        <span style="margin-left:auto;">
-          <span class="pill" id="filterBest" onclick="toggleOnlyBest()">⭐ 仅看最佳推荐</span>
-        </span>
+        <span style="font-size:12px;color:var(--muted);">当前 Worker 实现协议：VLESS over WebSocket</span>
+        <span class="pill active" onclick="filterProto('vless',this)">[VLESS]</span>
       </div>
-      <div id="nodeList" class="node-list">加载中…</div>
+      <div id="nodeList" class="node-list">加载中…</div><p class="help-note">测试会从当前浏览器实际建立 VLESS 隧道并请求 example.com，因此可反映当前网络到此 Worker 的链路；仍需用目标客户端和当地运营商复测。</p><p class="help-note">注意：探测使用浏览器所在网络，经当前部署域名建立真实 VLESS 隧道并请求 example.com；这比服务器侧 TCP 探测更能反映你当前运营商的访问情况。大陆网络表现仍需在实际使用地点测试。</p>
     </div>
   </div>
 
@@ -202,10 +230,10 @@ footer{text-align:center;font-size:12px;color:var(--muted);margin-top:40px;paddi
   <div id="tab-wireguard" class="tab-content" style="display:none;">
     <div class="card">
       <div class="card-title">
-        <span>🛡️ Cloudflare WARP (WireGuard) 专属极速节点生成</span>
+        <span>🛡️ Cloudflare WARP (WireGuard) 配置申请</span>
         <button class="btn-sm btn-primary" onclick="genWarp()">立即免密注册并生成</button>
       </div>
-      <p style="font-size:13px;color:var(--muted);margin-bottom:14px;">通过 Cloudflare 官方 API 实时生成独立 WireGuard 密钥与 IPv4/IPv6 真实配额，原生支持 UDP 传输，可直接导入 WireGuard、Shadowrocket 或 sing-box 客户端。</p>
+      <p style="font-size:13px;color:var(--muted);margin-bottom:14px;">此操作通过 Cloudflare WARP 注册接口申请独立 WireGuard 配置。它与本项目的 VLESS Worker 隧道独立，接口可用性及客户端连通性取决于 Cloudflare 服务和你的网络，请在实际客户端中测试。</p>
       <div id="warpResult" style="display:none;">
         <div class="meta-label">WireGuard 标准配置文件 (.conf)</div>
         <textarea id="warpConf" rows="7" readonly></textarea>
@@ -221,14 +249,14 @@ footer{text-align:center;font-size:12px;color:var(--muted);margin-top:40px;paddi
   <div id="tab-clients" class="tab-content" style="display:none;">
     <div class="card">
       <div class="card-title">
-        <span>sing-box 完整 Outbounds 配置 (JSON)</span>
+        <span>sing-box VLESS Outbound 配置 (JSON)</span>
         <button class="btn-sm" onclick="copyText('singboxJson')">复制 JSON</button>
       </div>
       <textarea id="singboxJson" rows="8" readonly>点击生成后获取…</textarea>
     </div>
     <div class="card">
       <div class="card-title">
-        <span>Clash Meta (Mihomo) Proxies 配置 (YAML)</span>
+        <span>Clash Meta (Mihomo) VLESS Proxy 配置 (YAML)</span>
         <button class="btn-sm" onclick="copyText('clashYaml')">复制 YAML</button>
       </div>
       <textarea id="clashYaml" rows="8" readonly>点击生成后获取…</textarea>
@@ -238,14 +266,13 @@ footer{text-align:center;font-size:12px;color:var(--muted);margin-top:40px;paddi
   <!-- TAB 4: GUIDE -->
   <div id="tab-guide" class="tab-content" style="display:none;">
     <div class="card">
-      <div class="card-title">📖 8 大协议运行机制与抗封锁说明</div>
+      <div class="card-title">📖 协议能力与网络说明</div>
       <div style="font-size:13px;line-height:1.8;color:#cbd5e1;">
-        <p><strong>1. [VLESS] 与 [VMess]：</strong>基于 WebSocket + TLS，完美穿透各类严格防火墙与运营商 QoS，使用全新内核处理 Early Data，保障 100% 极速畅通。</p>
-        <p><strong>2. [Trojan] 与 [Shadowsocks]：</strong>经典防识别协议，包装在 WebSocket 安全通道内，无缝兼容各大主力客户端。</p>
-        <p><strong>3. [SOCKS] 与 [HTTP]：</strong>支持作为浏览器与系统全局原生代理使用，开箱即用，免额外客户端插件。</p>
-        <p><strong>4. [WireGuard]：</strong>直接连接 Cloudflare 骨干网络（WARP），原生支持 UDP，完美运行游戏与语音。</p>
-        <p><strong>5. [Hysteria2]：</strong>支持基于自建节点与端口跳跃的高速 UDP 传输协议，抗恶劣网络丢包。</p>
-        <p><strong>6. 抗平台侦测机制：</strong>支持 <code>ADMIN_PATH</code>（隐藏后台路径）、<code>FAKE_WEBSITE</code>（透明伪装正常博客/站标）和主动黑名单扫描器特征识别阻断，全方位防止扫描探针打标。</p>
+        <p><strong>当前实际实现：</strong>本 Worker 的代理核心仅处理 VLESS over WebSocket。节点地址默认使用你部署的域名；不会再将无关的公共 Anycast IP 或第三方域名伪装成可用节点。</p>
+        <p><strong>大陆网络：</strong>Workers/Pages 默认域名和全球边缘线路不保证在所有大陆运营商网络可达。优先绑定你控制的自定义域名；域名接入/备案及中国大陆加速需符合当地规定。必须从实际使用的电信、联通、移动网络分别导入配置并测试。将域名换成任意 Cloudflare IP 不会自动解决阻断。</p>
+        <p><strong>候选地址：</strong><code>PREFERRED_IPS</code> 只应填写你自己测得可达、且 TLS SNI/Host 仍能路由到此 Worker 的地址。控制台中的本机隧道测试测当前部署域名，不会证明列表里的每个候选 IP 都可用。</p>
+        <p><strong>其他协议：</strong>本仓库不会生成 VMess、Trojan、Shadowsocks、SOCKS、HTTP、TUIC 或 Hysteria2 的虚假配置。Cloudflare Workers 入站并不提供 QUIC/TUIC 服务；WARP 凭据登记与本 Worker 的 VLESS 入站是两件事。</p>
+        <p><strong>隐藏管理入口：</strong>可通过 <code>ADMIN_PATH</code> 配置入口路径；它是降低无意暴露的措施，不替代强密码与访问控制。</p>
       </div>
     </div>
   </div>
@@ -254,6 +281,11 @@ footer{text-align:center;font-size:12px;color:var(--muted);margin-top:40px;paddi
   <div id="tab-settings" class="tab-content" style="display:none;">
     <div class="card">
       <div class="card-title">⚙️ 面板设置</div>
+      <div class="uuid-hint" style="margin:0 0 20px;padding:0;border:0;">
+        <div>当前节点 UUID：<code>${escapeHtml(uuid)}</code>。如需更换，请生成后在托管平台更新加密变量 <code>UUID</code> 并重新部署。</div>
+        <div class="uuid-tools"><input id="newUuid" type="text" readonly aria-label="新生成的 UUID"><button class="btn-sm" type="button" onclick="generatePanelUuid()">生成 UUID</button><button class="btn-sm" type="button" onclick="copyPanelUuid()">复制 UUID</button></div>
+        <div class="help-note">此处生成不会立即轮换服务端 UUID，避免当前节点和订阅突然失效。</div>
+      </div>
       <div style="max-width:400px;">
         <div class="meta-label">在线修改面板密码</div>
         <input type="password" id="newPass" placeholder="输入新密码" style="width:100%;padding:10px;border-radius:8px;border:1px solid var(--border);background:#0f172a;color:var(--text);margin-bottom:10px;">
@@ -264,37 +296,38 @@ footer{text-align:center;font-size:12px;color:var(--muted);margin-top:40px;paddi
   </div>
 
   <footer>
-    &copy; 北极狐 · 北极欢迎你 · 全协议节点生成项目
+    &copy; 北极狐 · 北极欢迎你 · VLESS over WebSocket
   </footer>
 </div>
 
 <script>
+const TEST_UUID=${JSON.stringify(uuid)};
+const TEST_WS_PATH=${JSON.stringify(wsPath || '/?ed=2560')};
 let allNodes = [];
+function toggleTheme(){const light=document.body.classList.toggle('theme-light');localStorage.setItem('bjh-theme',light?'light':'dark');}
+if(localStorage.getItem('bjh-theme')==='light')document.body.classList.add('theme-light');
+function generatePanelUuid(){document.getElementById('newUuid').value=crypto.randomUUID();}
+async function copyPanelUuid(){const input=document.getElementById('newUuid');try{await navigator.clipboard.writeText(input.value);alert('UUID 已复制');}catch{input.select();document.execCommand('copy');alert('UUID 已复制');}}
+generatePanelUuid();
 let currentProto = 'all';
-let onlyBest = false;
 
-function switchTab(name){
+function switchTab(name,button){
   document.querySelectorAll('.tab-btn').forEach(b => b.classList.remove('active'));
   document.querySelectorAll('.tab-content').forEach(c => c.style.display = 'none');
-  event.target.classList.add('active');
+  button.classList.add('active');
   const target = document.getElementById('tab-' + name);
   if(target) target.style.display = 'block';
 }
 
-function filterProto(proto){
+function filterProto(proto,button){
   currentProto = proto;
   document.querySelectorAll('.filter-bar .pill').forEach(p => {
-    if(p.id !== 'filterBest') p.classList.remove('active');
+    p.classList.remove('active');
   });
-  event.target.classList.add('active');
+  button.classList.add('active');
   renderNodes();
 }
 
-function toggleOnlyBest(){
-  onlyBest = !onlyBest;
-  document.getElementById('filterBest').classList.toggle('active', onlyBest);
-  renderNodes();
-}
 
 async function loadNodes(){
   const container = document.getElementById('nodeList');
@@ -311,14 +344,13 @@ async function loadNodes(){
   }
 }
 
+function escapeMarkup(value){return String(value).replaceAll('&','&amp;').replaceAll('<','&lt;').replaceAll('>','&gt;').replaceAll('\"','&quot;').replaceAll("'",'&#39;');}
+
 function renderNodes(){
   const container = document.getElementById('nodeList');
   let filtered = allNodes;
   if(currentProto !== 'all'){
     filtered = filtered.filter(n => n.type === currentProto);
-  }
-  if(onlyBest){
-    filtered = filtered.filter(n => n.isBest);
   }
 
   if(filtered.length === 0){
@@ -331,47 +363,38 @@ function renderNodes(){
       <div class="node-info">
         <div class="node-name">
           <span class="status-dot dot-idle" id="dot-\${i}"></span>
-          <span class="tag-badge tag-proto">\${n.type.toUpperCase()}</span>
+          <span class="tag-badge tag-proto">\${escapeMarkup(n.type.toUpperCase())}</span>
           \${n.isBest ? '<span class="tag-badge tag-best">⭐ 最佳推荐</span>' : ''}
-          <span>\${n.name}</span>
+          <span>\${escapeMarkup(n.name)}</span>
         </div>
-        <div class="node-detail">地址: \${n.address}:\${n.port} <span id="lat-\${i}" style="margin-left:8px;color:var(--muted);"></span></div>
+        <div class="node-detail">地址: \${escapeMarkup(n.address)}:\${n.port} <span id="lat-\${i}" style="margin-left:8px;color:var(--muted);"></span></div>
       </div>
       <div class="node-actions">
-        <button class="btn-sm" onclick="testSingleLatency('\${n.address}', \${n.port}, \${i})">测试</button>
+        <button class="btn-sm" onclick="testTunnel(\${i})">本机测试</button>
         <button class="btn-sm btn-primary" onclick="copyLink('\${encodeURIComponent(n.link)}')">复制节点</button>
       </div>
     </div>
   \`).join('');
 }
 
-async function testSingleLatency(addr, port, idx){
-  const dot = document.getElementById('dot-' + idx);
-  const lat = document.getElementById('lat-' + idx);
-  if(lat) lat.innerText = '测试中…';
-  try{
-    const res = await fetch(\`${base}/api/test?target=\${encodeURIComponent(addr + ':' + port)}\`);
-    const data = await res.json();
-    if(data.ok){
-      if(dot) dot.className = 'status-dot dot-ok';
-      if(lat) { lat.innerText = data.latency + ' ms'; lat.style.color = 'var(--green)'; }
-    }else{
-      if(dot) dot.className = 'status-dot dot-err';
-      if(lat) { lat.innerText = '连接超时'; lat.style.color = 'var(--red)'; }
-    }
-  }catch(e){
-    if(dot) dot.className = 'status-dot dot-err';
-    if(lat) { lat.innerText = '失败'; lat.style.color = 'var(--red)'; }
-  }
+async function testTunnel(idx){
+  const dot=document.getElementById('dot-'+idx),lat=document.getElementById('lat-'+idx);
+  if(lat)lat.innerText='正在从本机建立隧道…';
+  const wsUrl=new URL(TEST_WS_PATH,location.href);
+  wsUrl.protocol=location.protocol==='https:'?'wss:':'ws:';
+  const ws=new WebSocket(wsUrl);ws.binaryType='arraybuffer';
+  const timer=setTimeout(()=>{ws.close();if(lat){lat.innerText='超时/当前网络不可达';lat.style.color='var(--red)';}if(dot)dot.className='status-dot dot-err';},10000);
+  ws.onopen=()=>{
+    const id=TEST_UUID.replaceAll('-','').match(/../g).map(x=>parseInt(x,16));
+    const target=new TextEncoder().encode('example.com');
+    const req=new TextEncoder().encode('GET / HTTP/1.1\\r\\nHost: example.com\\r\\nConnection: close\\r\\n\\r\\n');
+    const packet=new Uint8Array(1+16+1+1+2+1+1+target.length+req.length);let i=0;
+    packet[i++]=0;packet.set(id,i);i+=16;packet[i++]=0;packet[i++]=1;packet[i++]=0;packet[i++]=80;packet[i++]=2;packet[i++]=target.length;packet.set(target,i);i+=target.length;packet.set(req,i);ws.send(packet);
+  };
+  ws.onmessage=(event)=>{clearTimeout(timer);const text=new TextDecoder().decode(new Uint8Array(event.data).slice(2));const ok=text.includes('HTTP/1.0 ')||text.includes('HTTP/1.1 ');if(dot)dot.className='status-dot '+(ok?'dot-ok':'dot-err');if(lat){lat.innerText=ok?'隧道与目标站响应正常':'隧道未返回有效响应';lat.style.color=ok?'var(--green)':'var(--red)';}ws.close();};
+  ws.onerror=()=>{clearTimeout(timer);if(dot)dot.className='status-dot dot-err';if(lat){lat.innerText='WebSocket 建连失败';lat.style.color='var(--red)';}};
 }
-
-async function testAllLatency(){
-  const cards = document.querySelectorAll('.node-card');
-  for(let i = 0; i < cards.length; i++){
-    const btn = cards[i].querySelector('button');
-    if(btn) btn.click();
-  }
-}
+function testAllLatency(){document.querySelectorAll('.node-card').forEach((_,i)=>testTunnel(i));}
 
 function copyLink(encLink){
   navigator.clipboard.writeText(decodeURIComponent(encLink)).then(() => alert('节点链接已复制到剪贴板！'));
@@ -387,7 +410,7 @@ function copyAllCurrent(){
 
 function copyFullSub(){
   const subUrl = window.location.origin + document.getElementById('subUrl').value;
-  navigator.clipboard.writeText(subUrl).then(() => alert('全协议订阅链接已复制：' + subUrl));
+  navigator.clipboard.writeText(subUrl).then(() => alert('VLESS 订阅地址已复制：' + subUrl));
 }
 
 function copyText(elemId){

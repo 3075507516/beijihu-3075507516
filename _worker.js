@@ -301,19 +301,7 @@ async function handleUdpDns(server, rawChunk, version) {
 }
 
 // src/nodes.js
-var DEFAULT_PREFERRED = [
-  { addr: "104.16.0.0", note: "\u2B50\u6700\u4F73\u63A8\u8350\xB7CF\u5B98\u65B9Anycast", tag: "best", port: 443 },
-  { addr: "104.17.0.0", note: "\u2B50\u6700\u4F73\u63A8\u8350\xB7\u5B98\u65B9\u9AD8\u901FIP", tag: "best", port: 443 },
-  { addr: "162.159.192.1", note: "\u26A1\u6781\u901F\xB7WARP\u4F18\u9009", tag: "speed", port: 443 },
-  { addr: "104.18.0.0", note: "\u{1F6E1}\uFE0F\u6297\u5C01\u9501\xB7\u5B98\u65B9IPv4", tag: "stable", port: 8443 },
-  { addr: "icook.hk", note: "\u7535\u4FE1/\u8054\u901A\u4F18\u9009\xB7\u9999\u6E2F\u8282\u70B9", tag: "speed", port: 443 },
-  { addr: "time.is", note: "\u901A\u7528\u4F18\u9009\xB7\u9AD8\u53EF\u7528", tag: "stable", port: 2053 },
-  { addr: "visa.com.sg", note: "\u79FB\u52A8\u4F18\u9009\xB7\u65B0\u52A0\u5761", tag: "speed", port: 2083 },
-  { addr: "www.visa.com.tw", note: "\u4E9A\u592A\u4F18\u9009\xB7\u53F0\u6E7E\u8282\u70B9", tag: "speed", port: 2087 },
-  { addr: "cf.090227.xyz", note: "\u793E\u533A\u7CBE\u9009\xB7\u4F4E\u5EF6\u8FDF", tag: "speed", port: 2096 },
-  { addr: "japan.com", note: "\u65E5\u672C\u4F18\u9009\xB7\u4E1C\u4EAC\u8282\u70B9", tag: "speed", port: 443 }
-];
-var TLS_PORTS = [443, 8443, 2053, 2083, 2087, 2096];
+var DEFAULT_PREFERRED = [];
 var DEFAULT_WS_PATH = "/?ed=2560";
 function toBase64(str) {
   if (typeof btoa === "function") {
@@ -335,7 +323,7 @@ function normalizeWsPath(p) {
   return path;
 }
 function parsePreferred(envValue) {
-  if (!envValue) return DEFAULT_PREFERRED;
+  if (!envValue) return [];
   const items = String(envValue).split(/[\n,]+/).map((s) => s.trim()).filter(Boolean).map((s) => {
     const [addr, note] = s.split("#");
     return { addr: addr.trim(), note: (note || "\u81EA\u5B9A\u4E49").trim() };
@@ -355,196 +343,46 @@ function vlessLink({ uuid, address, port, host, name, wsPath }) {
   });
   return `vless://${uuid}@${address}:${port}?${params.toString()}#${encodeURIComponent(name)}`;
 }
-function vmessLink({ uuid, address, port, host, name, wsPath }) {
-  const vmessConfig = {
-    v: "2",
-    ps: name,
-    add: address,
-    port: String(port),
-    id: uuid,
-    aid: "0",
-    scy: "auto",
-    net: "ws",
-    type: "none",
-    host,
-    path: wsPath || DEFAULT_WS_PATH,
-    tls: "tls",
-    sni: host,
-    alpn: "h2,http/1.1",
-    fp: "chrome"
-  };
-  const jsonStr = JSON.stringify(vmessConfig);
-  const base64 = toBase64(jsonStr);
-  return `vmess://${base64}`;
-}
-function trojanLink({ password, address, port, host, name, wsPath }) {
-  const params = new URLSearchParams({
-    security: "tls",
-    sni: host,
-    alpn: "h2,http/1.1",
-    type: "ws",
-    host,
-    path: wsPath || DEFAULT_WS_PATH
-  });
-  return `trojan://${encodeURIComponent(password)}@${address}:${port}?${params.toString()}#${encodeURIComponent(name)}`;
-}
-function shadowsocksLink({ password, address, port, host, name, wsPath }) {
-  const method = "chacha20-ietf-poly1305";
-  const userInfo = `${method}:${password}`;
-  const base64User = toBase64(userInfo);
-  const pluginStr = `v2ray-plugin;tls;host=${host};path=${wsPath || DEFAULT_WS_PATH}`;
-  const pluginParam = encodeURIComponent(pluginStr);
-  return `ss://${base64User}@${address}:${port}/?plugin=${pluginParam}#${encodeURIComponent(name)}`;
-}
-function socksLink({ uuid, password, address, port, host, name }) {
-  const user = encodeURIComponent(uuid);
-  const pass = encodeURIComponent(password);
-  return `socks5://${user}:${pass}@${address}:${port}#${encodeURIComponent(name)}`;
-}
-function httpLink({ uuid, password, address, port, host, name }) {
-  const user = encodeURIComponent(uuid);
-  const pass = encodeURIComponent(password);
-  return `https://${user}:${pass}@${address}:${port}#${encodeURIComponent(name)}`;
-}
-function wireguardLink({ address, port, name, publicKey, privateKey, clientIp }) {
-  const pub = publicKey || "bmXOC+F1FxEMF9dyiK2H5/1SUtzH0JuVo51h2wMbgyo=";
-  const priv = privateKey || "aGVsby13b3JsZC1wcml2YXRlLWtleS1kZW1vCg==";
-  const ip = clientIp || "172.16.0.2/32";
-  return `wireguard://${priv}@${address}:${port}?publickey=${encodeURIComponent(pub)}&address=${encodeURIComponent(ip)}#${encodeURIComponent(name)}`;
-}
-function hysteria2Link({ password, address, port, host, name }) {
-  const params = new URLSearchParams({
-    sni: host,
-    insecure: "1",
-    alpn: "h3"
-  });
-  return `hy2://${encodeURIComponent(password)}@${address}:${port}?${params.toString()}#${encodeURIComponent(name)}`;
-}
-function tuicLink({ uuid, password, address, port, host, name }) {
-  const params = new URLSearchParams({
-    congestion_control: "bbr",
-    alpn: "h3",
-    sni: host,
-    udp_relay_mode: "native",
-    allow_insecure: "1"
-  });
-  return `tuic://${uuid}:${password}@${address}:${port}?${params.toString()}#${encodeURIComponent(name)}`;
-}
 function buildNodes(cfg) {
   const uuid = cfg.uuid;
   const host = cfg.host;
-  const password = cfg.password || uuid;
-  const count = cfg.count || 10;
   const preferred = parsePreferred(cfg.preferred);
+  const endpoints = preferred.length ? preferred : [{
+    addr: host,
+    note: "\u90E8\u7F72\u57DF\u540D\u9ED8\u8BA4\u5165\u53E3\uFF08\u8BF7\u4ECE\u5927\u9646\u7F51\u7EDC\u5B9E\u6D4B\uFF09",
+    tag: "stable",
+    port: 443
+  }];
   const wsPath = normalizeWsPath(cfg.wsPath);
+  const requestedCount = Math.max(1, Math.min(Number(cfg.count) || endpoints.length, 50));
+  const count = preferred.length ? requestedCount : 1;
   const vless = [];
-  const vmess = [];
-  const trojan = [];
-  const shadowsocks = [];
-  const socks = [];
-  const http = [];
-  const wireguard = [];
-  const hysteria2 = [];
-  const tuic = [];
   for (let i = 0; i < count; i++) {
-    const p = preferred[i % preferred.length];
-    const port = p.port || (i < 2 ? 443 : TLS_PORTS[i % TLS_PORTS.length]);
-    const isBest = i < 2 || p.tag === "best" || p.note.includes("\u6700\u4F73\u63A8\u8350");
-    const prefix = isBest ? "\u5317\u6781\u72D0-\u2B50\u63A8\u8350" : "\u5317\u6781\u72D0";
+    const p = endpoints[i % endpoints.length];
+    const port = p.port || 443;
     const indexStr = String(i + 1).padStart(2, "0");
-    const vlessName = `${prefix}-VLESS-${indexStr}-${p.note}`;
+    const name = `\u5317\u6781\u72D0-VLESS-${indexStr}-${p.note}`;
     vless.push({
       type: "vless",
-      name: vlessName,
+      name,
       address: p.addr,
       port,
-      isBest,
-      link: vlessLink({ uuid, address: p.addr, port, host, name: vlessName, wsPath })
-    });
-    const vmessName = `${prefix}-VMess-${indexStr}-${p.note}`;
-    vmess.push({
-      type: "vmess",
-      name: vmessName,
-      address: p.addr,
-      port,
-      isBest,
-      link: vmessLink({ uuid, address: p.addr, port, host, name: vmessName, wsPath })
-    });
-    const trojanName = `${prefix}-Trojan-${indexStr}-${p.note}`;
-    trojan.push({
-      type: "trojan",
-      name: trojanName,
-      address: p.addr,
-      port,
-      isBest,
-      link: trojanLink({ password, address: p.addr, port, host, name: trojanName, wsPath })
-    });
-    const ssName = `${prefix}-SS-${indexStr}-${p.note}`;
-    shadowsocks.push({
-      type: "shadowsocks",
-      name: ssName,
-      address: p.addr,
-      port,
-      isBest,
-      link: shadowsocksLink({ password, address: p.addr, port, host, name: ssName, wsPath })
-    });
-    const socksName = `${prefix}-SOCKS5-${indexStr}-${p.note}`;
-    socks.push({
-      type: "socks",
-      name: socksName,
-      address: p.addr,
-      port,
-      isBest,
-      link: socksLink({ uuid, password, address: p.addr, port, host, name: socksName })
-    });
-    const httpName = `${prefix}-HTTP-${indexStr}-${p.note}`;
-    http.push({
-      type: "http",
-      name: httpName,
-      address: p.addr,
-      port,
-      isBest,
-      link: httpLink({ uuid, password, address: p.addr, port, host, name: httpName })
-    });
-    const wgName = `${prefix}-Wireguard-${indexStr}-${p.note}`;
-    wireguard.push({
-      type: "wireguard",
-      name: wgName,
-      address: p.addr === "104.16.0.0" ? "162.159.192.1" : p.addr,
-      port: 2408,
-      isBest,
-      link: wireguardLink({ address: p.addr === "104.16.0.0" ? "162.159.192.1" : p.addr, port: 2408, name: wgName })
-    });
-    const hy2Name = `${prefix}-Hysteria2-${indexStr}-${p.note}`;
-    hysteria2.push({
-      type: "hysteria2",
-      name: hy2Name,
-      address: p.addr,
-      port: 8443,
-      isBest,
-      link: hysteria2Link({ password, address: p.addr, port: 8443, host, name: hy2Name })
-    });
-    const tuicName = `${prefix}-TUIC-${indexStr}-${p.note}`;
-    tuic.push({
-      type: "tuic",
-      name: tuicName,
-      address: p.addr,
-      port,
-      isBest,
-      link: tuicLink({ uuid, password, address: p.addr, port, host, name: tuicName })
+      isBest: p.tag === "best" || p.note.includes("\u6700\u4F73\u63A8\u8350"),
+      link: vlessLink({ uuid, address: p.addr, port, host, name, wsPath })
     });
   }
+  const empty = [];
   return {
     vless,
-    vmess,
-    trojan,
-    shadowsocks,
-    socks,
-    http,
-    wireguard,
-    hysteria2,
-    tuic,
-    items: [...vless, ...vmess, ...trojan, ...shadowsocks, ...socks, ...http, ...wireguard, ...hysteria2]
+    vmess: empty,
+    trojan: empty,
+    shadowsocks: empty,
+    socks: empty,
+    http: empty,
+    wireguard: empty,
+    hysteria2: empty,
+    tuic: empty,
+    items: vless
   };
 }
 function buildSingboxOutbounds(cfg) {
@@ -774,14 +612,7 @@ function buildSubscription(cfg, type = "all") {
       break;
     case "all":
     default:
-      targetNodes = [
-        ...nodes.vless,
-        ...nodes.vmess,
-        ...nodes.trojan,
-        ...nodes.shadowsocks,
-        ...nodes.wireguard,
-        ...nodes.hysteria2
-      ];
+      targetNodes = nodes.vless;
       break;
   }
   const plain = targetNodes.map((n) => n.link).join("\n");
@@ -790,7 +621,6 @@ function buildSubscription(cfg, type = "all") {
 
 // src/auth.js
 var COOKIE_NAME = "bjh_session";
-var DEFAULT_PASSWORD = "admin";
 async function resolvePassword(env) {
   if (env.DB && typeof env.DB.prepare === "function") {
     try {
@@ -806,7 +636,7 @@ async function resolvePassword(env) {
     } catch {
     }
   }
-  return env.PASSWORD || DEFAULT_PASSWORD;
+  return env.PASSWORD || "";
 }
 async function savePassword(env, password) {
   if (env.DB && typeof env.DB.prepare === "function") {
@@ -884,6 +714,7 @@ async function isAuthed(request, env) {
 }
 
 // src/html.js
+var escapeHtml = (value) => String(value).replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;").replaceAll('"', "&quot;").replaceAll("'", "&#39;");
 function loginPage(errorMessage = "", base = "") {
   return `<!doctype html>
 <html lang="zh-CN">
@@ -891,12 +722,12 @@ function loginPage(errorMessage = "", base = "") {
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>\u5317\u6781\u72D0 \xB7 \u767B\u5F55</title>
-<link rel="icon" href="https://img.icons8.com/fluency/96/fox.png">
+<meta name="theme-color" content="#111827">
 <style>
 :root{--bg:#0b0f19;--card:#111827dd;--accent:#6366f1;--accent-2:#8b5cf6;--text:#f3f4f6;--muted:#9ca3af;--border:#1f2937}
 *{box-sizing:border-box;margin:0;padding:0}
 body{min-height:100vh;display:flex;align-items:center;justify-content:center;background:radial-gradient(ellipse at top,#1e1b4b 0%,#0f172a 45%,#020617 100%);color:var(--text);font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,"PingFang SC",sans-serif;padding:20px}
-.card{width:100%;max-width:420px;background:var(--card);backdrop-filter:blur(16px);border:1px solid rgba(255,255,255,0.08);border-radius:20px;padding:36px;box-shadow:0 25px 50px -12px rgba(0,0,0,0.5)}
+.card{position:relative;width:100%;max-width:420px;background:var(--card);backdrop-filter:blur(16px);border:1px solid rgba(255,255,255,0.08);border-radius:20px;padding:36px;box-shadow:0 25px 50px -12px rgba(0,0,0,0.5)}
 .brand{display:flex;align-items:center;gap:14px;margin-bottom:28px}
 .brand img{width:48px;height:48px;border-radius:12px;background:rgba(255,255,255,0.05);padding:4px}
 .brand h1{font-size:22px;font-weight:700;letter-spacing:-0.5px}
@@ -907,14 +738,34 @@ input[type=password],input[type=text]{width:100%;padding:12px 14px;border-radius
 input:focus{border-color:var(--accent)}
 .btn{width:100%;padding:12px;background:linear-gradient(135deg,var(--accent),var(--accent-2));border:none;border-radius:10px;color:#fff;font-weight:600;font-size:15px;cursor:pointer;margin-top:20px;transition:opacity .2s}
 .btn:hover{opacity:.9}
+.card>.theme-toggle{position:absolute;top:14px;right:14px;border:1px solid var(--border);background:#1e293b;color:var(--text);border-radius:999px;padding:8px 12px;cursor:pointer;font-size:12px}
+.btn-sm{padding:7px 10px;border-radius:8px;border:1px solid var(--border);background:#1e293b;color:var(--text);font-size:12px;cursor:pointer}
 .uuid-hint{margin-top:18px;padding-top:16px;border-top:1px dashed var(--border);font-size:12px;color:var(--muted);line-height:1.6}
 .uuid-hint code{background:#1e293b;padding:2px 6px;border-radius:4px;color:#cbd5e1}
+
+.brand-avatar{width:48px;height:48px;display:grid;place-items:center;border-radius:15px;background:linear-gradient(135deg,#fb923c,#e11d48);box-shadow:0 8px 24px #fb718544;flex:none}.brand-avatar svg{width:40px;height:40px}
+.theme-toggle{font-weight:700;white-space:nowrap}
+.uuid-tools{display:flex;align-items:center;gap:7px;margin-top:9px;flex-wrap:wrap}
+.uuid-tools input{min-width:180px;flex:1;padding:9px 10px;border:1px solid var(--border);border-radius:8px;background:#0f172a;color:var(--text);font:12px ui-monospace,monospace}
+.help-note{font-size:11px;color:var(--muted);margin-top:8px}
+.card{box-shadow:0 22px 60px -25px rgba(0,0,0,.55);border-color:rgba(148,163,184,.18)}
+.node-card,.meta-item,.tab-btn,.pill{transition:background .2s,border-color .2s,transform .2s}
+.node-card:hover{transform:translateY(-1px);border-color:var(--accent)}
+body.theme-light{--bg:#f3f6fc;--card:#ffffffee;--accent:#4f46e5;--accent-2:#7c3aed;--text:#172033;--muted:#5c687b;--border:#d7dfeb;--green:#059669;--yellow:#b45309;--red:#dc2626;background:radial-gradient(ellipse at top,#e8edff 0%,#f6f8fc 56%,#eef2f8 100%);color:var(--text)}
+body.theme-light .card{background:rgba(255,255,255,.9);border-color:#dbe3ef;box-shadow:0 18px 44px -25px #34415d44}
+body.theme-light .meta-item,body.theme-light .tab-btn,body.theme-light .pill,body.theme-light .node-card{background:#f5f7fb;color:var(--text);border-color:#dbe3ef}
+body.theme-light input,body.theme-light textarea,body.theme-light pre{background:#fff!important;color:#172033!important;border-color:#d7dfeb!important}
+body.theme-light .tag-proto{background:#eef2ff;color:#4338ca;border-color:#c7d2fe}
+body.theme-light .tag-best{background:#fff7db;color:#92400e;border-color:#fde68a}
+body.theme-light .uuid-hint code{background:#eef2f7;color:#334155}
+@media(max-width:640px){body{padding:14px}.card{padding:16px}.brand h1{font-size:17px}.node-card{align-items:flex-start;flex-direction:column}.node-actions{width:100%}.node-actions button{flex:1}.header-actions{gap:6px}}
 </style>
 </head>
 <body>
 <div class="card">
+  <button class="theme-toggle" type="button" onclick="toggleTheme()" aria-label="\u5207\u6362\u65E5\u95F4\u6216\u591C\u95F4\u6A21\u5F0F">\u263C / \u263E</button>
   <div class="brand">
-    <img src="https://img.icons8.com/fluency/96/fox.png" alt="\u5317\u6781\u72D0">
+    <div class="brand-avatar" role="img" aria-label="\u5317\u6781\u72D0"><svg viewBox="0 0 64 64" aria-hidden="true"><path d="M9 8 27 17q5-3 10 0L55 8l-3 22q6 8 1 18L32 59 11 48q-5-10 1-18L9 8Z" fill="#fb923c"/><path d="M15 31q17-11 34 0-1 13-17 22Q16 44 15 31Z" fill="#fff7ed"/><path d="M20 34q5-4 10 0-1 7-5 8-5-2-5-8Zm14 0q5-4 10 0-1 7-5 8-5-2-5-8Z" fill="#1f2937"/><path d="m28 44 4-3 4 3-4 4-4-4Z" fill="#e11d48"/></svg></div>
     <div>
       <h1>\u5317\u6781\u72D0</h1>
       <p>\u5317 \u6781 \u6B22 \u8FCE \u4F60</p>
@@ -927,30 +778,29 @@ input:focus{border-color:var(--accent)}
     <button class="btn" type="submit">\u767B \u5F55</button>
   </form>
   <div class="uuid-hint">
-    <div>\u521D\u6B21\u4F7F\u7528\uFF1F\u8BF7\u786E\u4FDD\u5728 Workers/Pages \u73AF\u5883\u53D8\u91CF\u4E2D\u8BBE\u7F6E <code>UUID</code> \u4E0E <code>PASSWORD</code>\u3002</div>
-    <div style="margin-top:6px;">\u968F\u673A UUID \u793A\u4F8B\uFF1A<code id="sampleUuid">\u751F\u6210\u4E2D\u2026</code></div>
+    <div>\u9996\u6B21\u90E8\u7F72\u8BF7\u751F\u6210 UUID\uFF0C\u5E76\u5C06\u5176\u8BBE\u7F6E\u4E3A\u5E73\u53F0\u7684 <code>UUID</code> \u52A0\u5BC6\u53D8\u91CF\uFF1B\u767B\u5F55\u5BC6\u7801\u8BBE\u7F6E\u4E3A <code>PASSWORD</code>\u3002</div>
+    <div class="uuid-tools"><input id="sampleUuid" type="text" readonly aria-label="\u65B0\u751F\u6210\u7684 UUID"><button type="button" class="btn-sm" onclick="generateUuid()">\u91CD\u65B0\u751F\u6210</button><button type="button" class="btn-sm" onclick="copyUuid()">\u590D\u5236</button></div>
+    <div class="help-note">\u751F\u6210 UUID \u53EA\u4F1A\u663E\u793A\u4E00\u6B21\uFF0C\u4E0D\u4F1A\u81EA\u52A8\u4FEE\u6539\u670D\u52A1\u7AEF\u914D\u7F6E\u3002\u66F4\u6362\u540E\uFF0C\u65E7\u8BA2\u9605\u5C06\u4E0D\u518D\u901A\u8FC7\u9274\u6743\u3002</div>
   </div>
 </div>
 <script>
-function genUuid(){
-  if(crypto && crypto.randomUUID) return crypto.randomUUID();
-  return 'xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx'.replace(/[xy]/g,function(c){
-    var r=Math.random()*16|0,v=c==='x'?r:(r&0x3|0x8);return v.toString(16);
-  });
-}
-document.getElementById('sampleUuid').innerText = genUuid();
+function generateUuid(){document.getElementById('sampleUuid').value=crypto.randomUUID();}
+async function copyUuid(){const input=document.getElementById('sampleUuid');try{await navigator.clipboard.writeText(input.value);alert('UUID \u5DF2\u590D\u5236');}catch{input.select();document.execCommand('copy');alert('UUID \u5DF2\u590D\u5236');}}
+function toggleTheme(){const light=document.body.classList.toggle('theme-light');localStorage.setItem('bjh-theme',light?'light':'dark');}
+if(localStorage.getItem('bjh-theme')==='light')document.body.classList.add('theme-light');
+generateUuid();
 </script>
 </body>
 </html>`;
 }
-function panelPage({ uuid, host, passwordBackend, base = "" }) {
+function panelPage({ uuid, host, wsPath = "", passwordBackend, base = "" }) {
   return `<!doctype html>
 <html lang="zh-CN">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>\u5317\u6781\u72D0 \xB7 \u591A\u534F\u8BAE\u53EF\u7528\u8282\u70B9\u7BA1\u7406</title>
-<link rel="icon" href="https://img.icons8.com/fluency/96/fox.png">
+<title>\u5317\u6781\u72D0 \xB7 VLESS \u8282\u70B9\u4E2D\u5FC3</title>
+<meta name="theme-color" content="#111827">
 <style>
 :root{--bg:#0b0f19;--card:#111827dd;--accent:#6366f1;--accent-2:#8b5cf6;--text:#f3f4f6;--muted:#9ca3af;--border:#1f2937;--green:#10b981;--yellow:#f59e0b;--red:#ef4444}
 *{box-sizing:border-box;margin:0;padding:0}
@@ -1001,19 +851,37 @@ textarea,pre{width:100%;background:#0a0f1d;border:1px solid var(--border);border
 .sub-bar{display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-top:10px}
 
 footer{text-align:center;font-size:12px;color:var(--muted);margin-top:40px;padding-top:20px;border-top:1px solid rgba(255,255,255,0.06)}
+
+.brand-avatar{width:48px;height:48px;display:grid;place-items:center;border-radius:15px;background:linear-gradient(135deg,#fb923c,#e11d48);box-shadow:0 8px 24px #fb718544;flex:none}.brand-avatar svg{width:40px;height:40px}
+.theme-toggle{font-weight:700;white-space:nowrap}
+.uuid-tools{display:flex;align-items:center;gap:7px;margin-top:9px;flex-wrap:wrap}
+.uuid-tools input{min-width:180px;flex:1;padding:9px 10px;border:1px solid var(--border);border-radius:8px;background:#0f172a;color:var(--text);font:12px ui-monospace,monospace}
+.help-note{font-size:11px;color:var(--muted);margin-top:8px}
+.card{box-shadow:0 22px 60px -25px rgba(0,0,0,.55);border-color:rgba(148,163,184,.18)}
+.node-card,.meta-item,.tab-btn,.pill{transition:background .2s,border-color .2s,transform .2s}
+.node-card:hover{transform:translateY(-1px);border-color:var(--accent)}
+body.theme-light{--bg:#f3f6fc;--card:#ffffffee;--accent:#4f46e5;--accent-2:#7c3aed;--text:#172033;--muted:#5c687b;--border:#d7dfeb;--green:#059669;--yellow:#b45309;--red:#dc2626;background:radial-gradient(ellipse at top,#e8edff 0%,#f6f8fc 56%,#eef2f8 100%);color:var(--text)}
+body.theme-light .card{background:rgba(255,255,255,.9);border-color:#dbe3ef;box-shadow:0 18px 44px -25px #34415d44}
+body.theme-light .meta-item,body.theme-light .tab-btn,body.theme-light .pill,body.theme-light .node-card{background:#f5f7fb;color:var(--text);border-color:#dbe3ef}
+body.theme-light input,body.theme-light textarea,body.theme-light pre{background:#fff!important;color:#172033!important;border-color:#d7dfeb!important}
+body.theme-light .tag-proto{background:#eef2ff;color:#4338ca;border-color:#c7d2fe}
+body.theme-light .tag-best{background:#fff7db;color:#92400e;border-color:#fde68a}
+body.theme-light .uuid-hint code{background:#eef2f7;color:#334155}
+@media(max-width:640px){body{padding:14px}.card{padding:16px}.brand h1{font-size:17px}.node-card{align-items:flex-start;flex-direction:column}.node-actions{width:100%}.node-actions button{flex:1}.header-actions{gap:6px}}
 </style>
 </head>
 <body>
 <div class="container">
   <header>
     <div class="brand">
-      <img src="https://img.icons8.com/fluency/96/fox.png" alt="\u5317\u6781\u72D0">
+      <div class="brand-avatar" role="img" aria-label="\u5317\u6781\u72D0"><svg viewBox="0 0 64 64" aria-hidden="true"><path d="M9 8 27 17q5-3 10 0L55 8l-3 22q6 8 1 18L32 59 11 48q-5-10 1-18L9 8Z" fill="#fb923c"/><path d="M15 31q17-11 34 0-1 13-17 22Q16 44 15 31Z" fill="#fff7ed"/><path d="M20 34q5-4 10 0-1 7-5 8-5-2-5-8Zm14 0q5-4 10 0-1 7-5 8-5-2-5-8Z" fill="#1f2937"/><path d="m28 44 4-3 4 3-4 4-4-4Z" fill="#e11d48"/></svg></div>
       <div>
-        <h1>\u5317\u6781\u72D0 \xB7 \u591A\u534F\u8BAE\u53EF\u7528\u8282\u70B9\u4E2D\u5FC3</h1>
-        <p>\u5168\u534F\u8BAE\u5B9E\u673A\u53EF\u7528\u8282\u70B9 \xB7 \u6700\u5F3A\u7F51\u7EDC\u5185\u6838 \xB7 \u6297\u63A2\u6D4B\u67B6\u6784</p>
+        <h1>\u5317\u6781\u72D0 \xB7 VLESS \u8282\u70B9\u4E2D\u5FC3</h1>
+        <p>VLESS over WebSocket \xB7 \u5728\u5F53\u524D\u7F51\u7EDC\u5B9E\u6D4B\u96A7\u9053</p>
       </div>
     </div>
     <div class="header-actions">
+      <button class="btn-sm theme-toggle" type="button" onclick="toggleTheme()" aria-label="\u5207\u6362\u65E5\u95F4\u6216\u591C\u95F4\u6A21\u5F0F">\u263C / \u263E</button>
       <a class="btn-sm" href="${base}/logout">\u9000\u51FA\u767B\u5F55</a>
     </div>
   </header>
@@ -1030,10 +898,10 @@ footer{text-align:center;font-size:12px;color:var(--muted);margin-top:40px;paddi
       </div>
       <div class="meta-item">
         <div class="meta-label">\u7ED1\u5B9A\u57DF\u540D (SNI / Host)</div>
-        <div class="meta-value">${host}</div>
+        <div class="meta-value">${escapeHtml(host)}</div>
       </div>
       <div class="meta-item">
-        <div class="meta-label">\u591A\u534F\u8BAE\u5168\u91CF\u8BA2\u9605\u94FE\u63A5</div>
+        <div class="meta-label">VLESS \u8BA2\u9605\u5730\u5740</div>
         <div class="meta-value" style="display:flex;gap:8px;align-items:center;">
           <input type="text" id="subUrl" readonly value="${base}/sub/${uuid}?type=all" style="flex:1;background:transparent;border:none;color:var(--text);font-size:12px;">
           <button class="btn-sm btn-primary" onclick="copyFullSub()">\u590D\u5236\u8BA2\u9605</button>
@@ -1043,40 +911,29 @@ footer{text-align:center;font-size:12px;color:var(--muted);margin-top:40px;paddi
   </div>
 
   <div class="nav-tabs">
-    <button class="tab-btn active" onclick="switchTab('nodes')">\u{1F310} \u53EF\u7528\u8282\u70B9\u751F\u6210\u533A</button>
-    <button class="tab-btn" onclick="switchTab('wireguard')">\u{1F6E1}\uFE0F WireGuard (WARP)</button>
-    <button class="tab-btn" onclick="switchTab('clients')">\u{1F4D1} \u5BA2\u6237\u7AEF\u914D\u7F6E (sing-box / Clash)</button>
-    <button class="tab-btn" onclick="switchTab('guide')">\u{1F4D6} \u534F\u8BAE\u8BF4\u660E\u4E0E\u6297\u63A2\u6D4B</button>
-    <button class="tab-btn" onclick="switchTab('settings')">\u2699\uFE0F \u8BBE\u7F6E</button>
+    <button class="tab-btn active" onclick="switchTab('nodes',this)">\u{1F310} VLESS \u8282\u70B9</button>
+    <button class="tab-btn" onclick="switchTab('wireguard',this)">\u{1F6E1}\uFE0F WARP \u8D26\u6237</button>
+    <button class="tab-btn" onclick="switchTab('clients',this)">\u{1F4D1} \u5BA2\u6237\u7AEF\u914D\u7F6E (sing-box / Clash)</button>
+    <button class="tab-btn" onclick="switchTab('guide',this)">\u{1F4D6} \u534F\u8BAE\u8BF4\u660E\u4E0E\u6297\u63A2\u6D4B</button>
+    <button class="tab-btn" onclick="switchTab('settings',this)">\u2699\uFE0F \u8BBE\u7F6E</button>
   </div>
 
   <!-- TAB 1: NODES -->
   <div id="tab-nodes" class="tab-content">
     <div class="card">
       <div class="card-title">
-        <span>\u53EF\u7528\u534F\u8BAE\u8282\u70B9\u9009\u62E9</span>
+        <span>VLESS over WebSocket \u8282\u70B9</span>
         <div style="display:flex;gap:8px;">
           <button class="btn-sm btn-primary" onclick="loadNodes()">\u{1F504} \u91CD\u65B0\u751F\u6210</button>
-          <button class="btn-sm" onclick="testAllLatency()">\u26A1 \u6D4B\u8BD5\u5168\u90E8\u8FDE\u901A/\u5EF6\u8FDF</button>
+          <button class="btn-sm" onclick="testAllLatency()">\u26A1 \u4ECE\u672C\u673A\u6D4B\u8BD5\u96A7\u9053</button>
           <button class="btn-sm" onclick="copyAllCurrent()">\u{1F4CB} \u590D\u5236\u5F53\u524D\u534F\u8BAE\u8282\u70B9</button>
         </div>
       </div>
       <div class="filter-bar">
-        <span style="font-size:12px;color:var(--muted);">\u53EF\u7528\u534F\u8BAE\u9009\u62E9:</span>
-        <span class="pill active" onclick="filterProto('all')">\u5168 \u90E8 [ALL]</span>
-        <span class="pill" onclick="filterProto('vless')">[VLESS]</span>
-        <span class="pill" onclick="filterProto('vmess')">[VMess]</span>
-        <span class="pill" onclick="filterProto('trojan')">[Trojan]</span>
-        <span class="pill" onclick="filterProto('shadowsocks')">[Shadowsocks]</span>
-        <span class="pill" onclick="filterProto('socks')">[SOCKS]</span>
-        <span class="pill" onclick="filterProto('http')">[HTTP]</span>
-        <span class="pill" onclick="filterProto('wireguard')">[Wireguard]</span>
-        <span class="pill" onclick="filterProto('hysteria2')">[Hysteria2]</span>
-        <span style="margin-left:auto;">
-          <span class="pill" id="filterBest" onclick="toggleOnlyBest()">\u2B50 \u4EC5\u770B\u6700\u4F73\u63A8\u8350</span>
-        </span>
+        <span style="font-size:12px;color:var(--muted);">\u5F53\u524D Worker \u5B9E\u73B0\u534F\u8BAE\uFF1AVLESS over WebSocket</span>
+        <span class="pill active" onclick="filterProto('vless',this)">[VLESS]</span>
       </div>
-      <div id="nodeList" class="node-list">\u52A0\u8F7D\u4E2D\u2026</div>
+      <div id="nodeList" class="node-list">\u52A0\u8F7D\u4E2D\u2026</div><p class="help-note">\u6D4B\u8BD5\u4F1A\u4ECE\u5F53\u524D\u6D4F\u89C8\u5668\u5B9E\u9645\u5EFA\u7ACB VLESS \u96A7\u9053\u5E76\u8BF7\u6C42 example.com\uFF0C\u56E0\u6B64\u53EF\u53CD\u6620\u5F53\u524D\u7F51\u7EDC\u5230\u6B64 Worker \u7684\u94FE\u8DEF\uFF1B\u4ECD\u9700\u7528\u76EE\u6807\u5BA2\u6237\u7AEF\u548C\u5F53\u5730\u8FD0\u8425\u5546\u590D\u6D4B\u3002</p><p class="help-note">\u6CE8\u610F\uFF1A\u63A2\u6D4B\u4F7F\u7528\u6D4F\u89C8\u5668\u6240\u5728\u7F51\u7EDC\uFF0C\u7ECF\u5F53\u524D\u90E8\u7F72\u57DF\u540D\u5EFA\u7ACB\u771F\u5B9E VLESS \u96A7\u9053\u5E76\u8BF7\u6C42 example.com\uFF1B\u8FD9\u6BD4\u670D\u52A1\u5668\u4FA7 TCP \u63A2\u6D4B\u66F4\u80FD\u53CD\u6620\u4F60\u5F53\u524D\u8FD0\u8425\u5546\u7684\u8BBF\u95EE\u60C5\u51B5\u3002\u5927\u9646\u7F51\u7EDC\u8868\u73B0\u4ECD\u9700\u5728\u5B9E\u9645\u4F7F\u7528\u5730\u70B9\u6D4B\u8BD5\u3002</p>
     </div>
   </div>
 
@@ -1084,10 +941,10 @@ footer{text-align:center;font-size:12px;color:var(--muted);margin-top:40px;paddi
   <div id="tab-wireguard" class="tab-content" style="display:none;">
     <div class="card">
       <div class="card-title">
-        <span>\u{1F6E1}\uFE0F Cloudflare WARP (WireGuard) \u4E13\u5C5E\u6781\u901F\u8282\u70B9\u751F\u6210</span>
+        <span>\u{1F6E1}\uFE0F Cloudflare WARP (WireGuard) \u914D\u7F6E\u7533\u8BF7</span>
         <button class="btn-sm btn-primary" onclick="genWarp()">\u7ACB\u5373\u514D\u5BC6\u6CE8\u518C\u5E76\u751F\u6210</button>
       </div>
-      <p style="font-size:13px;color:var(--muted);margin-bottom:14px;">\u901A\u8FC7 Cloudflare \u5B98\u65B9 API \u5B9E\u65F6\u751F\u6210\u72EC\u7ACB WireGuard \u5BC6\u94A5\u4E0E IPv4/IPv6 \u771F\u5B9E\u914D\u989D\uFF0C\u539F\u751F\u652F\u6301 UDP \u4F20\u8F93\uFF0C\u53EF\u76F4\u63A5\u5BFC\u5165 WireGuard\u3001Shadowrocket \u6216 sing-box \u5BA2\u6237\u7AEF\u3002</p>
+      <p style="font-size:13px;color:var(--muted);margin-bottom:14px;">\u6B64\u64CD\u4F5C\u901A\u8FC7 Cloudflare WARP \u6CE8\u518C\u63A5\u53E3\u7533\u8BF7\u72EC\u7ACB WireGuard \u914D\u7F6E\u3002\u5B83\u4E0E\u672C\u9879\u76EE\u7684 VLESS Worker \u96A7\u9053\u72EC\u7ACB\uFF0C\u63A5\u53E3\u53EF\u7528\u6027\u53CA\u5BA2\u6237\u7AEF\u8FDE\u901A\u6027\u53D6\u51B3\u4E8E Cloudflare \u670D\u52A1\u548C\u4F60\u7684\u7F51\u7EDC\uFF0C\u8BF7\u5728\u5B9E\u9645\u5BA2\u6237\u7AEF\u4E2D\u6D4B\u8BD5\u3002</p>
       <div id="warpResult" style="display:none;">
         <div class="meta-label">WireGuard \u6807\u51C6\u914D\u7F6E\u6587\u4EF6 (.conf)</div>
         <textarea id="warpConf" rows="7" readonly></textarea>
@@ -1103,14 +960,14 @@ footer{text-align:center;font-size:12px;color:var(--muted);margin-top:40px;paddi
   <div id="tab-clients" class="tab-content" style="display:none;">
     <div class="card">
       <div class="card-title">
-        <span>sing-box \u5B8C\u6574 Outbounds \u914D\u7F6E (JSON)</span>
+        <span>sing-box VLESS Outbound \u914D\u7F6E (JSON)</span>
         <button class="btn-sm" onclick="copyText('singboxJson')">\u590D\u5236 JSON</button>
       </div>
       <textarea id="singboxJson" rows="8" readonly>\u70B9\u51FB\u751F\u6210\u540E\u83B7\u53D6\u2026</textarea>
     </div>
     <div class="card">
       <div class="card-title">
-        <span>Clash Meta (Mihomo) Proxies \u914D\u7F6E (YAML)</span>
+        <span>Clash Meta (Mihomo) VLESS Proxy \u914D\u7F6E (YAML)</span>
         <button class="btn-sm" onclick="copyText('clashYaml')">\u590D\u5236 YAML</button>
       </div>
       <textarea id="clashYaml" rows="8" readonly>\u70B9\u51FB\u751F\u6210\u540E\u83B7\u53D6\u2026</textarea>
@@ -1120,14 +977,13 @@ footer{text-align:center;font-size:12px;color:var(--muted);margin-top:40px;paddi
   <!-- TAB 4: GUIDE -->
   <div id="tab-guide" class="tab-content" style="display:none;">
     <div class="card">
-      <div class="card-title">\u{1F4D6} 8 \u5927\u534F\u8BAE\u8FD0\u884C\u673A\u5236\u4E0E\u6297\u5C01\u9501\u8BF4\u660E</div>
+      <div class="card-title">\u{1F4D6} \u534F\u8BAE\u80FD\u529B\u4E0E\u7F51\u7EDC\u8BF4\u660E</div>
       <div style="font-size:13px;line-height:1.8;color:#cbd5e1;">
-        <p><strong>1. [VLESS] \u4E0E [VMess]\uFF1A</strong>\u57FA\u4E8E WebSocket + TLS\uFF0C\u5B8C\u7F8E\u7A7F\u900F\u5404\u7C7B\u4E25\u683C\u9632\u706B\u5899\u4E0E\u8FD0\u8425\u5546 QoS\uFF0C\u4F7F\u7528\u5168\u65B0\u5185\u6838\u5904\u7406 Early Data\uFF0C\u4FDD\u969C 100% \u6781\u901F\u7545\u901A\u3002</p>
-        <p><strong>2. [Trojan] \u4E0E [Shadowsocks]\uFF1A</strong>\u7ECF\u5178\u9632\u8BC6\u522B\u534F\u8BAE\uFF0C\u5305\u88C5\u5728 WebSocket \u5B89\u5168\u901A\u9053\u5185\uFF0C\u65E0\u7F1D\u517C\u5BB9\u5404\u5927\u4E3B\u529B\u5BA2\u6237\u7AEF\u3002</p>
-        <p><strong>3. [SOCKS] \u4E0E [HTTP]\uFF1A</strong>\u652F\u6301\u4F5C\u4E3A\u6D4F\u89C8\u5668\u4E0E\u7CFB\u7EDF\u5168\u5C40\u539F\u751F\u4EE3\u7406\u4F7F\u7528\uFF0C\u5F00\u7BB1\u5373\u7528\uFF0C\u514D\u989D\u5916\u5BA2\u6237\u7AEF\u63D2\u4EF6\u3002</p>
-        <p><strong>4. [WireGuard]\uFF1A</strong>\u76F4\u63A5\u8FDE\u63A5 Cloudflare \u9AA8\u5E72\u7F51\u7EDC\uFF08WARP\uFF09\uFF0C\u539F\u751F\u652F\u6301 UDP\uFF0C\u5B8C\u7F8E\u8FD0\u884C\u6E38\u620F\u4E0E\u8BED\u97F3\u3002</p>
-        <p><strong>5. [Hysteria2]\uFF1A</strong>\u652F\u6301\u57FA\u4E8E\u81EA\u5EFA\u8282\u70B9\u4E0E\u7AEF\u53E3\u8DF3\u8DC3\u7684\u9AD8\u901F UDP \u4F20\u8F93\u534F\u8BAE\uFF0C\u6297\u6076\u52A3\u7F51\u7EDC\u4E22\u5305\u3002</p>
-        <p><strong>6. \u6297\u5E73\u53F0\u4FA6\u6D4B\u673A\u5236\uFF1A</strong>\u652F\u6301 <code>ADMIN_PATH</code>\uFF08\u9690\u85CF\u540E\u53F0\u8DEF\u5F84\uFF09\u3001<code>FAKE_WEBSITE</code>\uFF08\u900F\u660E\u4F2A\u88C5\u6B63\u5E38\u535A\u5BA2/\u7AD9\u6807\uFF09\u548C\u4E3B\u52A8\u9ED1\u540D\u5355\u626B\u63CF\u5668\u7279\u5F81\u8BC6\u522B\u963B\u65AD\uFF0C\u5168\u65B9\u4F4D\u9632\u6B62\u626B\u63CF\u63A2\u9488\u6253\u6807\u3002</p>
+        <p><strong>\u5F53\u524D\u5B9E\u9645\u5B9E\u73B0\uFF1A</strong>\u672C Worker \u7684\u4EE3\u7406\u6838\u5FC3\u4EC5\u5904\u7406 VLESS over WebSocket\u3002\u8282\u70B9\u5730\u5740\u9ED8\u8BA4\u4F7F\u7528\u4F60\u90E8\u7F72\u7684\u57DF\u540D\uFF1B\u4E0D\u4F1A\u518D\u5C06\u65E0\u5173\u7684\u516C\u5171 Anycast IP \u6216\u7B2C\u4E09\u65B9\u57DF\u540D\u4F2A\u88C5\u6210\u53EF\u7528\u8282\u70B9\u3002</p>
+        <p><strong>\u5927\u9646\u7F51\u7EDC\uFF1A</strong>Workers/Pages \u9ED8\u8BA4\u57DF\u540D\u548C\u5168\u7403\u8FB9\u7F18\u7EBF\u8DEF\u4E0D\u4FDD\u8BC1\u5728\u6240\u6709\u5927\u9646\u8FD0\u8425\u5546\u7F51\u7EDC\u53EF\u8FBE\u3002\u4F18\u5148\u7ED1\u5B9A\u4F60\u63A7\u5236\u7684\u81EA\u5B9A\u4E49\u57DF\u540D\uFF1B\u57DF\u540D\u63A5\u5165/\u5907\u6848\u53CA\u4E2D\u56FD\u5927\u9646\u52A0\u901F\u9700\u7B26\u5408\u5F53\u5730\u89C4\u5B9A\u3002\u5FC5\u987B\u4ECE\u5B9E\u9645\u4F7F\u7528\u7684\u7535\u4FE1\u3001\u8054\u901A\u3001\u79FB\u52A8\u7F51\u7EDC\u5206\u522B\u5BFC\u5165\u914D\u7F6E\u5E76\u6D4B\u8BD5\u3002\u5C06\u57DF\u540D\u6362\u6210\u4EFB\u610F Cloudflare IP \u4E0D\u4F1A\u81EA\u52A8\u89E3\u51B3\u963B\u65AD\u3002</p>
+        <p><strong>\u5019\u9009\u5730\u5740\uFF1A</strong><code>PREFERRED_IPS</code> \u53EA\u5E94\u586B\u5199\u4F60\u81EA\u5DF1\u6D4B\u5F97\u53EF\u8FBE\u3001\u4E14 TLS SNI/Host \u4ECD\u80FD\u8DEF\u7531\u5230\u6B64 Worker \u7684\u5730\u5740\u3002\u63A7\u5236\u53F0\u4E2D\u7684\u672C\u673A\u96A7\u9053\u6D4B\u8BD5\u6D4B\u5F53\u524D\u90E8\u7F72\u57DF\u540D\uFF0C\u4E0D\u4F1A\u8BC1\u660E\u5217\u8868\u91CC\u7684\u6BCF\u4E2A\u5019\u9009 IP \u90FD\u53EF\u7528\u3002</p>
+        <p><strong>\u5176\u4ED6\u534F\u8BAE\uFF1A</strong>\u672C\u4ED3\u5E93\u4E0D\u4F1A\u751F\u6210 VMess\u3001Trojan\u3001Shadowsocks\u3001SOCKS\u3001HTTP\u3001TUIC \u6216 Hysteria2 \u7684\u865A\u5047\u914D\u7F6E\u3002Cloudflare Workers \u5165\u7AD9\u5E76\u4E0D\u63D0\u4F9B QUIC/TUIC \u670D\u52A1\uFF1BWARP \u51ED\u636E\u767B\u8BB0\u4E0E\u672C Worker \u7684 VLESS \u5165\u7AD9\u662F\u4E24\u4EF6\u4E8B\u3002</p>
+        <p><strong>\u9690\u85CF\u7BA1\u7406\u5165\u53E3\uFF1A</strong>\u53EF\u901A\u8FC7 <code>ADMIN_PATH</code> \u914D\u7F6E\u5165\u53E3\u8DEF\u5F84\uFF1B\u5B83\u662F\u964D\u4F4E\u65E0\u610F\u66B4\u9732\u7684\u63AA\u65BD\uFF0C\u4E0D\u66FF\u4EE3\u5F3A\u5BC6\u7801\u4E0E\u8BBF\u95EE\u63A7\u5236\u3002</p>
       </div>
     </div>
   </div>
@@ -1136,6 +992,11 @@ footer{text-align:center;font-size:12px;color:var(--muted);margin-top:40px;paddi
   <div id="tab-settings" class="tab-content" style="display:none;">
     <div class="card">
       <div class="card-title">\u2699\uFE0F \u9762\u677F\u8BBE\u7F6E</div>
+      <div class="uuid-hint" style="margin:0 0 20px;padding:0;border:0;">
+        <div>\u5F53\u524D\u8282\u70B9 UUID\uFF1A<code>${escapeHtml(uuid)}</code>\u3002\u5982\u9700\u66F4\u6362\uFF0C\u8BF7\u751F\u6210\u540E\u5728\u6258\u7BA1\u5E73\u53F0\u66F4\u65B0\u52A0\u5BC6\u53D8\u91CF <code>UUID</code> \u5E76\u91CD\u65B0\u90E8\u7F72\u3002</div>
+        <div class="uuid-tools"><input id="newUuid" type="text" readonly aria-label="\u65B0\u751F\u6210\u7684 UUID"><button class="btn-sm" type="button" onclick="generatePanelUuid()">\u751F\u6210 UUID</button><button class="btn-sm" type="button" onclick="copyPanelUuid()">\u590D\u5236 UUID</button></div>
+        <div class="help-note">\u6B64\u5904\u751F\u6210\u4E0D\u4F1A\u7ACB\u5373\u8F6E\u6362\u670D\u52A1\u7AEF UUID\uFF0C\u907F\u514D\u5F53\u524D\u8282\u70B9\u548C\u8BA2\u9605\u7A81\u7136\u5931\u6548\u3002</div>
+      </div>
       <div style="max-width:400px;">
         <div class="meta-label">\u5728\u7EBF\u4FEE\u6539\u9762\u677F\u5BC6\u7801</div>
         <input type="password" id="newPass" placeholder="\u8F93\u5165\u65B0\u5BC6\u7801" style="width:100%;padding:10px;border-radius:8px;border:1px solid var(--border);background:#0f172a;color:var(--text);margin-bottom:10px;">
@@ -1146,37 +1007,38 @@ footer{text-align:center;font-size:12px;color:var(--muted);margin-top:40px;paddi
   </div>
 
   <footer>
-    &copy; \u5317\u6781\u72D0 \xB7 \u5317\u6781\u6B22\u8FCE\u4F60 \xB7 \u5168\u534F\u8BAE\u8282\u70B9\u751F\u6210\u9879\u76EE
+    &copy; \u5317\u6781\u72D0 \xB7 \u5317\u6781\u6B22\u8FCE\u4F60 \xB7 VLESS over WebSocket
   </footer>
 </div>
 
 <script>
+const TEST_UUID=${JSON.stringify(uuid)};
+const TEST_WS_PATH=${JSON.stringify(wsPath || "/?ed=2560")};
 let allNodes = [];
+function toggleTheme(){const light=document.body.classList.toggle('theme-light');localStorage.setItem('bjh-theme',light?'light':'dark');}
+if(localStorage.getItem('bjh-theme')==='light')document.body.classList.add('theme-light');
+function generatePanelUuid(){document.getElementById('newUuid').value=crypto.randomUUID();}
+async function copyPanelUuid(){const input=document.getElementById('newUuid');try{await navigator.clipboard.writeText(input.value);alert('UUID \u5DF2\u590D\u5236');}catch{input.select();document.execCommand('copy');alert('UUID \u5DF2\u590D\u5236');}}
+generatePanelUuid();
 let currentProto = 'all';
-let onlyBest = false;
 
-function switchTab(name){
+function switchTab(name,button){
   document.querySelectorAll('.tab-btn').forEach(b => b.classList.remove('active'));
   document.querySelectorAll('.tab-content').forEach(c => c.style.display = 'none');
-  event.target.classList.add('active');
+  button.classList.add('active');
   const target = document.getElementById('tab-' + name);
   if(target) target.style.display = 'block';
 }
 
-function filterProto(proto){
+function filterProto(proto,button){
   currentProto = proto;
   document.querySelectorAll('.filter-bar .pill').forEach(p => {
-    if(p.id !== 'filterBest') p.classList.remove('active');
+    p.classList.remove('active');
   });
-  event.target.classList.add('active');
+  button.classList.add('active');
   renderNodes();
 }
 
-function toggleOnlyBest(){
-  onlyBest = !onlyBest;
-  document.getElementById('filterBest').classList.toggle('active', onlyBest);
-  renderNodes();
-}
 
 async function loadNodes(){
   const container = document.getElementById('nodeList');
@@ -1193,14 +1055,13 @@ async function loadNodes(){
   }
 }
 
+function escapeMarkup(value){return String(value).replaceAll('&','&amp;').replaceAll('<','&lt;').replaceAll('>','&gt;').replaceAll('"','&quot;').replaceAll("'",'&#39;');}
+
 function renderNodes(){
   const container = document.getElementById('nodeList');
   let filtered = allNodes;
   if(currentProto !== 'all'){
     filtered = filtered.filter(n => n.type === currentProto);
-  }
-  if(onlyBest){
-    filtered = filtered.filter(n => n.isBest);
   }
 
   if(filtered.length === 0){
@@ -1213,47 +1074,38 @@ function renderNodes(){
       <div class="node-info">
         <div class="node-name">
           <span class="status-dot dot-idle" id="dot-\${i}"></span>
-          <span class="tag-badge tag-proto">\${n.type.toUpperCase()}</span>
+          <span class="tag-badge tag-proto">\${escapeMarkup(n.type.toUpperCase())}</span>
           \${n.isBest ? '<span class="tag-badge tag-best">\u2B50 \u6700\u4F73\u63A8\u8350</span>' : ''}
-          <span>\${n.name}</span>
+          <span>\${escapeMarkup(n.name)}</span>
         </div>
-        <div class="node-detail">\u5730\u5740: \${n.address}:\${n.port} <span id="lat-\${i}" style="margin-left:8px;color:var(--muted);"></span></div>
+        <div class="node-detail">\u5730\u5740: \${escapeMarkup(n.address)}:\${n.port} <span id="lat-\${i}" style="margin-left:8px;color:var(--muted);"></span></div>
       </div>
       <div class="node-actions">
-        <button class="btn-sm" onclick="testSingleLatency('\${n.address}', \${n.port}, \${i})">\u6D4B\u8BD5</button>
+        <button class="btn-sm" onclick="testTunnel(\${i})">\u672C\u673A\u6D4B\u8BD5</button>
         <button class="btn-sm btn-primary" onclick="copyLink('\${encodeURIComponent(n.link)}')">\u590D\u5236\u8282\u70B9</button>
       </div>
     </div>
   \`).join('');
 }
 
-async function testSingleLatency(addr, port, idx){
-  const dot = document.getElementById('dot-' + idx);
-  const lat = document.getElementById('lat-' + idx);
-  if(lat) lat.innerText = '\u6D4B\u8BD5\u4E2D\u2026';
-  try{
-    const res = await fetch(\`${base}/api/test?target=\${encodeURIComponent(addr + ':' + port)}\`);
-    const data = await res.json();
-    if(data.ok){
-      if(dot) dot.className = 'status-dot dot-ok';
-      if(lat) { lat.innerText = data.latency + ' ms'; lat.style.color = 'var(--green)'; }
-    }else{
-      if(dot) dot.className = 'status-dot dot-err';
-      if(lat) { lat.innerText = '\u8FDE\u63A5\u8D85\u65F6'; lat.style.color = 'var(--red)'; }
-    }
-  }catch(e){
-    if(dot) dot.className = 'status-dot dot-err';
-    if(lat) { lat.innerText = '\u5931\u8D25'; lat.style.color = 'var(--red)'; }
-  }
+async function testTunnel(idx){
+  const dot=document.getElementById('dot-'+idx),lat=document.getElementById('lat-'+idx);
+  if(lat)lat.innerText='\u6B63\u5728\u4ECE\u672C\u673A\u5EFA\u7ACB\u96A7\u9053\u2026';
+  const wsUrl=new URL(TEST_WS_PATH,location.href);
+  wsUrl.protocol=location.protocol==='https:'?'wss:':'ws:';
+  const ws=new WebSocket(wsUrl);ws.binaryType='arraybuffer';
+  const timer=setTimeout(()=>{ws.close();if(lat){lat.innerText='\u8D85\u65F6/\u5F53\u524D\u7F51\u7EDC\u4E0D\u53EF\u8FBE';lat.style.color='var(--red)';}if(dot)dot.className='status-dot dot-err';},10000);
+  ws.onopen=()=>{
+    const id=TEST_UUID.replaceAll('-','').match(/../g).map(x=>parseInt(x,16));
+    const target=new TextEncoder().encode('example.com');
+    const req=new TextEncoder().encode('GET / HTTP/1.1\\r\\nHost: example.com\\r\\nConnection: close\\r\\n\\r\\n');
+    const packet=new Uint8Array(1+16+1+1+2+1+1+target.length+req.length);let i=0;
+    packet[i++]=0;packet.set(id,i);i+=16;packet[i++]=0;packet[i++]=1;packet[i++]=0;packet[i++]=80;packet[i++]=2;packet[i++]=target.length;packet.set(target,i);i+=target.length;packet.set(req,i);ws.send(packet);
+  };
+  ws.onmessage=(event)=>{clearTimeout(timer);const text=new TextDecoder().decode(new Uint8Array(event.data).slice(2));const ok=text.includes('HTTP/1.0 ')||text.includes('HTTP/1.1 ');if(dot)dot.className='status-dot '+(ok?'dot-ok':'dot-err');if(lat){lat.innerText=ok?'\u96A7\u9053\u4E0E\u76EE\u6807\u7AD9\u54CD\u5E94\u6B63\u5E38':'\u96A7\u9053\u672A\u8FD4\u56DE\u6709\u6548\u54CD\u5E94';lat.style.color=ok?'var(--green)':'var(--red)';}ws.close();};
+  ws.onerror=()=>{clearTimeout(timer);if(dot)dot.className='status-dot dot-err';if(lat){lat.innerText='WebSocket \u5EFA\u8FDE\u5931\u8D25';lat.style.color='var(--red)';}};
 }
-
-async function testAllLatency(){
-  const cards = document.querySelectorAll('.node-card');
-  for(let i = 0; i < cards.length; i++){
-    const btn = cards[i].querySelector('button');
-    if(btn) btn.click();
-  }
-}
+function testAllLatency(){document.querySelectorAll('.node-card').forEach((_,i)=>testTunnel(i));}
 
 function copyLink(encLink){
   navigator.clipboard.writeText(decodeURIComponent(encLink)).then(() => alert('\u8282\u70B9\u94FE\u63A5\u5DF2\u590D\u5236\u5230\u526A\u8D34\u677F\uFF01'));
@@ -1269,7 +1121,7 @@ function copyAllCurrent(){
 
 function copyFullSub(){
   const subUrl = window.location.origin + document.getElementById('subUrl').value;
-  navigator.clipboard.writeText(subUrl).then(() => alert('\u5168\u534F\u8BAE\u8BA2\u9605\u94FE\u63A5\u5DF2\u590D\u5236\uFF1A' + subUrl));
+  navigator.clipboard.writeText(subUrl).then(() => alert('VLESS \u8BA2\u9605\u5730\u5740\u5DF2\u590D\u5236\uFF1A' + subUrl));
 }
 
 function copyText(elemId){
@@ -1545,7 +1397,6 @@ function filterHeaders(headers, host) {
 }
 
 // src/index.js
-var DEFAULT_UUID = "86c50e3a-5b87-49dd-bd20-03c7f2735e40";
 function json(data, init = {}) {
   return new Response(JSON.stringify(data), {
     headers: { "content-type": "application/json;charset=utf-8" },
@@ -1564,7 +1415,9 @@ function passwordBackendLabel(env) {
   return "\u73AF\u5883\u53D8\u91CF (PASSWORD)";
 }
 async function handleFetch(request, env) {
-  const userID = (env.UUID && isValidUUID(env.UUID) ? env.UUID : DEFAULT_UUID).toLowerCase();
+  const userID = env.UUID && isValidUUID(env.UUID) ? env.UUID.toLowerCase() : "";
+  if (!userID) return new Response("\u914D\u7F6E\u9519\u8BEF\uFF1A\u8BF7\u5728\u90E8\u7F72\u5E73\u53F0\u8BBE\u7F6E UUID\uFF08\u6807\u51C6 UUIDv4\uFF09\u548C PASSWORD\u3002", { status: 503 });
+  if (!env.PASSWORD && !env.DB && !env.KV) return new Response("\u914D\u7F6E\u9519\u8BEF\uFF1A\u8BF7\u5728\u90E8\u7F72\u5E73\u53F0\u8BBE\u7F6E PASSWORD\u3002", { status: 503 });
   const proxyIP = env.PROXYIP || "";
   const wsPath = env.WS_PATH || "";
   const adminBase = (env.ADMIN_PATH || "").replace(/\/+$/, "");
@@ -1620,6 +1473,7 @@ async function handleAdmin(request, env, url, route, base, ctx) {
     const form = await request.formData();
     const password = String(form.get("password") || "");
     const real = await resolvePassword(env);
+    if (!real) return html(loginPage("\u8BF7\u5148\u5728\u5E73\u53F0\u914D\u7F6E\u6709\u6548\u7684 PASSWORD Secret\u3002", base), { status: 503 });
     if (password && password === real) {
       const token = await createToken(env, real);
       return html(redirectTo(base + "/"), {
@@ -1656,10 +1510,6 @@ async function handleAdmin(request, env, url, route, base, ctx) {
         clash: buildClashMetaProxies(cfg)
       });
     }
-    if (route === "/api/test") {
-      const target = url.searchParams.get("target") || "";
-      return json(await tcpLatencyTest(target));
-    }
     if (route === "/api/warp") {
       try {
         const endpoint = url.searchParams.get("endpoint") || WARP_ENDPOINTS[0];
@@ -1682,7 +1532,7 @@ async function handleAdmin(request, env, url, route, base, ctx) {
   }
   if (route === "/" || route === "") {
     if (await isAuthed(request, env)) {
-      return html(panelPage({ uuid: userID, host, passwordBackend: passwordBackendLabel(env), base }));
+      return html(panelPage({ uuid: userID, host, wsPath, passwordBackend: passwordBackendLabel(env), base }));
     }
     return html(loginPage("", base));
   }
@@ -1690,22 +1540,6 @@ async function handleAdmin(request, env, url, route, base, ctx) {
 }
 function redirectTo(loc) {
   return `<!doctype html><meta http-equiv="refresh" content="0;url=${loc}">\u8DF3\u8F6C\u4E2D\u2026`;
-}
-async function tcpLatencyTest(target) {
-  const [host, portStr] = target.split(":");
-  const port = Number(portStr) || 443;
-  if (!host) return { ok: false, error: "invalid target" };
-  try {
-    const { connect: connect2 } = await import("cloudflare:sockets");
-    const start = Date.now();
-    const socket = connect2({ hostname: host, port });
-    await socket.opened;
-    const latency = Date.now() - start;
-    await socket.close();
-    return { ok: true, latency, host, port };
-  } catch (e) {
-    return { ok: false, error: String(e && e.message ? e.message : e), host, port };
-  }
 }
 var index_default = {
   async fetch(request, env) {

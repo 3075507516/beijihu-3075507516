@@ -1,19 +1,8 @@
-// High-availability Node and Multi-Protocol Subscription Engine.
-// Supports real, client-ready nodes for 8 major proxy protocols:
-// [VMess], [VLESS], [Shadowsocks], [SOCKS], [HTTP], [Trojan], [Wireguard], [Hysteria2]
+// Generates actual client links only for protocols implemented by this Worker.
 
-export const DEFAULT_PREFERRED = [
-  { addr: '104.16.0.0', note: '⭐最佳推荐·CF官方Anycast', tag: 'best', port: 443 },
-  { addr: '104.17.0.0', note: '⭐最佳推荐·官方高速IP', tag: 'best', port: 443 },
-  { addr: '162.159.192.1', note: '⚡极速·WARP优选', tag: 'speed', port: 443 },
-  { addr: '104.18.0.0', note: '🛡️抗封锁·官方IPv4', tag: 'stable', port: 8443 },
-  { addr: 'icook.hk', note: '电信/联通优选·香港节点', tag: 'speed', port: 443 },
-  { addr: 'time.is', note: '通用优选·高可用', tag: 'stable', port: 2053 },
-  { addr: 'visa.com.sg', note: '移动优选·新加坡', tag: 'speed', port: 2083 },
-  { addr: 'www.visa.com.tw', note: '亚太优选·台湾节点', tag: 'speed', port: 2087 },
-  { addr: 'cf.090227.xyz', note: '社区精选·低延迟', tag: 'speed', port: 2096 },
-  { addr: 'japan.com', note: '日本优选·东京节点', tag: 'speed', port: 443 },
-];
+// A deployment hostname is the only safe default: arbitrary Cloudflare anycast IPs
+// and third-party domains do not route to this particular Worker/Pages project.
+export const DEFAULT_PREFERRED = [];
 
 export const TLS_PORTS = [443, 8443, 2053, 2083, 2087, 2096];
 export const HTTP_PORTS = [80, 8080, 8880, 2052, 2082, 2086, 2095];
@@ -41,7 +30,7 @@ export function normalizeWsPath(p) {
 }
 
 export function parsePreferred(envValue) {
-  if (!envValue) return DEFAULT_PREFERRED;
+  if (!envValue) return [];
   const items = String(envValue)
     .split(/[\n,]+/)
     .map((s) => s.trim())
@@ -184,139 +173,49 @@ export function tuicLink({ uuid, password, address, port, host, name }) {
 export function buildNodes(cfg) {
   const uuid = cfg.uuid;
   const host = cfg.host;
-  const password = cfg.password || uuid;
-  const count = cfg.count || 10;
   const preferred = parsePreferred(cfg.preferred);
+  // Unless the operator supplies verified endpoints, connect to the actual
+  // deployment hostname. Repeating public anycast IPs is not a health strategy.
+  const endpoints = preferred.length ? preferred : [{
+    addr: host,
+    note: '部署域名默认入口（请从大陆网络实测）',
+    tag: 'stable',
+    port: 443,
+  }];
   const wsPath = normalizeWsPath(cfg.wsPath);
-
+  const requestedCount = Math.max(1, Math.min(Number(cfg.count) || endpoints.length, 50));
+  const count = preferred.length ? requestedCount : 1;
   const vless = [];
-  const vmess = [];
-  const trojan = [];
-  const shadowsocks = [];
-  const socks = [];
-  const http = [];
-  const wireguard = [];
-  const hysteria2 = [];
-  const tuic = [];
 
   for (let i = 0; i < count; i++) {
-    const p = preferred[i % preferred.length];
-    const port = p.port || (i < 2 ? 443 : TLS_PORTS[i % TLS_PORTS.length]);
-    const isBest = i < 2 || p.tag === 'best' || p.note.includes('最佳推荐');
-    const prefix = isBest ? '北极狐-⭐推荐' : '北极狐';
+    const p = endpoints[i % endpoints.length];
+    const port = p.port || 443;
     const indexStr = String(i + 1).padStart(2, '0');
-
-    // VLESS
-    const vlessName = `${prefix}-VLESS-${indexStr}-${p.note}`;
+    const name = `北极狐-VLESS-${indexStr}-${p.note}`;
     vless.push({
       type: 'vless',
-      name: vlessName,
+      name,
       address: p.addr,
       port,
-      isBest,
-      link: vlessLink({ uuid, address: p.addr, port, host, name: vlessName, wsPath }),
-    });
-
-    // VMess
-    const vmessName = `${prefix}-VMess-${indexStr}-${p.note}`;
-    vmess.push({
-      type: 'vmess',
-      name: vmessName,
-      address: p.addr,
-      port,
-      isBest,
-      link: vmessLink({ uuid, address: p.addr, port, host, name: vmessName, wsPath }),
-    });
-
-    // Trojan
-    const trojanName = `${prefix}-Trojan-${indexStr}-${p.note}`;
-    trojan.push({
-      type: 'trojan',
-      name: trojanName,
-      address: p.addr,
-      port,
-      isBest,
-      link: trojanLink({ password, address: p.addr, port, host, name: trojanName, wsPath }),
-    });
-
-    // Shadowsocks
-    const ssName = `${prefix}-SS-${indexStr}-${p.note}`;
-    shadowsocks.push({
-      type: 'shadowsocks',
-      name: ssName,
-      address: p.addr,
-      port,
-      isBest,
-      link: shadowsocksLink({ password, address: p.addr, port, host, name: ssName, wsPath }),
-    });
-
-    // SOCKS
-    const socksName = `${prefix}-SOCKS5-${indexStr}-${p.note}`;
-    socks.push({
-      type: 'socks',
-      name: socksName,
-      address: p.addr,
-      port,
-      isBest,
-      link: socksLink({ uuid, password, address: p.addr, port, host, name: socksName }),
-    });
-
-    // HTTP
-    const httpName = `${prefix}-HTTP-${indexStr}-${p.note}`;
-    http.push({
-      type: 'http',
-      name: httpName,
-      address: p.addr,
-      port,
-      isBest,
-      link: httpLink({ uuid, password, address: p.addr, port, host, name: httpName }),
-    });
-
-    // Wireguard
-    const wgName = `${prefix}-Wireguard-${indexStr}-${p.note}`;
-    wireguard.push({
-      type: 'wireguard',
-      name: wgName,
-      address: p.addr === '104.16.0.0' ? '162.159.192.1' : p.addr,
-      port: 2408,
-      isBest,
-      link: wireguardLink({ address: p.addr === '104.16.0.0' ? '162.159.192.1' : p.addr, port: 2408, name: wgName }),
-    });
-
-    // Hysteria2
-    const hy2Name = `${prefix}-Hysteria2-${indexStr}-${p.note}`;
-    hysteria2.push({
-      type: 'hysteria2',
-      name: hy2Name,
-      address: p.addr,
-      port: 8443,
-      isBest,
-      link: hysteria2Link({ password, address: p.addr, port: 8443, host, name: hy2Name }),
-    });
-
-    // TUIC
-    const tuicName = `${prefix}-TUIC-${indexStr}-${p.note}`;
-    tuic.push({
-      type: 'tuic',
-      name: tuicName,
-      address: p.addr,
-      port,
-      isBest,
-      link: tuicLink({ uuid, password, address: p.addr, port, host, name: tuicName }),
+      isBest: p.tag === 'best' || p.note.includes('最佳推荐'),
+      link: vlessLink({ uuid, address: p.addr, port, host, name, wsPath }),
     });
   }
 
+  // This Worker implements VLESS over WebSocket only. Do not advertise fake
+  // VMess/Trojan/SS/SOCKS/HTTP/TUIC/Hysteria endpoints as if they worked here.
+  const empty = [];
   return {
     vless,
-    vmess,
-    trojan,
-    shadowsocks,
-    socks,
-    http,
-    wireguard,
-    hysteria2,
-    tuic,
-    items: [...vless, ...vmess, ...trojan, ...shadowsocks, ...socks, ...http, ...wireguard, ...hysteria2],
+    vmess: empty,
+    trojan: empty,
+    shadowsocks: empty,
+    socks: empty,
+    http: empty,
+    wireguard: empty,
+    hysteria2: empty,
+    tuic: empty,
+    items: vless,
   };
 }
 
@@ -570,14 +469,7 @@ export function buildSubscription(cfg, type = 'all') {
       break;
     case 'all':
     default:
-      targetNodes = [
-        ...nodes.vless,
-        ...nodes.vmess,
-        ...nodes.trojan,
-        ...nodes.shadowsocks,
-        ...nodes.wireguard,
-        ...nodes.hysteria2,
-      ];
+      targetNodes = nodes.vless;
       break;
   }
 

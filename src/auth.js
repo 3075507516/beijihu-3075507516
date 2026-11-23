@@ -3,7 +3,6 @@
 // The session token is an HMAC-signed value stored in an HttpOnly cookie.
 
 const COOKIE_NAME = 'bjh_session';
-const DEFAULT_PASSWORD = 'admin';
 
 /**
  * Resolve the effective admin password from D1, KV, then env.
@@ -30,7 +29,7 @@ export async function resolvePassword(env) {
       /* ignore */
     }
   }
-  return env.PASSWORD || DEFAULT_PASSWORD;
+  return env.PASSWORD || '';
 }
 
 /**
