@@ -322,6 +322,30 @@ export function buildSingboxOutbounds(cfg) {
 }
 
 /**
+ * Build a complete sing-box config with local HTTP and SOCKS5 listeners.
+ * These listeners run on the user's device and use the actual VLESS Worker
+ * endpoint as their upstream; they are not remote HTTP/SOCKS services.
+ */
+export function buildSingboxLocalProxyConfig(cfg) {
+  const outbounds = JSON.parse(buildSingboxOutbounds(cfg));
+  if (!outbounds.length) throw new Error('没有可用的 VLESS 出站配置');
+  const vlessTag = outbounds[0].tag;
+  return JSON.stringify(
+    {
+      log: { level: 'warn' },
+      inbounds: [
+        { type: 'http', tag: 'local-http', listen: '127.0.0.1', listen_port: 2080 },
+        { type: 'socks', tag: 'local-socks5', listen: '127.0.0.1', listen_port: 1080 },
+      ],
+      outbounds,
+      route: { final: vlessTag, auto_detect_interface: true },
+    },
+    null,
+    2,
+  );
+}
+
+/**
  * Generate Clash Meta (Mihomo) proxies configuration.
  */
 export function buildClashMetaProxies(cfg) {

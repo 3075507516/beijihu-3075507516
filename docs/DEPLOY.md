@@ -4,7 +4,7 @@
 
 ## 先看结论：平台支持范围
 
-本项目的代理数据面使用 Cloudflare Workers 专有的 `cloudflare:sockets` TCP Socket API，并采用 Workers `fetch(request, env)` 入口。**完整 VLESS over WebSocket 服务目前以 Cloudflare Workers 为正式支持目标**；Cloudflare Pages 可使用本仓库构建的 `_worker.js` 进行测试部署。
+本项目的代理数据面使用 Cloudflare Workers 专有的 `cloudflare:sockets` TCP Socket API，并采用 Workers `fetch(request, env)` 入口。该 Socket API 用于 Worker 发起的出站 TCP 连接，不是公网 TCP/UDP 监听服务；WireGuard 使用 UDP，不能由此 Worker 充当 WireGuard 服务端。[Cloudflare TCP Sockets 文档](https://developers.cloudflare.com/workers/runtime-apis/tcp-sockets/) [WireGuard 已知限制](https://www.wireguard.com/known-limitations/) **完整 VLESS over WebSocket 服务目前以 Cloudflare Workers 为正式支持目标**；Cloudflare Pages 可使用本仓库构建的 `_worker.js` 进行测试部署。
 
 腾讯云 EdgeOne Pages 与阿里云 ESA Pages 各自使用自己的 Pages Functions/边缘函数入口。它们的官方快速部署流程支持从 GitHub 拉取代码，但仅有 Git 拉取能力并不代表与 Cloudflare Worker 的运行时 API 兼容。当前仓库尚未包含这两个平台的 Socket 适配层。因此可按下文完成拉取或上传流程来验证构建/静态托管，但**不能据此认为 VLESS 隧道、WARP 注册或面板 API 已在这两个平台可用**。请勿把 Cloudflare `_worker.js` ZIP 上传到其他厂商后直接作为生产代理使用。
 
@@ -209,7 +209,26 @@ ESA 控制台公开预览域名可能需要带临时 token 且 token 有有效�
 3. 在 sing-box / Mihomo 中添加相应 VLESS 节点。订阅为 Base64 编码的 VLESS URI 列表；示例：`https://你的域名/sub/你的UUID?type=vless`。
 4. “客户端配置”复制 sing-box Outbound 或 Clash Meta VLESS Proxy 配置。
 5. 在部署域名的当前浏览器上点击“本机测试”。如果通过，但客户端不通，核查客户端字段、DNS、SNI、WS 路径与该客户端/运营商网络。该测试发起到 `example.com:80` 的真实隧道测试，不会扫描外部优选 IP。
-6. 面板中的 WARP 账户功能由单独的 API 注册 WireGuard 凭据，不是本 Worker 上的入站 WireGuard 服务；不要把它与 VLESS 节点混为一谈。
+6. “WARP 账户”页会向 Cloudflare WARP 注册接口申请独立 WireGuard 客户端配置。成功后可扫描二维码导入，也可一键复制 `.conf` 内容；页面还提供新版 sing-box WireGuard endpoint JSON（含 WARP reserved 字节）。私钥等同于密码，请勿公开分享。
+7. “HTTP / SOCKS 本机代理”页提供完整 sing-box 配置。在你的设备上运行 `sing-box run -c config.json` 后，HTTP 监听为 `127.0.0.1:2080`，SOCKS5 监听为 `127.0.0.1:1080`，两者都经 VLESS 出站。请勿把无密码的本机代理改为公网监听。
+
+### WireGuard/WARP 导入与连通性
+
+面板生成的是独立 Cloudflare WARP 客户端凭据，不是由本项目 Worker 提供的 WireGuard 服务。二维码编码的是标准 `.conf` 全文；在 WireGuard 客户端选择扫描二维码或导入配置文件即可。标准 WireGuard `.conf` 格式没有字段表达 Cloudflare 专用的 reserved 字节，因此该方式不能携带 WARP 的 24-bit client ID 路由信息。Cloudflare 表示未使用该字段的其他 WireGuard 客户端仍可互通，但路由可靠性较低。需要保留此字段时，可复制页面给出的新版 sing-box 配置（WireGuard endpoint，支持 endpoint 的 sing-box 1.11+），其中 peer `reserved` 取自 WARP 注册返回的 client ID。
+
+配置能生成、二维码能扫描，只能证明配置已序列化，不能代替目标网络的 UDP 握手。WireGuard 本身使用 UDP，不支持原生 TCP 模式；WARP 默认端点使用 UDP 2408。若客户端没有握手，先确认当前网络允许向该端点发送 UDP，再检查系统时间、客户端日志、设备路由和 DNS。部分受限网络会屏蔽 UDP，因此不能保证每个地区/运营商均可连接；本项目的模拟注册测试和 VLESS TCP 隧道测试均不证明 WARP UDP 握手成功。
+
+### HTTP 与 SOCKS5 本机代理
+
+本仓库没有为 Worker 生成独立远端 HTTP 或 SOCKS 节点。Cloudflare Workers 的入口是 HTTP/WebSocket；其 TCP API 是出站连接能力，不会打开可供标准代理客户端直接连接的入站 SOCKS/HTTP 监听端口。面板提供的是另一种真实可用模式：让你设备上的 sing-box 接受本机 HTTP 与 SOCKS5 请求，再通过 VLESS Worker 出站。sing-box 的 HTTP/SOCKS 入站说明见官方文档链接。
+
+复制面板给出的完整 JSON 到 `config.json`，安装 sing-box 后运行：
+
+```bash
+sing-box run -c config.json
+```
+
+应用代理时，HTTP 选择 `http://127.0.0.1:2080`；SOCKS5 选择 `127.0.0.1:1080`。监听仅绑定回环地址，不对局域网或互联网开放；这能降低把无认证代理意外暴露给他人的风险。
 
 ## 常见故障
 
@@ -237,6 +256,13 @@ ESA 控制台公开预览域名可能需要带临时 token 且 token 有有效�
 - [Cloudflare Wrangler 配置与变量保留](https://developers.cloudflare.com/workers/wrangler/configuration/)
 - [Cloudflare Workers Secrets](https://developers.cloudflare.com/workers/configuration/secrets/)
 - [Cloudflare Workers TCP Sockets](https://developers.cloudflare.com/workers/runtime-apis/tcp-sockets/)
+- [Cloudflare Workers WebSockets](https://developers.cloudflare.com/workers/runtime-apis/websockets/)
+- [WireGuard Known Limitations](https://www.wireguard.com/known-limitations/)
+- [Cloudflare WARP 技术挑战：reserved 字节与 client ID 路由](https://blog.cloudflare.com/warp-technical-challenges/)
+- [sing-box WireGuard endpoint 配置](https://sing-box.sagernet.org/configuration/endpoint/wireguard/)
+- [sing-box 迁移：WireGuard outbound 改用 endpoint](https://sing-box.sagernet.org/migration/)
+- [sing-box HTTP inbound](https://sing-box.sagernet.org/configuration/inbound/http/)
+- [sing-box SOCKS inbound](https://sing-box.sagernet.org/configuration/inbound/socks/)
 - [Cloudflare Workers 中国网络说明](https://developers.cloudflare.com/china-network/)
 - [Cloudflare 中国网络产品可用性](https://developers.cloudflare.com/china-network/reference/available-products/)
 - [腾讯 EdgeOne Makers 创建与上传项目](https://cloud.tencent.com/document/product/1552/119338)

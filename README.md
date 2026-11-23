@@ -1,6 +1,6 @@
 # 北极狐 · VLESS WebSocket 面板
 
-一个运行在 Cloudflare Workers 上的 VLESS over WebSocket 面板。支持 UUID/密码登录、VLESS 节点链接与订阅、sing-box/Mihomo 配置生成、从当前浏览器发起真实隧道测试、日间/夜间主题，以及可选 WARP 凭据申请。
+一个运行在 Cloudflare Workers 上的 VLESS over WebSocket 面板。支持 UUID/密码登录、VLESS 节点链接与订阅、sing-box/Mihomo 配置生成、从当前浏览器发起真实隧道测试、明暗主题、用户提供的狐狸头像，以及 Cloudflare WARP WireGuard 配置与二维码生成。面板还可生成 sing-box 本机 HTTP/SOCKS5 代理配置。
 
 > **大陆可用性说明**：代码不能保证 `workers.dev`、`pages.dev` 或任意 Cloudflare IP 在中国大陆每个地区、运营商都可达。默认节点现使用实际部署域名，不再用未经验证的 Anycast IP/第三方站点冒充可用节点。请在目标设备及实际运营商网络测试；备案、线路和平台可用性须符合当地规定。
 
@@ -53,10 +53,10 @@ npm run package:pages
 
 ## 功能与限制
 
-- **节点类型**：当前 Worker 隧道只实现 VLESS over WebSocket；sing-box 与 Mihomo 导出也只包含 VLESS。项目不再伪造 VMess、Trojan、Shadowsocks、SOCKS、HTTP、TUIC 或 Hysteria2 可用节点。
+- **节点与本机代理**：当前远端 Worker 隧道只实现 VLESS over WebSocket；sing-box 与 Mihomo 导出也只包含 VLESS。面板另可生成 sing-box 配置，在用户设备的 `127.0.0.1:2080` 提供 HTTP 代理，在 `127.0.0.1:1080` 提供 SOCKS5 代理；它们由本机 sing-box 监听，不是可从公网直接连接的 Worker 服务。项目不会伪造远端 HTTP/SOCKS 节点。
 - **默认地址**：使用当前访问域名和 TLS 443。只有经过目标网络实测且能路由回本 Worker 的地址，才应添加到 `PREFERRED_IPS`。
 - **本机隧道测试**：从当前浏览器实际连接 VLESS WebSocket 并请求 `example.com`。它测当前访问域名，不会证明每个备用地址/所有运营商都通。
-- **WARP**：独立生成 WireGuard 凭据的 API，与本 Worker 的 VLESS 入站不是同一种节点服务。
+- **WireGuard/WARP**：面板向 Cloudflare WARP 注册接口申请客户端配置，显示 `.conf`、分享链接、二维码及新版 sing-box WireGuard endpoint JSON。标准 `.conf`/二维码不能携带 Cloudflare 专用 reserved 字节；新版 sing-box JSON 会保留该字段。它是独立的 WARP 客户端配置，不是本 Worker 的 WireGuard 入站；WireGuard 依赖 UDP，配置生成不等于真实握手成功。
 - **主题与 UUID**：登录页和控制台可切换日间/夜间主题。登录页与“设置”页都可生成、复制 UUID；生成的值需手动保存为平台 Secret `UUID`。
 - **安全**：请设置强 `PASSWORD`。可选 `ADMIN_PATH` 仅用于减少管理入口暴露，不替代认证或访问控制。切勿把凭据提交到 Git。
 

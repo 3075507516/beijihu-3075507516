@@ -5,6 +5,8 @@
 import { build } from 'esbuild';
 import { mkdir } from 'node:fs/promises';
 
+await import('./embed-avatar.mjs');
+
 await mkdir('dist', { recursive: true });
 await mkdir('public', { recursive: true });
 

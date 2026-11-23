@@ -6,6 +6,7 @@ import {
   buildNodes,
   buildSubscription,
   buildSingboxOutbounds,
+  buildSingboxLocalProxyConfig,
   buildClashMetaProxies,
 } from './nodes.js';
 import {
@@ -154,6 +155,7 @@ async function handleAdmin(request, env, url, route, base, ctx) {
       return json({
         ...nodesData,
         singbox: buildSingboxOutbounds(cfg),
+        localProxyConfig: buildSingboxLocalProxyConfig(cfg),
         clash: buildClashMetaProxies(cfg),
       });
     }
@@ -162,7 +164,12 @@ async function handleAdmin(request, env, url, route, base, ctx) {
       try {
         const endpoint = url.searchParams.get('endpoint') || WARP_ENDPOINTS[0];
         const node = await generateWarpNode({ endpoint });
-        return json({ ok: true, ...node });
+        return json({
+          ok: true,
+          ...node,
+          wireguardConf: node.wireguardConf || node.conf,
+          wireguardLink: node.wireguardLink || node.link,
+        });
       } catch (e) {
         return json({ ok: false, error: String(e && e.message ? e.message : e) }, { status: 502 });
       }

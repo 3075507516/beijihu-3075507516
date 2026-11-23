@@ -1,13 +1,7 @@
-// WireGuard nodes via Cloudflare WARP.
-// WARP is Cloudflare's WireGuard-based UDP service, so this is the way to use
-// "CF's UDP" for a real, working WireGuard node. We generate an X25519 keypair,
-// register a WARP account through Cloudflare's API, and emit a .conf, a sing-box
-// outbound and a wireguard:// share link.
+// Creates a real Cloudflare WARP WireGuard profile by registering a fresh
+// client public key with Cloudflare's WARP registration API.
+import qrcode from 'qrcode-generator';
 
-// Official Cloudflare WARP peer public key (constant).
-export const WARP_PEER_PUBKEY = 'bmXOC+F1FxEMF9dyiK2H5/1SUtzH0JuVo51h2wPfgyo=';
-
-// Preferred WARP UDP endpoints (host:port). The first is the API default.
 export const WARP_ENDPOINTS = [
   'engage.cloudflareclient.com:2408',
   '162.159.192.1:2408',
@@ -17,35 +11,28 @@ export const WARP_ENDPOINTS = [
 ];
 
 function toB64(bytes) {
-  let bin = '';
-  bytes.forEach((b) => {
-    bin += String.fromCharCode(b);
-  });
-  return btoa(bin);
+  let binary = '';
+  for (const byte of bytes) binary += String.fromCharCode(byte);
+  return btoa(binary);
 }
 
-function fromB64(b64) {
-  const bin = atob(b64);
-  return Uint8Array.from(bin, (c) => c.charCodeAt(0));
+function fromB64(value) {
+  const normalized = String(value).replace(/-/g, '+').replace(/_/g, '/');
+  const padded = normalized.padEnd(Math.ceil(normalized.length / 4) * 4, '=');
+  const binary = atob(padded);
+  return Uint8Array.from(binary, (character) => character.charCodeAt(0));
 }
 
-/**
- * Generate an X25519 keypair. Returns WireGuard-format base64 strings.
- * The 32-byte raw private scalar is the trailing 32 bytes of the PKCS8 export.
- */
 async function generateKeyPair() {
-  const kp = await crypto.subtle.generateKey({ name: 'X25519' }, true, ['deriveBits']);
-  const pkcs8 = new Uint8Array(await crypto.subtle.exportKey('pkcs8', kp.privateKey));
-  const rawPriv = pkcs8.slice(pkcs8.length - 32);
-  const rawPub = new Uint8Array(await crypto.subtle.exportKey('raw', kp.publicKey));
-  return { privateKey: toB64(rawPriv), publicKey: toB64(rawPub) };
+  const pair = await crypto.subtle.generateKey({ name: 'X25519' }, true, ['deriveBits']);
+  const pkcs8 = new Uint8Array(await crypto.subtle.exportKey('pkcs8', pair.privateKey));
+  const privateKey = toB64(pkcs8.slice(-32));
+  const publicKey = toB64(new Uint8Array(await crypto.subtle.exportKey('raw', pair.publicKey)));
+  return { privateKey, publicKey };
 }
 
-/**
- * Register a Cloudflare WARP account for the given public key.
- */
-async function registerWarp(publicKeyB64) {
-  const res = await fetch('https://api.cloudflareclient.com/v0a2158/reg', {
+async function registerWarp(publicKey) {
+  const response = await fetch('https://api.cloudflareclient.com/v0a2158/reg', {
     method: 'POST',
     headers: {
       'CF-Client-Version': 'a-6.11-2223',
@@ -53,7 +40,7 @@ async function registerWarp(publicKeyB64) {
       'Content-Type': 'application/json',
     },
     body: JSON.stringify({
-      key: publicKeyB64,
+      key: publicKey,
       install_id: '',
       fcm_token: '',
       tos: new Date().toISOString(),
@@ -62,93 +49,122 @@ async function registerWarp(publicKeyB64) {
       locale: 'en_US',
     }),
   });
-  if (!res.ok) {
-    throw new Error(`WARP 注册失败: HTTP ${res.status}`);
+  if (!response.ok) {
+    const detail = (await response.text()).slice(0, 240);
+    throw new Error(`WARP 注册失败：HTTP ${response.status}${detail ? ` (${detail})` : ''}`);
   }
-  return res.json();
+  return response.json();
 }
 
-/** reserved[] for sing-box etc. is the 3 bytes of base64-decoded client_id. */
+function assignedAddress(value, prefix) {
+  if (typeof value !== 'string' || !value.trim()) return '';
+  return `${value.trim().split('/')[0]}/${prefix}`;
+}
+
 function reservedFromClientId(clientId) {
-  try {
-    const bytes = fromB64(clientId);
-    return [bytes[0], bytes[1], bytes[2]];
-  } catch {
-    return [0, 0, 0];
+  if (typeof clientId !== 'string' || !clientId) {
+    throw new Error('WARP 注册响应缺少 client_id，无法生成有效的 WARP 标识字节');
   }
+  const bytes = fromB64(clientId);
+  if (bytes.length < 3) throw new Error('WARP 注册响应中的 client_id 格式无效');
+  return Array.from(bytes.slice(0, 3));
 }
 
-function wgConf({ privateKey, v4, v6, peerPub, endpoint }) {
-  return `[Interface]
-PrivateKey = ${privateKey}
-Address = ${v4}/32, ${v6}/128
-DNS = 1.1.1.1, 2606:4700:4700::1111
-MTU = 1280
-
-[Peer]
-PublicKey = ${peerPub}
-AllowedIPs = 0.0.0.0/0, ::/0
-Endpoint = ${endpoint}
-`;
+function buildConf({ privateKey, v4, v6, peerPublicKey, endpoint }) {
+  return `[Interface]\nPrivateKey = ${privateKey}\nAddress = ${v4}, ${v6}\nDNS = 1.1.1.1, 2606:4700:4700::1111\nMTU = 1280\n\n[Peer]\nPublicKey = ${peerPublicKey}\nAllowedIPs = 0.0.0.0/0, ::/0\nEndpoint = ${endpoint}\nPersistentKeepalive = 25\n`;
 }
 
-function singboxOutbound({ privateKey, v4, v6, peerPub, endpoint, reserved, name }) {
-  const [host, port] = endpoint.split(':');
+function buildSingbox({ privateKey, v4, v6, peerPublicKey, endpoint, reserved, name }) {
+  const separator = endpoint.lastIndexOf(':');
+  const server = endpoint.slice(0, separator);
+  const serverPort = Number(endpoint.slice(separator + 1));
   return JSON.stringify(
     {
-      type: 'wireguard',
-      tag: name,
-      server: host,
-      server_port: Number(port),
-      local_address: [`${v4}/32`, `${v6}/128`],
-      private_key: privateKey,
-      peer_public_key: peerPub,
-      reserved,
-      mtu: 1280,
+      log: { level: 'warn' },
+      endpoints: [
+        {
+          type: 'wireguard',
+          tag: name,
+          system: false,
+          mtu: 1280,
+          address: [v4, v6],
+          private_key: privateKey,
+          peers: [
+            {
+              address: server,
+              port: serverPort,
+              public_key: peerPublicKey,
+              allowed_ips: ['0.0.0.0/0', '::/0'],
+              persistent_keepalive_interval: 25,
+              reserved,
+            },
+          ],
+        },
+      ],
+      route: { final: name, auto_detect_interface: true },
     },
     null,
     2,
   );
 }
 
-function wgLink({ privateKey, v4, v6, peerPub, endpoint, reserved, name }) {
-  const [host, port] = endpoint.split(':');
+function buildShareLink({ privateKey, v4, v6, peerPublicKey, endpoint, reserved, name }) {
+  const separator = endpoint.lastIndexOf(':');
+  const server = endpoint.slice(0, separator);
+  const port = endpoint.slice(separator + 1);
   const params = new URLSearchParams({
-    address: `${v4}/32,${v6}/128`,
-    publickey: peerPub,
+    address: `${v4},${v6}`,
+    publickey: peerPublicKey,
     reserved: reserved.join(','),
     mtu: '1280',
   });
-  return `wireguard://${encodeURIComponent(privateKey)}@${host}:${port}/?${params.toString()}#${encodeURIComponent(name)}`;
+  return `wireguard://${encodeURIComponent(privateKey)}@${server}:${port}/?${params.toString()}#${encodeURIComponent(name)}`;
 }
 
-/**
- * Generate a full WireGuard (WARP) node bundle.
- * @param {{endpoint?:string, name?:string}} opts
- */
-export async function generateWarpNode(opts = {}) {
-  const endpoint =
-    opts.endpoint && WARP_ENDPOINTS.includes(opts.endpoint) ? opts.endpoint : WARP_ENDPOINTS[0];
-  const name = opts.name || '北极狐-WireGuard-WARP';
+function buildQrSvg(conf) {
+  const qr = qrcode(0, 'M');
+  qr.addData(conf, 'Byte');
+  qr.make();
+  return qr.createSvgTag({ cellSize: 4, margin: 4, scalable: true });
+}
 
+/** Register a new WARP device and return complete, importable client profiles. */
+export async function generateWarpNode(options = {}) {
+  const endpoint = WARP_ENDPOINTS.includes(options.endpoint) ? options.endpoint : WARP_ENDPOINTS[0];
+  const name = options.name || '北极狐-Cloudflare-WARP';
   const { privateKey, publicKey } = await generateKeyPair();
-  const reg = await registerWarp(publicKey);
-  const iface = reg.config && reg.config.interface;
-  const v4 = iface && iface.addresses && iface.addresses.v4;
-  const v6 = iface && iface.addresses && iface.addresses.v6;
-  const clientId = reg.config && reg.config.client_id;
-  const peerPub =
-    (reg.config && reg.config.peers && reg.config.peers[0] && reg.config.peers[0].public_key) ||
-    WARP_PEER_PUBKEY;
-  if (!v4 || !v6) throw new Error('WARP 注册返回数据异常');
-  const reserved = reservedFromClientId(clientId);
+  const registration = await registerWarp(publicKey);
+  const config = registration?.config;
+  const iface = config?.interface;
+  const addresses = iface?.addresses;
+  const v4 = assignedAddress(addresses?.v4, 32);
+  const v6 = assignedAddress(addresses?.v6, 128);
+  const peerPublicKey = config?.peers?.[0]?.public_key;
 
-  const fields = { privateKey, publicKey, v4, v6, peerPub, endpoint, reserved, name };
+  if (!v4 || !v6 || typeof peerPublicKey !== 'string') {
+    throw new Error('WARP 注册响应缺少有效地址或 peer 公钥；未生成不完整配置');
+  }
+  if (fromB64(peerPublicKey).length !== 32) {
+    throw new Error('WARP 注册响应中的 peer 公钥长度无效');
+  }
+
+  const reserved = reservedFromClientId(config.client_id);
+  const profile = { privateKey, v4, v6, peerPublicKey, endpoint, reserved, name };
+  const conf = buildConf(profile);
+  const link = buildShareLink(profile);
+
   return {
-    ...fields,
-    conf: wgConf(fields),
-    singbox: singboxOutbound(fields),
-    link: wgLink(fields),
+    name,
+    endpoint,
+    v4,
+    v6,
+    reserved,
+    conf,
+    wireguardConf: conf,
+    singbox: buildSingbox(profile),
+    link,
+    wireguardLink: link,
+    qrSvg: buildQrSvg(conf),
     endpoints: WARP_ENDPOINTS,
   };
 }

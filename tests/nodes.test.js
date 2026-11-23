@@ -4,6 +4,7 @@ import {
   buildNodes,
   buildSubscription,
   buildSingboxOutbounds,
+  buildSingboxLocalProxyConfig,
   buildClashMetaProxies,
   parsePreferred,
 } from '../src/nodes.js';
@@ -64,6 +65,20 @@ test('sing-box and Mihomo exports contain only a real VLESS endpoint', () => {
   assert.deepEqual(singbox.map((outbound) => outbound.type), ['vless']);
   assert.match(buildClashMetaProxies(cfg), /type: vless/);
   assert.doesNotMatch(buildClashMetaProxies(cfg), /type: (vmess|trojan|hysteria2)/);
+});
+
+test('HTTP and SOCKS listeners are generated as local sing-box inbounds over VLESS', () => {
+  const config = JSON.parse(buildSingboxLocalProxyConfig({ uuid: UUID, host: 'panel.example.com' }));
+  assert.deepEqual(
+    config.inbounds.map((inbound) => [inbound.type, inbound.listen, inbound.listen_port]),
+    [
+      ['http', '127.0.0.1', 2080],
+      ['socks', '127.0.0.1', 1080],
+    ],
+  );
+  assert.equal(config.outbounds[0].type, 'vless');
+  assert.equal(config.route.final, config.outbounds[0].tag);
+  assert.match(config.outbounds[0].transport.path, /^\//);
 });
 
 test('no built-in weak panel password is used', async () => {

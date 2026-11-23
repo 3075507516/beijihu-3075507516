@@ -1,5 +1,6 @@
 // HTML templates for login & admin panel.
 // Accessible glass UI with local theme preference and inline branding.
+import { FOX_AVATAR } from './avatar.js';
 
 const escapeHtml = (value) => String(value).replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;').replaceAll('\"', '&quot;').replaceAll("'", '&#39;');
 
@@ -31,7 +32,7 @@ input:focus{border-color:var(--accent)}
 .uuid-hint{margin-top:18px;padding-top:16px;border-top:1px dashed var(--border);font-size:12px;color:var(--muted);line-height:1.6}
 .uuid-hint code{background:#1e293b;padding:2px 6px;border-radius:4px;color:#cbd5e1}
 
-.brand-avatar{width:48px;height:48px;display:grid;place-items:center;border-radius:15px;background:linear-gradient(135deg,#fb923c,#e11d48);box-shadow:0 8px 24px #fb718544;flex:none}.brand-avatar svg{width:40px;height:40px}
+.brand-avatar{width:54px!important;height:54px!important;padding:0!important;object-fit:cover;border-radius:50%!important;border:2px solid rgba(255,255,255,.72);box-shadow:0 8px 24px #fb923c44;flex:none}
 .theme-toggle{font-weight:700;white-space:nowrap}
 .uuid-tools{display:flex;align-items:center;gap:7px;margin-top:9px;flex-wrap:wrap}
 .uuid-tools input{min-width:180px;flex:1;padding:9px 10px;border:1px solid var(--border);border-radius:8px;background:#0f172a;color:var(--text);font:12px ui-monospace,monospace}
@@ -46,14 +47,14 @@ body.theme-light input,body.theme-light textarea,body.theme-light pre{background
 body.theme-light .tag-proto{background:#eef2ff;color:#4338ca;border-color:#c7d2fe}
 body.theme-light .tag-best{background:#fff7db;color:#92400e;border-color:#fde68a}
 body.theme-light .uuid-hint code{background:#eef2f7;color:#334155}
-@media(max-width:640px){body{padding:14px}.card{padding:16px}.brand h1{font-size:17px}.node-card{align-items:flex-start;flex-direction:column}.node-actions{width:100%}.node-actions button{flex:1}.header-actions{gap:6px}}
+body.theme-light .btn-sm,body.theme-light .card>.theme-toggle{background:#fff;color:#172033;border-color:#b8c5d8}body.theme-light .btn-sm:hover,body.theme-light .card>.theme-toggle:hover{background:#e9eff8;color:#111827}body.theme-light .btn-primary,body.theme-light .btn-primary:hover{background:linear-gradient(135deg,#4f46e5,#6d28d9);color:#fff;border-color:transparent}body.theme-light .err{background:#fff1f2;color:#9f1239;border-color:#fecdd3}.btn-sm:focus-visible,.tab-btn:focus-visible,.pill:focus-visible,.btn:focus-visible{outline:3px solid #a5b4fc;outline-offset:2px}.warp-result-grid{display:grid;grid-template-columns:minmax(0,1fr) 260px;gap:18px;align-items:start}.warp-qr-card{padding:14px;border:1px solid var(--border);border-radius:12px;background:rgba(15,23,42,.48);text-align:center}.warp-qr{display:block;width:min(100%,220px);aspect-ratio:1;margin:8px auto;padding:8px;border-radius:12px;background:#fff;image-rendering:pixelated}.local-proxy-grid{margin:14px 0}.proxy-explainer{font-size:13px;line-height:1.65;margin-bottom:14px}body.theme-light .warp-qr-card{background:#f5f7fb;border-color:#dbe3ef}@media(max-width:760px){.warp-result-grid{grid-template-columns:1fr}.warp-qr-card{max-width:320px;margin:0 auto;width:100%}}@media(max-width:640px){body{padding:14px}.card{padding:16px}.brand h1{font-size:17px}.node-card{align-items:flex-start;flex-direction:column}.node-actions{width:100%}.node-actions button{flex:1}.header-actions{gap:6px}}
 </style>
 </head>
 <body>
 <div class="card">
   <button class="theme-toggle" type="button" onclick="toggleTheme()" aria-label="切换日间或夜间模式">☼ / ☾</button>
   <div class="brand">
-    <div class="brand-avatar" role="img" aria-label="北极狐"><svg viewBox="0 0 64 64" aria-hidden="true"><path d="M9 8 27 17q5-3 10 0L55 8l-3 22q6 8 1 18L32 59 11 48q-5-10 1-18L9 8Z" fill="#fb923c"/><path d="M15 31q17-11 34 0-1 13-17 22Q16 44 15 31Z" fill="#fff7ed"/><path d="M20 34q5-4 10 0-1 7-5 8-5-2-5-8Zm14 0q5-4 10 0-1 7-5 8-5-2-5-8Z" fill="#1f2937"/><path d="m28 44 4-3 4 3-4 4-4-4Z" fill="#e11d48"/></svg></div>
+    <img class="brand-avatar" src="${FOX_AVATAR}" alt="北极狐头像">
     <div>
       <h1>北极狐</h1>
       <p>北 极 欢 迎 你</p>
@@ -141,7 +142,7 @@ textarea,pre{width:100%;background:#0a0f1d;border:1px solid var(--border);border
 
 footer{text-align:center;font-size:12px;color:var(--muted);margin-top:40px;padding-top:20px;border-top:1px solid rgba(255,255,255,0.06)}
 
-.brand-avatar{width:48px;height:48px;display:grid;place-items:center;border-radius:15px;background:linear-gradient(135deg,#fb923c,#e11d48);box-shadow:0 8px 24px #fb718544;flex:none}.brand-avatar svg{width:40px;height:40px}
+.brand-avatar{width:54px!important;height:54px!important;padding:0!important;object-fit:cover;border-radius:50%!important;border:2px solid rgba(255,255,255,.72);box-shadow:0 8px 24px #fb923c44;flex:none}
 .theme-toggle{font-weight:700;white-space:nowrap}
 .uuid-tools{display:flex;align-items:center;gap:7px;margin-top:9px;flex-wrap:wrap}
 .uuid-tools input{min-width:180px;flex:1;padding:9px 10px;border:1px solid var(--border);border-radius:8px;background:#0f172a;color:var(--text);font:12px ui-monospace,monospace}
@@ -156,14 +157,14 @@ body.theme-light input,body.theme-light textarea,body.theme-light pre{background
 body.theme-light .tag-proto{background:#eef2ff;color:#4338ca;border-color:#c7d2fe}
 body.theme-light .tag-best{background:#fff7db;color:#92400e;border-color:#fde68a}
 body.theme-light .uuid-hint code{background:#eef2f7;color:#334155}
-@media(max-width:640px){body{padding:14px}.card{padding:16px}.brand h1{font-size:17px}.node-card{align-items:flex-start;flex-direction:column}.node-actions{width:100%}.node-actions button{flex:1}.header-actions{gap:6px}}
+body.theme-light .btn-sm,body.theme-light .card>.theme-toggle{background:#fff;color:#172033;border-color:#b8c5d8}body.theme-light .btn-sm:hover,body.theme-light .card>.theme-toggle:hover{background:#e9eff8;color:#111827}body.theme-light .btn-primary,body.theme-light .btn-primary:hover{background:linear-gradient(135deg,#4f46e5,#6d28d9);color:#fff;border-color:transparent}body.theme-light .err{background:#fff1f2;color:#9f1239;border-color:#fecdd3}.btn-sm:focus-visible,.tab-btn:focus-visible,.pill:focus-visible,.btn:focus-visible{outline:3px solid #a5b4fc;outline-offset:2px}.warp-result-grid{display:grid;grid-template-columns:minmax(0,1fr) 260px;gap:18px;align-items:start}.warp-qr-card{padding:14px;border:1px solid var(--border);border-radius:12px;background:rgba(15,23,42,.48);text-align:center}.warp-qr{display:block;width:min(100%,220px);aspect-ratio:1;margin:8px auto;padding:8px;border-radius:12px;background:#fff;image-rendering:pixelated}.local-proxy-grid{margin:14px 0}.proxy-explainer{font-size:13px;line-height:1.65;margin-bottom:14px}body.theme-light .warp-qr-card{background:#f5f7fb;border-color:#dbe3ef}@media(max-width:760px){.warp-result-grid{grid-template-columns:1fr}.warp-qr-card{max-width:320px;margin:0 auto;width:100%}}@media(max-width:640px){body{padding:14px}.card{padding:16px}.brand h1{font-size:17px}.node-card{align-items:flex-start;flex-direction:column}.node-actions{width:100%}.node-actions button{flex:1}.header-actions{gap:6px}}
 </style>
 </head>
 <body>
 <div class="container">
   <header>
     <div class="brand">
-      <div class="brand-avatar" role="img" aria-label="北极狐"><svg viewBox="0 0 64 64" aria-hidden="true"><path d="M9 8 27 17q5-3 10 0L55 8l-3 22q6 8 1 18L32 59 11 48q-5-10 1-18L9 8Z" fill="#fb923c"/><path d="M15 31q17-11 34 0-1 13-17 22Q16 44 15 31Z" fill="#fff7ed"/><path d="M20 34q5-4 10 0-1 7-5 8-5-2-5-8Zm14 0q5-4 10 0-1 7-5 8-5-2-5-8Z" fill="#1f2937"/><path d="m28 44 4-3 4 3-4 4-4-4Z" fill="#e11d48"/></svg></div>
+      <img class="brand-avatar" src="${FOX_AVATAR}" alt="北极狐头像">
       <div>
         <h1>北极狐 · VLESS 节点中心</h1>
         <p>VLESS over WebSocket · 在当前网络实测隧道</p>
@@ -203,6 +204,7 @@ body.theme-light .uuid-hint code{background:#eef2f7;color:#334155}
     <button class="tab-btn active" onclick="switchTab('nodes',this)">🌐 VLESS 节点</button>
     <button class="tab-btn" onclick="switchTab('wireguard',this)">🛡️ WARP 账户</button>
     <button class="tab-btn" onclick="switchTab('clients',this)">📑 客户端配置 (sing-box / Clash)</button>
+    <button class="tab-btn" onclick="switchTab('localproxies',this)">🔌 HTTP / SOCKS 本机代理</button>
     <button class="tab-btn" onclick="switchTab('guide',this)">📖 协议说明与抗探测</button>
     <button class="tab-btn" onclick="switchTab('settings',this)">⚙️ 设置</button>
   </div>
@@ -233,13 +235,27 @@ body.theme-light .uuid-hint code{background:#eef2f7;color:#334155}
         <span>🛡️ Cloudflare WARP (WireGuard) 配置申请</span>
         <button class="btn-sm btn-primary" onclick="genWarp()">立即免密注册并生成</button>
       </div>
-      <p style="font-size:13px;color:var(--muted);margin-bottom:14px;">此操作通过 Cloudflare WARP 注册接口申请独立 WireGuard 配置。它与本项目的 VLESS Worker 隧道独立，接口可用性及客户端连通性取决于 Cloudflare 服务和你的网络，请在实际客户端中测试。</p>
+      <p style="font-size:13px;color:var(--muted);margin-bottom:14px;">此操作通过 Cloudflare WARP 注册接口申请独立 WireGuard 配置。它与本项目的 VLESS Worker 隧道独立。Cloudflare WARP 使用 WireGuard reserved 字节辅助路由；标准 .conf 无法携带这些字节，面板另提供新版 sing-box endpoint 配置以保留它们。两种配置都不能替代真实网络 UDP 握手测试。</p>
       <div id="warpResult" style="display:none;">
-        <div class="meta-label">WireGuard 标准配置文件 (.conf)</div>
-        <textarea id="warpConf" rows="7" readonly></textarea>
-        <div class="sub-bar">
-          <button class="btn-sm btn-primary" onclick="copyWarpConf()">复制 .conf 内容</button>
-          <button class="btn-sm" onclick="copyWarpLink()">复制 wireguard:// 链接</button>
+        <div class="warp-result-grid">
+          <div>
+            <div class="meta-label">WireGuard 标准配置文件 (.conf)</div>
+            <textarea id="warpConf" rows="10" readonly></textarea>
+            <div class="sub-bar">
+              <button class="btn-sm btn-primary" onclick="copyWarpConf()">一键复制 .conf</button>
+              <button class="btn-sm" onclick="copyWarpLink()">复制分享链接</button>
+            </div>
+          </div>
+          <div class="warp-qr-card">
+            <div class="meta-label">WireGuard 客户端扫码导入</div>
+            <img id="warpQr" class="warp-qr" alt="WireGuard 配置二维码" style="display:none;">
+            <p id="warpQrNote" class="help-note">二维码编码标准 .conf，不含 WARP reserved 字节；该配置可用性需在目标网络验证。</p>
+          </div>
+        </div>
+        <div class="card" style="margin:16px 0 0;padding:14px;">
+          <div class="card-title"><span>新版 sing-box WireGuard endpoint 配置</span><button class="btn-sm btn-primary" onclick="copyText('warpSingbox')">复制 sing-box JSON</button></div>
+          <textarea id="warpSingbox" rows="18" readonly>生成 WARP 配置后显示；包含 Cloudflare WARP reserved 字节。</textarea>
+          <p class="help-note">保存为独立的 config.json 后运行 sing-box。使用支持 endpoint 格式的 sing-box 1.11+；旧版 wireguard outbound 已弃用，并会在 sing-box 1.13 移除。</p>
         </div>
       </div>
     </div>
@@ -263,21 +279,37 @@ body.theme-light .uuid-hint code{background:#eef2f7;color:#334155}
     </div>
   </div>
 
-  <!-- TAB 4: GUIDE -->
+  <!-- TAB 4: LOCAL HTTP/SOCKS -->
+  <div id="tab-localproxies" class="tab-content" style="display:none;">
+    <div class="card">
+      <div class="card-title"><span>🔌 HTTP / SOCKS5 本机代理</span><button class="btn-sm btn-primary" onclick="copyText('localProxyConfig')">复制 sing-box 配置</button></div>
+      <p class="help-note proxy-explainer">此配置在你自己的设备上由 sing-box 启动本机 HTTP 与 SOCKS5 监听，并通过本项目的 VLESS 节点出站。监听地址仅绑定 127.0.0.1，不会公开到互联网，也不是额外的远端节点。</p>
+      <div class="meta-grid local-proxy-grid">
+        <div class="meta-item"><div class="meta-label">HTTP 代理</div><div class="meta-value">http://127.0.0.1:2080</div></div>
+        <div class="meta-item"><div class="meta-label">SOCKS5 代理</div><div class="meta-value">127.0.0.1:1080</div></div>
+      </div>
+      <textarea id="localProxyConfig" rows="18" readonly>正在读取配置…</textarea>
+      <p class="help-note">先安装兼容版本的 sing-box，将以上完整 JSON 保存为 config.json 并启动 sing-box。若需让局域网其他设备访问，请自行配置防火墙和认证，不要直接暴露无密码代理。</p>
+    </div>
+  </div>
+
+  <!-- TAB 5: GUIDE -->
   <div id="tab-guide" class="tab-content" style="display:none;">
     <div class="card">
       <div class="card-title">📖 协议能力与网络说明</div>
-      <div style="font-size:13px;line-height:1.8;color:#cbd5e1;">
+      <div style="font-size:13px;line-height:1.8;color:var(--text);">
         <p><strong>当前实际实现：</strong>本 Worker 的代理核心仅处理 VLESS over WebSocket。节点地址默认使用你部署的域名；不会再将无关的公共 Anycast IP 或第三方域名伪装成可用节点。</p>
         <p><strong>大陆网络：</strong>Workers/Pages 默认域名和全球边缘线路不保证在所有大陆运营商网络可达。优先绑定你控制的自定义域名；域名接入/备案及中国大陆加速需符合当地规定。必须从实际使用的电信、联通、移动网络分别导入配置并测试。将域名换成任意 Cloudflare IP 不会自动解决阻断。</p>
         <p><strong>候选地址：</strong><code>PREFERRED_IPS</code> 只应填写你自己测得可达、且 TLS SNI/Host 仍能路由到此 Worker 的地址。控制台中的本机隧道测试测当前部署域名，不会证明列表里的每个候选 IP 都可用。</p>
-        <p><strong>其他协议：</strong>本仓库不会生成 VMess、Trojan、Shadowsocks、SOCKS、HTTP、TUIC 或 Hysteria2 的虚假配置。Cloudflare Workers 入站并不提供 QUIC/TUIC 服务；WARP 凭据登记与本 Worker 的 VLESS 入站是两件事。</p>
+        <p><strong>HTTP / SOCKS：</strong>本面板可生成 sing-box 本机 HTTP 和 SOCKS5 监听配置，由本机 sing-box 转发到 VLESS；Cloudflare Worker 不会因此变成可远程直连的 HTTP/SOCKS 服务器。</p>
+        <p><strong>WireGuard：</strong>本面板申请的是独立 Cloudflare WARP WireGuard 配置，不是本 Worker 的入站 WireGuard 服务。WARP 走 UDP，实际网络可能屏蔽 UDP 或相关端口，请用客户端导入并检查握手。</p>
+        <p><strong>未实现协议：</strong>本 Worker 不提供独立 VMess、Trojan、Shadowsocks、TUIC 或 Hysteria2 服务；不会生成这些协议的伪节点。</p>
         <p><strong>隐藏管理入口：</strong>可通过 <code>ADMIN_PATH</code> 配置入口路径；它是降低无意暴露的措施，不替代强密码与访问控制。</p>
       </div>
     </div>
   </div>
 
-  <!-- TAB 5: SETTINGS -->
+  <!-- TAB 6: SETTINGS -->
   <div id="tab-settings" class="tab-content" style="display:none;">
     <div class="card">
       <div class="card-title">⚙️ 面板设置</div>
@@ -338,6 +370,7 @@ async function loadNodes(){
     allNodes = data.items || [];
     if(data.singbox) document.getElementById('singboxJson').value = data.singbox;
     if(data.clash) document.getElementById('clashYaml').value = data.clash;
+    if(data.localProxyConfig) document.getElementById('localProxyConfig').value = data.localProxyConfig;
     renderNodes();
   }catch(e){
     container.innerHTML = '<div style="color:var(--red);">节点拉取失败: ' + e.message + '</div>';
@@ -403,7 +436,6 @@ function copyLink(encLink){
 function copyAllCurrent(){
   let filtered = allNodes;
   if(currentProto !== 'all') filtered = filtered.filter(n => n.type === currentProto);
-  if(onlyBest) filtered = filtered.filter(n => n.isBest);
   const links = filtered.map(n => n.link).join('\\n');
   navigator.clipboard.writeText(links).then(() => alert('已复制当前筛选的 ' + filtered.length + ' 个节点！'));
 }
@@ -413,9 +445,16 @@ function copyFullSub(){
   navigator.clipboard.writeText(subUrl).then(() => alert('VLESS 订阅地址已复制：' + subUrl));
 }
 
-function copyText(elemId){
-  const text = document.getElementById(elemId).value;
-  navigator.clipboard.writeText(text).then(() => alert('配置已复制！'));
+async function copyText(elemId){
+  const field = document.getElementById(elemId);
+  const text = field.value;
+  try{
+    await navigator.clipboard.writeText(text);
+  }catch{
+    field.focus();field.select();
+    if(!document.execCommand('copy')){alert('复制失败，请长按或手动选择文本');return;}
+  }
+  alert('配置已复制！');
 }
 
 let warpLinkCache = '';
@@ -424,21 +463,42 @@ async function genWarp(){
   const confArea = document.getElementById('warpConf');
   resultDiv.style.display = 'block';
   confArea.value = '正在向 Cloudflare 申请全新 WARP 节点凭证…';
+  document.getElementById('warpSingbox').value = '正在申请 WARP 配置…';
+  warpLinkCache = '';
+  document.getElementById('warpQr').removeAttribute('src');
+  document.getElementById('warpQr').style.display = 'none';
+  document.getElementById('warpQrNote').innerText = '正在生成配置二维码…';
   try{
     const res = await fetch('${base}/api/warp');
     const data = await res.json();
     if(data.ok){
-      confArea.value = data.wireguardConf;
-      warpLinkCache = data.wireguardLink;
+      const conf = data.wireguardConf || data.conf || '';
+      confArea.value = conf || '生成响应中缺少 WireGuard 配置，请重试。';
+      document.getElementById('warpSingbox').value = data.singbox || '响应中缺少新版 sing-box 配置。';
+      warpLinkCache = data.wireguardLink || data.link || '';
+      const qr = document.getElementById('warpQr');
+      const note = document.getElementById('warpQrNote');
+      if(data.qrSvg){
+        qr.src = 'data:image/svg+xml;charset=utf-8,' + encodeURIComponent(data.qrSvg);
+        qr.style.display = 'block';
+        note.innerText = '二维码编码标准 .conf，不含 WARP reserved 字节；需在目标网络测试握手。';
+      }else{
+        qr.removeAttribute('src');
+        qr.style.display = 'none';
+        note.innerText = '二维码生成失败，请复制 .conf 文件导入。';
+      }
     }else{
       confArea.value = '生成失败: ' + (data.error || '未知错误');
+      document.getElementById('warpSingbox').value = '生成失败，请查看上方错误信息并重试。';
     }
   }catch(e){
     confArea.value = '请求出错: ' + e.message;
+    document.getElementById('warpSingbox').value = '请求失败，请检查网络后重试。';
   }
 }
 
 function copyWarpConf(){
+  if(!warpLinkCache){alert('请先成功生成 WireGuard 配置');return;}
   copyText('warpConf');
 }
 
