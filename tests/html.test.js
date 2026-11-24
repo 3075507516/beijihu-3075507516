@@ -31,6 +31,8 @@ test('panel exposes WireGuard QR import and accurate local proxy labels', () => 
   assert.match(panel, /id="warpQr"/);
   assert.match(panel, /一键复制 \.conf/);
   assert.match(panel, /id="localProxyConfig"/);
+  assert.match(panel, /id="socksNodeList"/);
+  assert.match(panel, /id="socksHostInput"/);
   assert.match(panel, /127\.0\.0\.1:2080/);
   assert.match(panel, /127\.0\.0\.1:1080/);
   assert.doesNotMatch(panel, /onlyBest/);

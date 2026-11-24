@@ -5,9 +5,13 @@ compatibility_flags = ["nodejs_compat"]
 # Variables created in the Cloudflare dashboard are retained by Wrangler deploys.
 keep_vars = true
 
-# Set UUID and PASSWORD as encrypted secrets in the dashboard, or run:
-# npx wrangler secret put UUID
-# npx wrangler secret put PASSWORD
-# Never commit credentials in this file or in source control.
+# 必填加密变量 (Secret，缺一不可，否则服务返回 503)：
+#   npx wrangler secret put UUID
+#   npx wrangler secret put PASSWORD
+# 切勿把真实密码或 UUID 写入此文件或提交到 Git。
 
-# Optional D1 / KV bindings can be configured here if online password changes are needed.
+# 可选 KV 绑定（不绑定也可运行核心代理与订阅；如需在线修改密码或持久化保存各国落地 IP，请绑定变量名 KV）：
+# [[kv_namespaces]]
+# binding = "KV"
+# id = "你的_KV_NAMESPACE_ID"
+

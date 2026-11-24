@@ -1,86 +1,58 @@
-# 北极狐 · VLESS WebSocket 面板
+# 北极狐 · Cloudflare Workers 抗探测多国落地与 SOCKS5 面板
 
-一个运行在 Cloudflare Workers 上的 VLESS over WebSocket 面板。支持 UUID/密码登录、VLESS 节点链接与订阅、sing-box/Mihomo 配置生成、从当前浏览器发起真实隧道测试、明暗主题、用户提供的狐狸头像，以及 Cloudflare WARP WireGuard 配置与二维码生成。面板还可生成 sing-box 本机 HTTP/SOCKS5 代理配置。
+一个运行在 Cloudflare Workers / Pages 上的增强型 VLESS over WebSocket 与 SOCKS5 节点管理面板。参考 `cmliu/edgetunnel` 故障转移核心，支持 **12 国以上多节点订阅、按国家独立落地 IP、真实出口 IP/ASN 纯净度检测、多端口 SOCKS5 节点生成（`socks5://` / `tg://socks` / Clash / sing-box）以及抗主动探测伪装部署**。
 
-> **大陆可用性说明**：代码不能保证 `workers.dev`、`pages.dev` 或任意 Cloudflare IP 在中国大陆每个地区、运营商都可达。默认节点现使用实际部署域名，不再用未经验证的 Anycast IP/第三方站点冒充可用节点。请在目标设备及实际运营商网络测试；备案、线路和平台可用性须符合当地规定。
+## 必配项与 KV / UUID 说明（部署前必看）
 
-## 重要运行时边界
+1. **必须要配置（缺一不可，否则返回 HTTP 503）**：
+   - **`UUID`（Secret）**：标准 36 位 UUIDv4，用于 VLESS 握手与订阅链接 `/sub/<UUID>` 鉴权。
+   - **`PASSWORD`（Secret）**：控制台登录密码（首次部署必须配置）。
+   - 本仓库不内置默认弱密码或公开 UUID，缺任一项都会返回 503 提示。
+2. **是否需要绑定 KV？KV 与 UUID 有什么区别？**：
+   - `UUID` 是**加密环境变量（Secret）**，必须设置；`KV` 是**存储命名空间绑定（Binding）**，**不是强制必选**。
+   - **不绑定 KV** 即可正常使用 VLESS 隧道、12 国节点订阅、SOCKS5 节点生成和环境变量配置的所有功能。
+   - **建议绑定 KV（变量名必须为 `KV`）**：只有绑定了 `KV`（或 `D1` 数据库 `DB`），才能在网页面板中**在线修改密码**以及**持久化保存各国落地 IP**（否则仅保存在当前内存会话中，重启会恢复为环境变量配置）。
 
-本项目的代理核心使用 Cloudflare 专有的 `cloudflare:sockets` TCP Socket API。正式支持完整 VLESS 服务的平台是 **Cloudflare Workers**；Cloudflare Pages 可使用随仓库提供的 Advanced Mode `_worker.js` 包测试。
+详细图文步骤与 `wrangler.toml` 绑定示例请查看：[完整部署、必配项与 KV 说明指南](docs/DEPLOY.md)。
 
-腾讯云 EdgeOne Pages 与阿里云 ESA Pages 支持 Git 拉取或静态项目部署，但它们采用不同的函数入口/运行时。本仓库当前尚无两者的 Socket/函数适配器。部署到这些 Pages 平台即使构建成功，也不代表 VLESS 隧道和控制台 API 能运行。请先阅读[详细部署与兼容性指南](docs/DEPLOY.md)，不要把 Cloudflare ZIP 当作跨云通用包。
-
-## 快速开始：Cloudflare Workers
+## 快速开始（Cloudflare Workers）
 
 ```bash
-git clone https://github.com/3075507516/baihujiedianmoban.git
-cd baihujiedianmoban
 npm ci
 npx wrangler login
 ```
 
-在根目录新建 `.dev.vars`（仅本机使用，不要提交）：
+本地调试（新建 `.dev.vars`，已忽略提交）：
 
 ```dotenv
-UUID="用面板生成的标准 UUIDv4 替换"
-PASSWORD="换成唯一强密码"
+UUID="用面板或 crypto.randomUUID() 生成的 UUIDv4"
+PASSWORD="替换为强密码"
 ```
 
-本地试运行：
-
 ```bash
-npm run dev
+npm run dev      # 启动本地开发调试 (0.0.0.0:3000)
+npm test         # 运行全部单元测试
+npm run lint     # 代码检查
 ```
 
-首次发布：
+部署线上：
 
 ```bash
+npx wrangler secret put UUID
+npx wrangler secret put PASSWORD
 npm run deploy
 ```
 
-发布后进入 Cloudflare Dashboard → **Workers & Pages → 选择 Worker → Settings → Variables and Secrets**，将 `UUID` 和 `PASSWORD` 以 **Secret** 类型分别保存并部署新版本。也可以用 `npx wrangler secret put UUID` 与 `npx wrangler secret put PASSWORD`。本项目没有默认密码或默认 UUID；缺失配置时返回 503。
+## 核心功能亮点
 
-## Pages 上传包
-
-生成 Cloudflare Pages 上传 ZIP：
-
-```bash
-npm ci
-npm run package:pages
-```
-
-生成物为根目录 `beijihu-pages.zip`。控制台路径：**Workers & Pages → Create → Pages → Upload assets**。ZIP 中含 `_worker.js` 和首页入口，**只面向 Cloudflare Pages**。仓库维护者发布 `v*` 标签后，GitHub Release 自动附带可下载的 ZIP。
-
-## 功能与限制
-
-- **节点与本机代理**：当前远端 Worker 隧道只实现 VLESS over WebSocket；sing-box 与 Mihomo 导出也只包含 VLESS。面板另可生成 sing-box 配置，在用户设备的 `127.0.0.1:2080` 提供 HTTP 代理，在 `127.0.0.1:1080` 提供 SOCKS5 代理；它们由本机 sing-box 监听，不是可从公网直接连接的 Worker 服务。项目不会伪造远端 HTTP/SOCKS 节点。
-- **默认地址**：使用当前访问域名和 TLS 443。只有经过目标网络实测且能路由回本 Worker 的地址，才应添加到 `PREFERRED_IPS`。
-- **本机隧道测试**：从当前浏览器实际连接 VLESS WebSocket 并请求 `example.com`。它测当前访问域名，不会证明每个备用地址/所有运营商都通。
-- **WireGuard/WARP**：面板向 Cloudflare WARP 注册接口申请客户端配置，显示 `.conf`、分享链接、二维码及新版 sing-box WireGuard endpoint JSON。标准 `.conf`/二维码不能携带 Cloudflare 专用 reserved 字节；新版 sing-box JSON 会保留该字段。它是独立的 WARP 客户端配置，不是本 Worker 的 WireGuard 入站；WireGuard 依赖 UDP，配置生成不等于真实握手成功。
-- **主题与 UUID**：登录页和控制台可切换日间/夜间主题。登录页与“设置”页都可生成、复制 UUID；生成的值需手动保存为平台 Secret `UUID`。
-- **安全**：请设置强 `PASSWORD`。可选 `ADMIN_PATH` 仅用于减少管理入口暴露，不替代认证或访问控制。切勿把凭据提交到 Git。
-
-## 常用命令
-
-```bash
-npm ci
-npm run dev
-npm run build
-npm run package:pages
-npm test
-npm run lint
-npm run deploy
-npx wrangler tail
-```
+- **≥10 节点多国家 VLESS 订阅**：默认生成 **12 个热门国家/地区节点**（美国 US、日本 JP、新加坡 SG、香港 HK、英国 GB、埃及 EG、德国 DE、韩国 KR、台湾 TW、荷兰 NL、加拿大 CA、澳大利亚 AU），支持 10–50 节点数量切换与按国别筛选，上游代理账密保留在服务端不外泄。
+- **真实可用的 SOCKS5 节点生成**：
+  - 一键生成 **13 个分国家 SOCKS5 节点**（`127.0.0.1:1080` 自动优选 + `1081–1092` 固定分国端口）与多端口 `sing-box` 完整 `config.json`（含远程 DoH 防 DNS 泄露），可直接导出 `socks5://`、`tg://socks`、Clash Meta YAML、sing-box Outbounds 与 `/sub/<UUID>?type=socks` 订阅；
+  - 若服务端配置了远端 `SOCKS5` / `EXIT_*` 落地出口，面板内同步列出并可单独管理。
+- **多国独立落地 IP & 防 IP 检测**：支持为每个国家单独配置 `socks5://` / `http://` / `proxyip:port` / `nat64:`，支持 `LANDING_FIRST` 与 `STRICT_REGION`（严格锁区防 IP 漂移），并提供真实链路出口 IP / ASN / 机房风险一键核验。
+- **cmliu/edgetunnel 级高可用隧道**：`hasIncomingData === false` 64KB 早期载荷重放重试、5 秒拨号与代理握手超时控制、多 `PROXYIP` 轮询、SOCKS5/HTTP CONNECT 隧道、NAT64 与双 DoH UDP DNS。
+- **抗主动探测部署**：支持 `ADMIN_PATH` 隐藏后台、`HIDE_SUB` 隐藏订阅入口、`WS_PATH` 校验隧道路径、多页面伪装站点 / `FAKE_WEBSITE` 透明反代（重写重定向头）、扫描器 UA 与敏感路径（`/.env`、`/wp-login.php` 等）拦截、常量时间鉴权与登录防暴破限流。
 
 ## 文档
 
-- [完整部署、使用、网络排错与平台兼容性指南](docs/DEPLOY.md)
-- [环境变量与 Wrangler CLI/仪表板配置](docs/DEPLOY.md#cloudflare-workerswrangler-cli-推荐部署)
-- [大陆网络排查](docs/DEPLOY.md#中国大陆不可用原因与可操作的排查顺序)
-- [腾讯云 EdgeOne Pages](docs/DEPLOY.md#腾讯云-edgeone-pagesgit-拉取与上传说明)
-- [阿里云 ESA Pages](docs/DEPLOY.md#阿里云-esa-pagesgithub-拉取部署)
-
-## 免责声明
-
-本项目仅供学习和研究用途。请自行遵守所在地区法律法规、服务平台使用条款及网络管理要求，并对域名、线路、凭据和数据安全负责。
+- [完整部署、必配项、KV/UUID 单独说明与排错指南](docs/DEPLOY.md)

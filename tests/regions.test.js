@@ -1,0 +1,112 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {
+  POPULAR_REGIONS,
+  normalizeRegionCode,
+  parseExitProxiesEnv,
+  loadRegionExits,
+  saveRegionExits,
+  parseRegionExitSpec,
+  summarizeRegions,
+} from '../src/regions.js';
+import { camouflage } from '../src/camouflage.js';
+import {
+  timingSafeEqual,
+  isLoginRateLimited,
+  recordLoginFailure,
+  clearLoginFailures,
+} from '../src/auth.js';
+
+test('POPULAR_REGIONS covers US, JP, SG, HK, GB (UK alias), EG and at least 10 countries', () => {
+  assert.ok(POPULAR_REGIONS.length >= 10);
+  const codes = POPULAR_REGIONS.map((r) => r.code);
+  for (const code of ['US', 'JP', 'SG', 'HK', 'GB', 'EG']) {
+    assert.ok(codes.includes(code), `Missing ${code}`);
+  }
+  assert.equal(normalizeRegionCode('uk'), 'GB');
+});
+
+test('parseExitProxiesEnv handles JSON and line-delimited CC=exit formats', () => {
+  const fromJson = parseExitProxiesEnv('{"us":"socks5://u:p@1.2.3.4:1080","uk":"203.0.113.9:443"}');
+  assert.deepEqual(fromJson, {
+    US: 'socks5://u:p@1.2.3.4:1080',
+    GB: '203.0.113.9:443',
+  });
+
+  const fromLines = parseExitProxiesEnv('JP=198.51.100.1:443\n# comment\nEG=http://a:b@198.51.100.2:8080');
+  assert.deepEqual(fromLines, {
+    JP: '198.51.100.1:443',
+    EG: 'http://a:b@198.51.100.2:8080',
+  });
+});
+
+test('loadRegionExits, saveRegionExits, and summarizeRegions mask credentials cleanly', async () => {
+  const kvStore = new Map();
+  const mockEnv = {
+    EXIT_US: 'socks5://alice:secret123@203.0.113.10:1080',
+    KV: {
+      async get(k) {
+        return kvStore.get(k) || null;
+      },
+      async put(k, v) {
+        kvStore.set(k, v);
+      },
+    },
+  };
+
+  const saved = await saveRegionExits(mockEnv, { EG: 'http://bob:hunter2@198.51.100.33:8080' });
+  assert.equal(saved.backend, 'KV');
+
+  const loaded = await loadRegionExits(mockEnv);
+  assert.equal(loaded.US, 'socks5://alice:secret123@203.0.113.10:1080');
+  assert.equal(loaded.EG, 'http://bob:hunter2@198.51.100.33:8080');
+
+  const spec = parseRegionExitSpec('socks5://alice:secret123@203.0.113.10:1080, 203.0.113.11:443');
+  assert.equal(spec.kind, 'socks5');
+  assert.equal(spec.proxyIP, '203.0.113.11:443');
+
+  const summary = summarizeRegions(loaded);
+  const eg = summary.find((r) => r.code === 'EG');
+  assert.ok(eg.configured);
+  assert.doesNotMatch(eg.maskedExit, /hunter2/);
+  assert.match(eg.maskedExit, /198\.51\.100\.33:8080/);
+});
+
+test('camouflage blocks vulnerability scanners and probe paths with 404 nginx and serves multi-page blog', async () => {
+  const scannerReq = new Request('https://example.com/', {
+    headers: { 'user-agent': 'Mozilla/5.0 Nuclei - Open-source project' },
+  });
+  const scannerRes = await camouflage(scannerReq, {}, new URL(scannerReq.url));
+  assert.equal(scannerRes.status, 404);
+  assert.equal(scannerRes.headers.get('server'), 'nginx/1.24.0');
+
+  const probeReq = new Request('https://example.com/.env');
+  const probeRes = await camouflage(probeReq, {}, new URL(probeReq.url));
+  assert.equal(probeRes.status, 404);
+
+  const robotsReq = new Request('https://example.com/robots.txt');
+  const robotsRes = await camouflage(robotsReq, {}, new URL(robotsReq.url));
+  assert.equal(robotsRes.status, 200);
+  assert.match(await robotsRes.text(), /User-agent/);
+
+  const aboutReq = new Request('https://example.com/about');
+  const aboutRes = await camouflage(aboutReq, {}, new URL(aboutReq.url));
+  assert.equal(aboutRes.status, 200);
+  assert.match(await aboutRes.text(), /Northstar/);
+});
+
+test('timingSafeEqual and login rate limiter enforce brute-force lockout', () => {
+  assert.equal(timingSafeEqual('secret', 'secret'), true);
+  assert.equal(timingSafeEqual('secret', 'secrex'), false);
+  assert.equal(timingSafeEqual('short', 'longer'), false);
+
+  const testIp = '203.0.113.250';
+  clearLoginFailures(testIp);
+  assert.equal(isLoginRateLimited(testIp), false);
+  for (let i = 0; i < 8; i++) {
+    recordLoginFailure(testIp);
+  }
+  assert.equal(isLoginRateLimited(testIp), true);
+  clearLoginFailures(testIp);
+  assert.equal(isLoginRateLimited(testIp), false);
+});

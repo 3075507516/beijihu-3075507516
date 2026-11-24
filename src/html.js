@@ -73,8 +73,9 @@ body.theme-light .btn-sm,body.theme-light .card>.theme-toggle{background:#fff;co
   </div>
 </div>
 <script>
+function showToast(msg){let el=document.getElementById('bjh-toast');if(!el){el=document.createElement('div');el.id='bjh-toast';el.style.cssText='position:fixed;bottom:24px;left:50%;transform:translateX(-50%);background:#1e293b;color:#f8fafc;border:1px solid rgba(148,163,184,0.3);padding:10px 16px;border-radius:10px;font-size:13px;z-index:9999;box-shadow:0 10px 25px rgba(0,0,0,0.4);transition:opacity .2s';document.body.appendChild(el);}el.textContent=msg;el.style.opacity='1';clearTimeout(el._t);el._t=setTimeout(()=>{el.style.opacity='0';},2200);}
 function generateUuid(){document.getElementById('sampleUuid').value=crypto.randomUUID();}
-async function copyUuid(){const input=document.getElementById('sampleUuid');try{await navigator.clipboard.writeText(input.value);alert('UUID 已复制');}catch{input.select();document.execCommand('copy');alert('UUID 已复制');}}
+async function copyUuid(){const input=document.getElementById('sampleUuid');try{await navigator.clipboard.writeText(input.value);showToast('UUID 已复制');}catch{input.select();document.execCommand('copy');showToast('UUID 已复制');}}
 function toggleTheme(){const light=document.body.classList.toggle('theme-light');localStorage.setItem('bjh-theme',light?'light':'dark');}
 if(localStorage.getItem('bjh-theme')==='light')document.body.classList.add('theme-light');
 generateUuid();
@@ -83,7 +84,7 @@ generateUuid();
 </html>`;
 }
 
-export function panelPage({ uuid, host, wsPath = '', passwordBackend, base = '' }) {
+export function panelPage({ uuid, host, wsPath = '', passwordBackend, base = '', subPrefix = '', antiDetection = {} }) {
   return `<!doctype html>
 <html lang="zh-CN">
 <head>
@@ -157,7 +158,7 @@ body.theme-light input,body.theme-light textarea,body.theme-light pre{background
 body.theme-light .tag-proto{background:#eef2ff;color:#4338ca;border-color:#c7d2fe}
 body.theme-light .tag-best{background:#fff7db;color:#92400e;border-color:#fde68a}
 body.theme-light .uuid-hint code{background:#eef2f7;color:#334155}
-body.theme-light .btn-sm,body.theme-light .card>.theme-toggle{background:#fff;color:#172033;border-color:#b8c5d8}body.theme-light .btn-sm:hover,body.theme-light .card>.theme-toggle:hover{background:#e9eff8;color:#111827}body.theme-light .btn-primary,body.theme-light .btn-primary:hover{background:linear-gradient(135deg,#4f46e5,#6d28d9);color:#fff;border-color:transparent}body.theme-light .err{background:#fff1f2;color:#9f1239;border-color:#fecdd3}.btn-sm:focus-visible,.tab-btn:focus-visible,.pill:focus-visible,.btn:focus-visible{outline:3px solid #a5b4fc;outline-offset:2px}.warp-result-grid{display:grid;grid-template-columns:minmax(0,1fr) 260px;gap:18px;align-items:start}.warp-qr-card{padding:14px;border:1px solid var(--border);border-radius:12px;background:rgba(15,23,42,.48);text-align:center}.warp-qr{display:block;width:min(100%,220px);aspect-ratio:1;margin:8px auto;padding:8px;border-radius:12px;background:#fff;image-rendering:pixelated}.local-proxy-grid{margin:14px 0}.proxy-explainer{font-size:13px;line-height:1.65;margin-bottom:14px}body.theme-light .warp-qr-card{background:#f5f7fb;border-color:#dbe3ef}@media(max-width:760px){.warp-result-grid{grid-template-columns:1fr}.warp-qr-card{max-width:320px;margin:0 auto;width:100%}}@media(max-width:640px){body{padding:14px}.card{padding:16px}.brand h1{font-size:17px}.node-card{align-items:flex-start;flex-direction:column}.node-actions{width:100%}.node-actions button{flex:1}.header-actions{gap:6px}}
+body.theme-light .btn-sm,body.theme-light .card>.theme-toggle{background:#fff;color:#172033;border-color:#b8c5d8}body.theme-light .btn-sm:hover,body.theme-light .card>.theme-toggle:hover{background:#e9eff8;color:#111827}body.theme-light .btn-primary,body.theme-light .btn-primary:hover{background:linear-gradient(135deg,#4f46e5,#6d28d9);color:#fff;border-color:transparent}body.theme-light .err{background:#fff1f2;color:#9f1239;border-color:#fecdd3}.btn-sm:focus-visible,.tab-btn:focus-visible,.pill:focus-visible,.btn:focus-visible{outline:3px solid #a5b4fc;outline-offset:2px}.warp-result-grid{display:grid;grid-template-columns:minmax(0,1fr) 260px;gap:18px;align-items:start}.warp-qr-card{padding:14px;border:1px solid var(--border);border-radius:12px;background:rgba(15,23,42,.48);text-align:center}.warp-qr{display:block;width:min(100%,220px);aspect-ratio:1;margin:8px auto;padding:8px;border-radius:12px;background:#fff;image-rendering:pixelated}.local-proxy-grid{margin:14px 0}.proxy-explainer{font-size:13px;line-height:1.65;margin-bottom:14px}body.theme-light .warp-qr-card{background:#f5f7fb;border-color:#dbe3ef}.region-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(300px,1fr));gap:12px}.region-card{background:#0f172a;border:1px solid var(--border);border-radius:10px;padding:12px}.region-head{display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;font-size:13px;font-weight:600}.region-input{width:100%;padding:8px 10px;border-radius:8px;border:1px solid var(--border);background:#090d16;color:var(--text);font:12px ui-monospace,monospace;margin-bottom:8px}.region-status{font-size:11px;color:var(--muted);line-height:1.5;min-height:18px}.sub-controls{display:flex;align-items:center;gap:8px;flex-wrap:wrap}select.btn-sm{appearance:auto}body.theme-light .region-card{background:#f5f7fb;border-color:#dbe3ef}@media(max-width:760px){.warp-result-grid{grid-template-columns:1fr}.warp-qr-card{max-width:320px;margin:0 auto;width:100%}}@media(max-width:640px){body{padding:14px}.card{padding:16px}.brand h1{font-size:17px}.node-card{align-items:flex-start;flex-direction:column}.node-actions{width:100%}.node-actions button{flex:1}.header-actions{gap:6px}}
 </style>
 </head>
 <body>
@@ -191,9 +192,9 @@ body.theme-light .btn-sm,body.theme-light .card>.theme-toggle{background:#fff;co
         <div class="meta-value">${escapeHtml(host)}</div>
       </div>
       <div class="meta-item">
-        <div class="meta-label">VLESS 订阅地址</div>
+        <div class="meta-label">VLESS 多国家订阅地址 (≥10 节点)</div>
         <div class="meta-value" style="display:flex;gap:8px;align-items:center;">
-          <input type="text" id="subUrl" readonly value="${base}/sub/${uuid}?type=all" style="flex:1;background:transparent;border:none;color:var(--text);font-size:12px;">
+          <input type="text" id="subUrl" readonly value="${subPrefix}/sub/${uuid}?type=all&count=12" style="flex:1;background:transparent;border:none;color:var(--text);font-size:12px;">
           <button class="btn-sm btn-primary" onclick="copyFullSub()">复制订阅</button>
         </div>
       </div>
@@ -201,10 +202,11 @@ body.theme-light .btn-sm,body.theme-light .card>.theme-toggle{background:#fff;co
   </div>
 
   <div class="nav-tabs">
-    <button class="tab-btn active" onclick="switchTab('nodes',this)">🌐 VLESS 节点</button>
+    <button class="tab-btn active" onclick="switchTab('nodes',this)">🌐 VLESS 节点 (<span id="nodeCountBadge">12</span>)</button>
+    <button class="tab-btn" onclick="switchTab('landing',this)">🌍 落地 IP 与防检测</button>
     <button class="tab-btn" onclick="switchTab('wireguard',this)">🛡️ WARP 账户</button>
     <button class="tab-btn" onclick="switchTab('clients',this)">📑 客户端配置 (sing-box / Clash)</button>
-    <button class="tab-btn" onclick="switchTab('localproxies',this)">🔌 HTTP / SOCKS 本机代理</button>
+    <button class="tab-btn" onclick="switchTab('localproxies',this)">🔌 SOCKS 节点 (<span id="socksCountBadge">13</span>)</button>
     <button class="tab-btn" onclick="switchTab('guide',this)">📖 协议说明与抗探测</button>
     <button class="tab-btn" onclick="switchTab('settings',this)">⚙️ 设置</button>
   </div>
@@ -213,18 +215,42 @@ body.theme-light .btn-sm,body.theme-light .card>.theme-toggle{background:#fff;co
   <div id="tab-nodes" class="tab-content">
     <div class="card">
       <div class="card-title">
-        <span>VLESS over WebSocket 节点</span>
-        <div style="display:flex;gap:8px;">
+        <span>VLESS over WebSocket 多区域节点</span>
+        <div class="sub-controls">
+          <select id="nodeCountSelect" class="btn-sm" onchange="onSubConfigChange()" aria-label="订阅节点数量">
+            <option value="10">10 节点</option>
+            <option value="12" selected>12 节点（全热门国家）</option>
+            <option value="24">24 节点</option>
+            <option value="36">36 节点</option>
+            <option value="50">50 节点</option>
+          </select>
           <button class="btn-sm btn-primary" onclick="loadNodes()">🔄 重新生成</button>
           <button class="btn-sm" onclick="testAllLatency()">⚡ 从本机测试隧道</button>
-          <button class="btn-sm" onclick="copyAllCurrent()">📋 复制当前协议节点</button>
+          <button class="btn-sm" onclick="copyAllCurrent()">📋 复制当前节点</button>
         </div>
       </div>
-      <div class="filter-bar">
-        <span style="font-size:12px;color:var(--muted);">当前 Worker 实现协议：VLESS over WebSocket</span>
-        <span class="pill active" onclick="filterProto('vless',this)">[VLESS]</span>
+      <div id="regionFilterBar" class="filter-bar">
+        <span style="font-size:12px;color:var(--muted);">按国家/地区筛选：</span>
+        <span class="pill active" onclick="filterRegion('ALL',this)">全部</span>
       </div>
-      <div id="nodeList" class="node-list">加载中…</div><p class="help-note">测试会从当前浏览器实际建立 VLESS 隧道并请求 example.com，因此可反映当前网络到此 Worker 的链路；仍需用目标客户端和当地运营商复测。</p><p class="help-note">注意：探测使用浏览器所在网络，经当前部署域名建立真实 VLESS 隧道并请求 example.com；这比服务器侧 TCP 探测更能反映你当前运营商的访问情况。大陆网络表现仍需在实际使用地点测试。</p>
+      <div id="nodeList" class="node-list">加载中…</div>
+      <p class="help-note">每个节点在 WebSocket 路径中携带独立 <code>region=国家代码</code> 路由参数，由服务端匹配对应国家的独立落地 IP（SOCKS5 / HTTP / ProxyIP）出站，不会把代理账密暴露在订阅链接中。</p>
+    </div>
+  </div>
+
+  <!-- TAB 1.5: LANDING IP & ANTI-IP-CHECK -->
+  <div id="tab-landing" class="tab-content" style="display:none;">
+    <div class="card">
+      <div class="card-title">
+        <span>🌍 全球落地 IP 与防 IP 检测中心</span>
+        <div class="sub-controls">
+          <button class="btn-sm" onclick="checkCoreRegions()">🔍 一键检测核心 6 国出口 IP</button>
+          <button class="btn-sm btn-primary" onclick="saveRegions()">💾 保存落地配置</button>
+        </div>
+      </div>
+      <p class="help-note proxy-explainer">支持美国 (US)、日本 (JP)、新加坡 (SG)、香港 (HK)、英国 (GB)、埃及 (EG) 等 12 个热门国家/地区。为每个国家填入干净的住宅/ISP <code>socks5://user:pass@ip:port</code>、<code>http://...</code> 或 <code>proxyip:port</code> 后，该地区节点将<strong>优先通过该落地 IP 出站</strong>并由远端解析 DNS，避免网站检测到 Cloudflare 机房 IP 或跨区 DNS 泄露。</p>
+      <div id="regionGrid" class="region-grid">加载地区配置中…</div>
+      <div id="regionSaveMsg" class="help-note" style="margin-top:12px;"></div>
     </div>
   </div>
 
@@ -279,32 +305,89 @@ body.theme-light .btn-sm,body.theme-light .card>.theme-toggle{background:#fff;co
     </div>
   </div>
 
-  <!-- TAB 4: LOCAL HTTP/SOCKS -->
+  <!-- TAB 4: SOCKS5 NODES & LOCAL BRIDGE -->
   <div id="tab-localproxies" class="tab-content" style="display:none;">
     <div class="card">
-      <div class="card-title"><span>🔌 HTTP / SOCKS5 本机代理</span><button class="btn-sm btn-primary" onclick="copyText('localProxyConfig')">复制 sing-box 配置</button></div>
-      <p class="help-note proxy-explainer">此配置在你自己的设备上由 sing-box 启动本机 HTTP 与 SOCKS5 监听，并通过本项目的 VLESS 节点出站。监听地址仅绑定 127.0.0.1，不会公开到互联网，也不是额外的远端节点。</p>
-      <div class="meta-grid local-proxy-grid">
-        <div class="meta-item"><div class="meta-label">HTTP 代理</div><div class="meta-value">http://127.0.0.1:2080</div></div>
-        <div class="meta-item"><div class="meta-label">SOCKS5 代理</div><div class="meta-value">127.0.0.1:1080</div></div>
+      <div class="card-title">
+        <span>🔌 SOCKS5 节点生成与多端口本机桥接</span>
+        <div class="sub-controls">
+          <button class="btn-sm" onclick="copySocksSub()">复制 SOCKS 订阅</button>
+          <button class="btn-sm btn-primary" onclick="copyAllSocks()">📋 复制全部 socks5:// 节点</button>
+        </div>
       </div>
-      <textarea id="localProxyConfig" rows="18" readonly>正在读取配置…</textarea>
-      <p class="help-note">先安装兼容版本的 sing-box，将以上完整 JSON 保存为 config.json 并启动 sing-box。若需让局域网其他设备访问，请自行配置防火墙和认证，不要直接暴露无密码代理。</p>
+      <p class="help-note proxy-explainer">Cloudflare Workers 本身只接收 HTTP/WebSocket 请求，无法直接在公网端口监听原生 SOCKS5。本面板通过<strong>两种真实方式</strong>为你提供可用的 SOCKS5 节点：① <strong>多国本机/局域网桥接节点</strong>（下方一键生成完整 <code>sing-box</code> 多端口配置，运行后自动在 <code>127.0.0.1:1080</code> 及 <code>1081–1092</code> 开启全球优选与美/日/新/港/英/埃及等 12 国独立 SOCKS5 入口，直接填入指纹浏览器、Telegram 或脚本即可）；② <strong>服务端已配置的远端 SOCKS5 落地节点</strong>（如有配置 <code>SOCKS5</code> 或 <code>EXIT_*</code> 将自动同步列出）。</p>
+      <div class="meta-grid local-proxy-grid">
+        <div class="meta-item"><div class="meta-label">HTTP 代理 (自动优选)</div><div class="meta-value">http://127.0.0.1:2080</div></div>
+        <div class="meta-item"><div class="meta-label">SOCKS5 主入口 (自动优选)</div><div class="meta-value">127.0.0.1:1080</div></div>
+        <div class="meta-item"><div class="meta-label">分国家独立 SOCKS5 端口</div><div class="meta-value">1081(US) ~ 1092(AU)</div></div>
+      </div>
+      <div class="meta-grid" style="margin-bottom:14px;">
+        <div class="meta-item">
+          <div class="meta-label">监听地址 (默认 127.0.0.1)</div>
+          <input class="region-input" style="margin:0;" id="socksHostInput" type="text" value="127.0.0.1" placeholder="127.0.0.1">
+        </div>
+        <div class="meta-item">
+          <div class="meta-label">起始端口 (默认 1080)</div>
+          <input class="region-input" style="margin:0;" id="socksPortInput" type="number" min="1024" max="65000" value="1080">
+        </div>
+        <div class="meta-item">
+          <div class="meta-label">SOCKS5 用户名 (可选，留空免密)</div>
+          <input class="region-input" style="margin:0;" id="socksUserInput" type="text" placeholder="留空表示免认证">
+        </div>
+        <div class="meta-item">
+          <div class="meta-label">SOCKS5 密码 (可选)</div>
+          <input class="region-input" style="margin:0;" id="socksPassInput" type="text" placeholder="留空表示免认证">
+        </div>
+      </div>
+      <div class="sub-bar" style="margin-bottom:14px;">
+        <button class="btn-sm btn-primary" onclick="loadNodes()">🔄 应用参数并生成 SOCKS5 节点</button>
+        <input type="text" id="socksSubUrl" readonly value="${subPrefix}/sub/${uuid}?type=socks" style="flex:1;min-width:220px;padding:8px 10px;border-radius:8px;border:1px solid var(--border);background:#0f172a;color:var(--text);font:12px ui-monospace,monospace;">
+      </div>
+      <div id="socksNodeList" class="node-list" style="margin-bottom:16px;">正在生成 SOCKS5 节点…</div>
+    </div>
+
+    <div class="card">
+      <div class="card-title">
+        <span>sing-box 多国 SOCKS5 桥接完整配置 (config.json)</span>
+        <div class="sub-controls">
+          <button class="btn-sm" onclick="downloadLocalProxyConfig()">⬇️ 下载 config.json</button>
+          <button class="btn-sm btn-primary" onclick="copyText('localProxyConfig')">复制 sing-box 配置</button>
+        </div>
+      </div>
+      <textarea id="localProxyConfig" rows="16" readonly>正在读取配置…</textarea>
+      <p class="help-note">安装 sing-box 后运行 <code>sing-box run -c config.json</code> 即可同时启用以上全部 13 个 SOCKS5 节点及 <code>127.0.0.1:2080</code> HTTP 代理，内置远程 DoH 防止 DNS 泄露。如需开放局域网请修改监听地址并务必设置用户名与密码。</p>
+    </div>
+
+    <div class="card">
+      <div class="card-title">
+        <span>SOCKS5 客户端导入格式 (Clash Meta YAML / sing-box Outbounds JSON)</span>
+        <div class="sub-controls">
+          <button class="btn-sm" onclick="copyText('socksClashYaml')">复制 Clash YAML</button>
+          <button class="btn-sm" onclick="copyText('socksSingboxJson')">复制 sing-box JSON</button>
+        </div>
+      </div>
+      <textarea id="socksClashYaml" rows="8" readonly style="margin-bottom:12px;">正在生成 Clash SOCKS5 配置…</textarea>
+      <textarea id="socksSingboxJson" rows="8" readonly>正在生成 sing-box SOCKS5 出站…</textarea>
     </div>
   </div>
 
   <!-- TAB 5: GUIDE -->
   <div id="tab-guide" class="tab-content" style="display:none;">
     <div class="card">
-      <div class="card-title">📖 协议能力与网络说明</div>
+      <div class="card-title">🛡️ 当前部署抗侦测与防 IP 检测状态</div>
+      <div class="meta-grid" style="margin-bottom:16px;">
+        <div class="meta-item"><div class="meta-label">隐藏管理路径 (ADMIN_PATH)</div><div class="meta-value">${antiDetection.adminPathSet ? '✅ 已启用（根路径对外伪装）' : '⚠️ 未设置（建议配置 ADMIN_PATH）'}</div></div>
+        <div class="meta-item"><div class="meta-label">主动伪装模式 (FAKE_WEBSITE / CAMOUFLAGE)</div><div class="meta-value">${escapeHtml(antiDetection.camouflageMode || 'blog')}</div></div>
+        <div class="meta-item"><div class="meta-label">隐身 WebSocket 路径 (WS_PATH)</div><div class="meta-value">${antiDetection.wsPathSet ? '✅ 已启用自定义路径校验' : '默认 /?ed=2560'}</div></div>
+        <div class="meta-item"><div class="meta-label">已配置独立落地国家数</div><div class="meta-value">${Number(antiDetection.configuredRegionCount || 0)} / 12 个热门国家</div></div>
+        <div class="meta-item"><div class="meta-label">全局兜底 PROXYIP / 上游代理</div><div class="meta-value">${escapeHtml(antiDetection.globalProxyIP || '未配置')} · ${escapeHtml(antiDetection.globalUpstream || '未配置')}</div></div>
+        <div class="meta-item"><div class="meta-label">严格锁区防泄露 (STRICT_REGION)</div><div class="meta-value">${antiDetection.strictRegion ? '✅ 已开启（禁止跨区回退）' : '自动故障转移（未通时回退兜底）'}</div></div>
+      </div>
       <div style="font-size:13px;line-height:1.8;color:var(--text);">
-        <p><strong>当前实际实现：</strong>本 Worker 的代理核心仅处理 VLESS over WebSocket。节点地址默认使用你部署的域名；不会再将无关的公共 Anycast IP 或第三方域名伪装成可用节点。</p>
-        <p><strong>大陆网络：</strong>Workers/Pages 默认域名和全球边缘线路不保证在所有大陆运营商网络可达。优先绑定你控制的自定义域名；域名接入/备案及中国大陆加速需符合当地规定。必须从实际使用的电信、联通、移动网络分别导入配置并测试。将域名换成任意 Cloudflare IP 不会自动解决阻断。</p>
-        <p><strong>候选地址：</strong><code>PREFERRED_IPS</code> 只应填写你自己测得可达、且 TLS SNI/Host 仍能路由到此 Worker 的地址。控制台中的本机隧道测试测当前部署域名，不会证明列表里的每个候选 IP 都可用。</p>
-        <p><strong>HTTP / SOCKS：</strong>本面板可生成 sing-box 本机 HTTP 和 SOCKS5 监听配置，由本机 sing-box 转发到 VLESS；Cloudflare Worker 不会因此变成可远程直连的 HTTP/SOCKS 服务器。</p>
-        <p><strong>WireGuard：</strong>本面板申请的是独立 Cloudflare WARP WireGuard 配置，不是本 Worker 的入站 WireGuard 服务。WARP 走 UDP，实际网络可能屏蔽 UDP 或相关端口，请用客户端导入并检查握手。</p>
-        <p><strong>未实现协议：</strong>本 Worker 不提供独立 VMess、Trojan、Shadowsocks、TUIC 或 Hysteria2 服务；不会生成这些协议的伪节点。</p>
-        <p><strong>隐藏管理入口：</strong>可通过 <code>ADMIN_PATH</code> 配置入口路径；它是降低无意暴露的措施，不替代强密码与访问控制。</p>
+        <p><strong>必配与存储说明：</strong>部署时<strong>必须配置</strong> <code>UUID</code> 与 <code>PASSWORD</code>（Secret）；<code>KV</code>（绑定名 <code>KV</code>）不是强制必选，但绑定后才能在面板在线修改密码与持久化保存各国落地 IP（不绑定仅当前实例内存生效）。</p>
+        <p><strong>主动抗侦测：</strong>支持设置 <code>ADMIN_PATH</code> 隐藏后台、<code>WS_PATH</code> 校验合法隧道路径、<code>HIDE_SUB=true</code> 隐藏订阅入口，并对非授权访问、无效/不匹配 UUID、敏感探测路径（<code>/.env</code>/<code>/wp-login.php</code> 等）及扫描器 UA 统一返回 <code>FAKE_WEBSITE</code> 反代内容或完整伪装站点，同时内置登录防暴破限流与常量时间鉴权。</p>
+        <p><strong>解决 IP 检测问题：</strong>Cloudflare Workers 直连出口属于机房 IP（AS13335）。在「🌍 落地 IP 与防检测」中为美国、日本、新加坡、香港、英国、埃及等地区绑定干净的住宅/ISP SOCKS5 或 ProxyIP 后，连接会优先走该地区落地出站并远端解析 DNS（Zero DNS Leak），并可通过一键出口检测实时核验归属地与 ASN。</p>
+        <p><strong>SOCKS5 节点与客户端：</strong>面板可直接生成 13 个分国家 SOCKS5 节点（<code>socks5://</code>、<code>tg://socks</code>、Clash Meta、sing-box），搭配一键下载的多端口 <code>sing-box</code> 配置（<code>127.0.0.1:1080–1092</code> 与 HTTP <code>2080</code>）及内置远程 DoH，实现零 DNS 泄露。</p>
       </div>
     </div>
   </div>
@@ -334,14 +417,20 @@ body.theme-light .btn-sm,body.theme-light .card>.theme-toggle{background:#fff;co
 
 <script>
 const TEST_UUID=${JSON.stringify(uuid)};
-const TEST_WS_PATH=${JSON.stringify(wsPath || '/?ed=2560')};
+const RAW_WS_PATH=${JSON.stringify(wsPath || '/?ed=2560')};
+const TEST_WS_PATH=RAW_WS_PATH.startsWith('/')?RAW_WS_PATH:('/'+RAW_WS_PATH);
+const SUB_PREFIX=${JSON.stringify(subPrefix)};
 let allNodes = [];
+let allSocksNodes = [];
+let allRegions = [];
+let currentRegionFilter = 'ALL';
+
 function toggleTheme(){const light=document.body.classList.toggle('theme-light');localStorage.setItem('bjh-theme',light?'light':'dark');}
 if(localStorage.getItem('bjh-theme')==='light')document.body.classList.add('theme-light');
+function showToast(msg){let el=document.getElementById('bjh-toast');if(!el){el=document.createElement('div');el.id='bjh-toast';el.style.cssText='position:fixed;bottom:24px;left:50%;transform:translateX(-50%);background:#1e293b;color:#f8fafc;border:1px solid rgba(148,163,184,0.3);padding:10px 16px;border-radius:10px;font-size:13px;z-index:9999;box-shadow:0 10px 25px rgba(0,0,0,0.4);transition:opacity .2s';document.body.appendChild(el);}el.textContent=msg;el.style.opacity='1';clearTimeout(el._t);el._t=setTimeout(()=>{el.style.opacity='0';},2200);}
 function generatePanelUuid(){document.getElementById('newUuid').value=crypto.randomUUID();}
-async function copyPanelUuid(){const input=document.getElementById('newUuid');try{await navigator.clipboard.writeText(input.value);alert('UUID 已复制');}catch{input.select();document.execCommand('copy');alert('UUID 已复制');}}
+async function copyPanelUuid(){const input=document.getElementById('newUuid');try{await navigator.clipboard.writeText(input.value);showToast('UUID 已复制');}catch{input.select();document.execCommand('copy');showToast('UUID 已复制');}}
 generatePanelUuid();
-let currentProto = 'all';
 
 function switchTab(name,button){
   document.querySelectorAll('.tab-btn').forEach(b => b.classList.remove('active'));
@@ -351,27 +440,77 @@ function switchTab(name,button){
   if(target) target.style.display = 'block';
 }
 
-function filterProto(proto,button){
-  currentProto = proto;
-  document.querySelectorAll('.filter-bar .pill').forEach(p => {
-    p.classList.remove('active');
-  });
-  button.classList.add('active');
-  renderNodes();
+function getSocksParams(){
+  const socksHost = (document.getElementById('socksHostInput')?.value || '127.0.0.1').trim() || '127.0.0.1';
+  const socksPort = (document.getElementById('socksPortInput')?.value || '1080').trim() || '1080';
+  const socksUser = (document.getElementById('socksUserInput')?.value || '').trim();
+  const socksPass = (document.getElementById('socksPassInput')?.value || '').trim();
+  return { socksHost, socksPort, socksUser, socksPass };
 }
 
+function updateSubUrl(){
+  const count = document.getElementById('nodeCountSelect')?.value || '12';
+  const regionParam = currentRegionFilter !== 'ALL' ? '&region=' + encodeURIComponent(currentRegionFilter) : '';
+  const el = document.getElementById('subUrl');
+  if(el) el.value = SUB_PREFIX + '/sub/' + TEST_UUID + '?type=all&count=' + count + regionParam;
+
+  const sp = getSocksParams();
+  const socksUrlEl = document.getElementById('socksSubUrl');
+  if(socksUrlEl){
+    const qp = new URLSearchParams({ type: 'socks', socksHost: sp.socksHost, socksPort: sp.socksPort });
+    if(sp.socksUser) qp.set('socksUser', sp.socksUser);
+    if(sp.socksPass) qp.set('socksPass', sp.socksPass);
+    if(currentRegionFilter !== 'ALL') qp.set('region', currentRegionFilter);
+    socksUrlEl.value = SUB_PREFIX + '/sub/' + TEST_UUID + '?' + qp.toString();
+  }
+}
+
+function onSubConfigChange(){
+  updateSubUrl();
+  loadNodes();
+}
+
+function filterRegion(code,button){
+  currentRegionFilter = code;
+  document.querySelectorAll('#regionFilterBar .pill').forEach(p => p.classList.remove('active'));
+  if(button) button.classList.add('active');
+  updateSubUrl();
+  renderNodes();
+  renderSocksNodes();
+}
 
 async function loadNodes(){
   const container = document.getElementById('nodeList');
-  container.innerHTML = '正在拉取最新高可用节点列表…';
+  container.innerHTML = '正在生成多区域 VLESS 节点列表…';
+  const count = document.getElementById('nodeCountSelect')?.value || '12';
+  const sp = getSocksParams();
+  const qs = new URLSearchParams({
+    count,
+    socksHost: sp.socksHost,
+    socksPort: sp.socksPort,
+    socksUser: sp.socksUser,
+    socksPass: sp.socksPass,
+  });
+  updateSubUrl();
   try{
-    const res = await fetch('${base}/api/nodes');
+    const res = await fetch('${base}/api/nodes?' + qs.toString());
     const data = await res.json();
     allNodes = data.items || [];
+    allSocksNodes = data.socks || [];
+    allRegions = data.regions || [];
+    const badge = document.getElementById('nodeCountBadge');
+    if(badge) badge.textContent = String(allNodes.length);
+    const socksBadge = document.getElementById('socksCountBadge');
+    if(socksBadge) socksBadge.textContent = String(allSocksNodes.length);
     if(data.singbox) document.getElementById('singboxJson').value = data.singbox;
     if(data.clash) document.getElementById('clashYaml').value = data.clash;
     if(data.localProxyConfig) document.getElementById('localProxyConfig').value = data.localProxyConfig;
+    if(data.socksSingbox) document.getElementById('socksSingboxJson').value = data.socksSingbox;
+    if(data.socksClash) document.getElementById('socksClashYaml').value = data.socksClash;
+    renderRegionFilters();
+    renderRegionGrid();
     renderNodes();
+    renderSocksNodes();
   }catch(e){
     container.innerHTML = '<div style="color:var(--red);">节点拉取失败: ' + e.message + '</div>';
   }
@@ -379,11 +518,124 @@ async function loadNodes(){
 
 function escapeMarkup(value){return String(value).replaceAll('&','&amp;').replaceAll('<','&lt;').replaceAll('>','&gt;').replaceAll('\"','&quot;').replaceAll("'",'&#39;');}
 
+function renderRegionFilters(){
+  const bar = document.getElementById('regionFilterBar');
+  if(!bar || !allRegions.length) return;
+  const pills = ['<span style="font-size:12px;color:var(--muted);">按国家/地区筛选：</span>',
+    \`<span class="pill \${currentRegionFilter==='ALL'?'active':''}" onclick="filterRegion('ALL',this)">全部 (\${allNodes.length})</span>\`];
+  for(const r of allRegions){
+    const active = currentRegionFilter === r.code ? 'active' : '';
+    pills.push(\`<span class="pill \${active}" onclick="filterRegion('\${r.code}',this)">\${r.flag} \${escapeMarkup(r.name)}</span>\`);
+  }
+  bar.innerHTML = pills.join('');
+}
+
+function renderRegionGrid(){
+  const grid = document.getElementById('regionGrid');
+  if(!grid) return;
+  if(!allRegions.length){
+    grid.innerHTML = '<div style="color:var(--muted);">暂无地区数据</div>';
+    return;
+  }
+  grid.innerHTML = allRegions.map(r => \`
+    <div class="region-card">
+      <div class="region-head">
+        <span>\${r.flag} \${escapeMarkup(r.name)} (\${r.code})</span>
+        <span class="tag-badge \${r.configured?'tag-best':'tag-proto'}">\${r.configured?('已绑定 '+escapeMarkup(r.exitType.toUpperCase())):'默认出口'}</span>
+      </div>
+      <input class="region-input" id="exit-\${r.code}" type="text" placeholder="socks5://user:pass@ip:port 或 proxyip:port" value="\${escapeMarkup(r.maskedExit && !r.maskedExit.includes('***') ? r.maskedExit : '')}" data-configured="\${r.configured?'1':'0'}">
+      <div style="display:flex;justify-content:space-between;align-items:center;gap:6px;flex-wrap:wrap;">
+        <div class="region-status" id="ipstat-\${r.code}">\${r.configured ? ('当前: ' + escapeMarkup(r.maskedExit)) : '未设置独立落地 IP'}</div>
+        <div style="display:flex;gap:6px;">
+          \${r.configured ? \`<button class="btn-sm" type="button" onclick="clearRegionExit('\${r.code}')">清空</button>\` : ''}
+          <button class="btn-sm" type="button" onclick="checkRegionIp('\${r.code}')">检测出口 IP</button>
+        </div>
+      </div>
+    </div>
+  \`).join('');
+}
+
+function clearRegionExit(code){
+  const input = document.getElementById('exit-' + code);
+  if(input){
+    input.value = '';
+    input.dataset.touched = '1';
+  }
+  const stat = document.getElementById('ipstat-' + code);
+  if(stat){
+    stat.style.color = 'var(--yellow)';
+    stat.textContent = '待保存：将清除该国家独立落地配置';
+  }
+}
+
+async function saveRegions(){
+  const exits = {};
+  for(const r of allRegions){
+    const input = document.getElementById('exit-' + r.code);
+    if(!input) continue;
+    const val = input.value.trim();
+    if(val || input.dataset.configured === '0' || input.dataset.touched === '1'){
+      if(val || input.dataset.touched === '1') exits[r.code] = val;
+    }
+  }
+  const msg = document.getElementById('regionSaveMsg');
+  try{
+    const res = await fetch('${base}/api/regions', {
+      method: 'POST',
+      headers: {'content-type': 'application/json'},
+      body: JSON.stringify({ exits }),
+    });
+    const d = await res.json();
+    if(d.ok){
+      msg.style.color = 'var(--green)';
+      msg.textContent = '已保存地区落地配置 (存储于 ' + d.backend + ')，节点与订阅已更新。';
+      showToast('落地配置已保存');
+      await loadNodes();
+    }else{
+      msg.style.color = 'var(--red)';
+      msg.textContent = d.error || '保存失败';
+    }
+  }catch(e){
+    msg.style.color = 'var(--red)';
+    msg.textContent = '保存失败: ' + e.message;
+  }
+}
+
+document.addEventListener('input', (ev) => {
+  if(ev.target && ev.target.id && ev.target.id.startsWith('exit-')){
+    ev.target.dataset.touched = '1';
+  }
+});
+
+async function checkRegionIp(code){
+  const el = document.getElementById('ipstat-' + code);
+  if(el){el.style.color='var(--muted)';el.textContent='正在通过该地区链路检测真实出口 IP…';}
+  try{
+    const res = await fetch('${base}/api/ip-check?region=' + encodeURIComponent(code));
+    const d = await res.json();
+    if(d.ok){
+      const risk = d.hosting || d.proxy ? '机房/代理IP' : '纯净住宅/ISP';
+      const match = d.countryCode === code ? '✅ 地区一致' : ('⚠️ 实际地区 ' + d.countryCode);
+      el.style.color = d.countryCode === code && !d.hosting ? 'var(--green)' : 'var(--yellow)';
+      el.textContent = d.ip + ' · ' + d.countryCode + ' (' + (d.isp || d.asn || '') + ') · ' + risk + ' · ' + match + ' · ' + d.latencyMs + 'ms';
+    }else{
+      el.style.color = 'var(--red)';
+      el.textContent = '检测失败: ' + (d.error || '未知错误');
+    }
+  }catch(e){
+    if(el){el.style.color='var(--red)';el.textContent='检测异常: ' + e.message;}
+  }
+}
+
+function checkCoreRegions(){
+  ['US','JP','SG','HK','GB','EG'].forEach(c => checkRegionIp(c));
+}
+
 function renderNodes(){
   const container = document.getElementById('nodeList');
   let filtered = allNodes;
-  if(currentProto !== 'all'){
-    filtered = filtered.filter(n => n.type === currentProto);
+  if(currentRegionFilter !== 'ALL'){
+    filtered = filtered.filter(n => n.region === currentRegionFilter);
   }
 
   if(filtered.length === 0){
@@ -392,15 +644,15 @@ function renderNodes(){
   }
 
   container.innerHTML = filtered.map((n, i) => \`
-    <div class="node-card">
+    <div class="node-card" data-idx="\${i}" data-wspath="\${escapeMarkup(n.wsPath || TEST_WS_PATH)}">
       <div class="node-info">
         <div class="node-name">
           <span class="status-dot dot-idle" id="dot-\${i}"></span>
-          <span class="tag-badge tag-proto">\${escapeMarkup(n.type.toUpperCase())}</span>
-          \${n.isBest ? '<span class="tag-badge tag-best">⭐ 最佳推荐</span>' : ''}
+          <span class="tag-badge tag-proto">\${escapeMarkup((n.regionFlag || '') + ' ' + (n.region || 'VLESS'))}</span>
+          \${n.landingConfigured ? '<span class="tag-badge tag-best">🌍 ' + escapeMarkup((n.landingType || 'PROXY').toUpperCase()) + ' 落地</span>' : ''}
           <span>\${escapeMarkup(n.name)}</span>
         </div>
-        <div class="node-detail">地址: \${escapeMarkup(n.address)}:\${n.port} <span id="lat-\${i}" style="margin-left:8px;color:var(--muted);"></span></div>
+        <div class="node-detail">入口: \${escapeMarkup(n.address)}:\${n.port} · 路径: \${escapeMarkup(n.wsPath || TEST_WS_PATH)} <span id="lat-\${i}" style="margin-left:8px;color:var(--muted);"></span></div>
       </div>
       <div class="node-actions">
         <button class="btn-sm" onclick="testTunnel(\${i})">本机测试</button>
@@ -411,12 +663,17 @@ function renderNodes(){
 }
 
 async function testTunnel(idx){
+  const card = document.querySelector('.node-card[data-idx="' + idx + '"]');
+  const nodePath = (card && card.dataset.wspath) ? card.dataset.wspath : TEST_WS_PATH;
   const dot=document.getElementById('dot-'+idx),lat=document.getElementById('lat-'+idx);
-  if(lat)lat.innerText='正在从本机建立隧道…';
-  const wsUrl=new URL(TEST_WS_PATH,location.href);
+  if(lat){lat.innerText='正在从本机建立隧道…';lat.style.color='var(--muted)';}
+  const wsUrl=new URL(nodePath.startsWith('/')?nodePath:('/'+nodePath),location.href);
   wsUrl.protocol=location.protocol==='https:'?'wss:':'ws:';
+  const startedAt=performance.now();
   const ws=new WebSocket(wsUrl);ws.binaryType='arraybuffer';
-  const timer=setTimeout(()=>{ws.close();if(lat){lat.innerText='超时/当前网络不可达';lat.style.color='var(--red)';}if(dot)dot.className='status-dot dot-err';},10000);
+  let settled=false;let rx=new Uint8Array(0);
+  const finish=(ok,msg)=>{if(settled)return;settled=true;clearTimeout(timer);if(dot)dot.className='status-dot '+(ok?'dot-ok':'dot-err');if(lat){lat.innerText=msg;lat.style.color=ok?'var(--green)':'var(--red)';}try{ws.close();}catch{}};
+  const timer=setTimeout(()=>finish(false,'超时/当前网络不可达'),10000);
   ws.onopen=()=>{
     const id=TEST_UUID.replaceAll('-','').match(/../g).map(x=>parseInt(x,16));
     const target=new TextEncoder().encode('example.com');
@@ -424,37 +681,114 @@ async function testTunnel(idx){
     const packet=new Uint8Array(1+16+1+1+2+1+1+target.length+req.length);let i=0;
     packet[i++]=0;packet.set(id,i);i+=16;packet[i++]=0;packet[i++]=1;packet[i++]=0;packet[i++]=80;packet[i++]=2;packet[i++]=target.length;packet.set(target,i);i+=target.length;packet.set(req,i);ws.send(packet);
   };
-  ws.onmessage=(event)=>{clearTimeout(timer);const text=new TextDecoder().decode(new Uint8Array(event.data).slice(2));const ok=text.includes('HTTP/1.0 ')||text.includes('HTTP/1.1 ');if(dot)dot.className='status-dot '+(ok?'dot-ok':'dot-err');if(lat){lat.innerText=ok?'隧道与目标站响应正常':'隧道未返回有效响应';lat.style.color=ok?'var(--green)':'var(--red)';}ws.close();};
-  ws.onerror=()=>{clearTimeout(timer);if(dot)dot.className='status-dot dot-err';if(lat){lat.innerText='WebSocket 建连失败';lat.style.color='var(--red)';}};
+  ws.onmessage=(event)=>{
+    const chunk=new Uint8Array(event.data);
+    const merged=new Uint8Array(rx.length+chunk.length);merged.set(rx,0);merged.set(chunk,rx.length);rx=merged;
+    if(rx.length<=2)return;
+    const text=new TextDecoder().decode(rx.slice(2));
+    if(text.includes('HTTP/1.0 ')||text.includes('HTTP/1.1 ')){
+      const ms=Math.round(performance.now()-startedAt);
+      finish(true,'隧道与目标站响应正常 ('+ms+'ms)');
+    }else if(rx.length>256){
+      finish(false,'隧道未返回有效响应');
+    }
+  };
+  ws.onclose=()=>{if(!settled)finish(false,'隧道连接已关闭（建议配置 PROXYIP 或检查出站）');};
+  ws.onerror=()=>finish(false,'WebSocket 建连失败');
 }
 function testAllLatency(){document.querySelectorAll('.node-card').forEach((_,i)=>testTunnel(i));}
 
+async function copyRawText(text, successMsg){
+  try{
+    await navigator.clipboard.writeText(text);
+    showToast(successMsg);
+    return true;
+  }catch{
+    const ta=document.createElement('textarea');
+    ta.value=text;
+    ta.style.cssText='position:fixed;left:-9999px;top:0';
+    document.body.appendChild(ta);
+    ta.focus();ta.select();
+    const ok=document.execCommand('copy');
+    document.body.removeChild(ta);
+    showToast(ok?successMsg:'复制失败，请长按或手动选择文本');
+    return ok;
+  }
+}
+
+function renderSocksNodes(){
+  const container = document.getElementById('socksNodeList');
+  if(!container) return;
+  let filtered = allSocksNodes;
+  if(currentRegionFilter !== 'ALL'){
+    filtered = filtered.filter(n => n.region === currentRegionFilter || n.region === 'AUTO' || n.region === 'GLOBAL');
+  }
+  if(!filtered.length){
+    container.innerHTML = '<div style="color:var(--muted);padding:16px;text-align:center;">暂无匹配 SOCKS5 节点</div>';
+    return;
+  }
+  container.innerHTML = filtered.map(n => \`
+    <div class="node-card">
+      <div class="node-info">
+        <div class="node-name">
+          <span class="tag-badge \${n.mode==='remote'?'tag-best':'tag-proto'}">\${n.mode==='remote'?'远端落地 SOCKS5':'本地桥接 SOCKS5'}</span>
+          <span>\${escapeMarkup(n.name)}</span>
+        </div>
+        <div class="node-detail">地址: \${escapeMarkup(n.address)}:\${n.port} · \${n.hasAuth ? '已启用账密认证' : '免密本地使用'}\${n.landingConfigured ? ' · 已绑定国家落地' : ''}</div>
+      </div>
+      <div class="node-actions">
+        <button class="btn-sm" onclick="copyRawText(decodeURIComponent('\${encodeURIComponent(n.tgLink || '')}'),'tg://socks 链接已复制！')">Telegram 导入</button>
+        <button class="btn-sm btn-primary" onclick="copyLink('\${encodeURIComponent(n.link)}')">复制 socks5://</button>
+      </div>
+    </div>
+  \`).join('');
+}
+
 function copyLink(encLink){
-  navigator.clipboard.writeText(decodeURIComponent(encLink)).then(() => alert('节点链接已复制到剪贴板！'));
+  copyRawText(decodeURIComponent(encLink), '节点链接已复制到剪贴板！');
 }
 
 function copyAllCurrent(){
   let filtered = allNodes;
-  if(currentProto !== 'all') filtered = filtered.filter(n => n.type === currentProto);
+  if(currentRegionFilter !== 'ALL') filtered = filtered.filter(n => n.region === currentRegionFilter);
   const links = filtered.map(n => n.link).join('\\n');
-  navigator.clipboard.writeText(links).then(() => alert('已复制当前筛选的 ' + filtered.length + ' 个节点！'));
+  copyRawText(links, '已复制当前筛选的 ' + filtered.length + ' 个节点！');
+}
+
+function copyAllSocks(){
+  let filtered = allSocksNodes;
+  if(currentRegionFilter !== 'ALL') filtered = filtered.filter(n => n.region === currentRegionFilter || n.region === 'AUTO' || n.region === 'GLOBAL');
+  const links = filtered.map(n => n.link).join('\\n');
+  copyRawText(links, '已复制 ' + filtered.length + ' 个 SOCKS5 节点链接！');
+}
+
+function copySocksSub(){
+  const subUrl = window.location.origin + document.getElementById('socksSubUrl').value;
+  copyRawText(subUrl, 'SOCKS5 订阅地址已复制：' + subUrl);
+}
+
+function downloadLocalProxyConfig(){
+  const text = document.getElementById('localProxyConfig')?.value || '';
+  if(!text || text.startsWith('正在')){ showToast('配置尚未加载完成'); return; }
+  const blob = new Blob([text], { type: 'application/json;charset=utf-8' });
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(blob);
+  a.download = 'beijihu-singbox-socks5-config.json';
+  document.body.appendChild(a);
+  a.click();
+  document.body.removeChild(a);
+  URL.revokeObjectURL(a.href);
+  showToast('已开始下载 config.json');
 }
 
 function copyFullSub(){
   const subUrl = window.location.origin + document.getElementById('subUrl').value;
-  navigator.clipboard.writeText(subUrl).then(() => alert('VLESS 订阅地址已复制：' + subUrl));
+  copyRawText(subUrl, 'VLESS 订阅地址已复制：' + subUrl);
 }
 
 async function copyText(elemId){
   const field = document.getElementById(elemId);
-  const text = field.value;
-  try{
-    await navigator.clipboard.writeText(text);
-  }catch{
-    field.focus();field.select();
-    if(!document.execCommand('copy')){alert('复制失败，请长按或手动选择文本');return;}
-  }
-  alert('配置已复制！');
+  await copyRawText(field.value, '配置已复制！');
 }
 
 let warpLinkCache = '';
@@ -498,22 +832,22 @@ async function genWarp(){
 }
 
 function copyWarpConf(){
-  if(!warpLinkCache){alert('请先成功生成 WireGuard 配置');return;}
+  if(!warpLinkCache){showToast('请先成功生成 WireGuard 配置');return;}
   copyText('warpConf');
 }
 
 function copyWarpLink(){
   if(warpLinkCache){
-    navigator.clipboard.writeText(warpLinkCache).then(() => alert('wireguard:// 链接已复制！'));
+    copyRawText(warpLinkCache, 'wireguard:// 链接已复制！');
   }else{
-    alert('请先生成节点');
+    showToast('请先生成节点');
   }
 }
 
 async function updatePassword(){
   const pass = document.getElementById('newPass').value;
   const msg = document.getElementById('passMsg');
-  if(!pass){ alert('请输入密码'); return; }
+  if(!pass){ showToast('请输入密码'); return; }
   try{
     const res = await fetch('${base}/api/password', {
       method: 'POST',

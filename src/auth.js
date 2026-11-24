@@ -99,7 +99,7 @@ export async function verifyToken(env, token) {
   return timingSafeEqual(sig, expected);
 }
 
-function timingSafeEqual(a, b) {
+export function timingSafeEqual(a, b) {
   if (typeof a !== 'string' || typeof b !== 'string' || a.length !== b.length) return false;
   let result = 0;
   for (let i = 0; i < a.length; i++) {
@@ -108,18 +108,67 @@ function timingSafeEqual(a, b) {
   return result === 0;
 }
 
+const loginAttempts = new Map();
+const MAX_LOGIN_FAILURES = 8;
+const LOGIN_WINDOW_MS = 10 * 60 * 1000;
+
+export function getClientIp(request) {
+  return (
+    request.headers.get('cf-connecting-ip') ||
+    (request.headers.get('x-forwarded-for') || '').split(',')[0].trim() ||
+    'unknown'
+  );
+}
+
+export function isLoginRateLimited(clientIp) {
+  const rec = loginAttempts.get(clientIp);
+  if (!rec) return false;
+  if (Date.now() - rec.firstAt > LOGIN_WINDOW_MS) {
+    loginAttempts.delete(clientIp);
+    return false;
+  }
+  return rec.count >= MAX_LOGIN_FAILURES;
+}
+
+export function recordLoginFailure(clientIp) {
+  const now = Date.now();
+  const rec = loginAttempts.get(clientIp);
+  if (!rec || now - rec.firstAt > LOGIN_WINDOW_MS) {
+    loginAttempts.set(clientIp, { count: 1, firstAt: now });
+    return;
+  }
+  rec.count += 1;
+}
+
+export function clearLoginFailures(clientIp) {
+  loginAttempts.delete(clientIp);
+}
+
 export function getCookie(request, name = COOKIE_NAME) {
   const cookie = request.headers.get('Cookie') || '';
   const match = cookie.match(new RegExp(`(?:^|; )${name}=([^;]+)`));
   return match ? decodeURIComponent(match[1]) : null;
 }
 
-export function sessionCookie(token, maxAgeSec = 7 * 24 * 3600) {
-  return `${COOKIE_NAME}=${encodeURIComponent(token)}; HttpOnly; Secure; SameSite=Lax; Path=/; Max-Age=${maxAgeSec}`;
+function isHttpsRequest(request) {
+  if (!request) return true;
+  const proto = request.headers?.get('x-forwarded-proto');
+  if (proto) return proto.split(',')[0].trim().toLowerCase() === 'https';
+  try {
+    return new URL(request.url).protocol === 'https:';
+  } catch {
+    return true;
+  }
 }
 
-export function clearCookie() {
-  return `${COOKIE_NAME}=; HttpOnly; Secure; SameSite=Lax; Path=/; Max-Age=0`;
+export function sessionCookie(token, maxAgeSec = 7 * 24 * 3600, request = null) {
+  const attrs = isHttpsRequest(request) ? 'HttpOnly; Secure; SameSite=None' : 'HttpOnly; SameSite=Lax';
+  return `${COOKIE_NAME}=${encodeURIComponent(token)}; ${attrs}; Path=/; Max-Age=${maxAgeSec}`;
+}
+
+export function clearCookie(request = null) {
+  const attrs = isHttpsRequest(request) ? 'HttpOnly; Secure; SameSite=None' : 'HttpOnly; SameSite=Lax';
+  return `${COOKIE_NAME}=; ${attrs}; Path=/; Max-Age=0`;
 }
 
 export async function isAuthed(request, env) {
