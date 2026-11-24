@@ -9,6 +9,7 @@ import {
   createResilientTcpBridge,
   handleUdpDns,
   probeEgressIp,
+  probeTrueConnection,
   parseProxyList,
   parseUpstreamProxy,
   maskUpstreamProxy,
@@ -107,6 +108,28 @@ export async function probeRegionEgress({
   });
 }
 
+export async function runConnectionDiagnostics({
+  proxyIP = '',
+  upstreamProxy = '',
+  socks5Relay = false,
+  nat64 = '',
+  landingFirst = false,
+  dohUrl = '',
+  testProxyIP = '',
+} = {}) {
+  const dohUrls = dohUrl ? [dohUrl, 'https://1.1.1.1/dns-query', 'https://dns.google/dns-query'] : undefined;
+  return probeTrueConnection({
+    connectFn: connect,
+    proxyIP,
+    upstreamProxy,
+    socks5Relay,
+    nat64,
+    landingFirst,
+    dohUrls,
+    testProxyIP,
+  });
+}
+
 export async function vlessOverWSHandler(request, expectedUUID, proxyOrOptions = '') {
   const baseOpts =
     typeof proxyOrOptions === 'string'
@@ -141,6 +164,7 @@ export async function vlessOverWSHandler(request, expectedUUID, proxyOrOptions =
 
   let tcpBridge = null;
   let isDnsQuery = false;
+  let udpHeaderSent = false;
   let headerParsed = false;
   let vlessVersion = new Uint8Array([0, 0]);
 
@@ -201,7 +225,7 @@ export async function vlessOverWSHandler(request, expectedUUID, proxyOrOptions =
           if (parsed.isUDP) {
             if (parsed.remotePort === 53) {
               isDnsQuery = true;
-              await handleUdpDns(server, initialPayload, vlessVersion, opts.dohUrls);
+              udpHeaderSent = await handleUdpDns(server, initialPayload, vlessVersion, opts.dohUrls, udpHeaderSent);
             } else {
               console.warn(`Non-DNS UDP requested: ${parsed.remoteAddress}:${parsed.remotePort}`);
               safeCloseWebSocket(server);
@@ -233,7 +257,7 @@ export async function vlessOverWSHandler(request, expectedUUID, proxyOrOptions =
             return;
           }
         } else if (isDnsQuery) {
-          await handleUdpDns(server, chunk, vlessVersion, opts.dohUrls);
+          udpHeaderSent = await handleUdpDns(server, chunk, vlessVersion, opts.dohUrls, udpHeaderSent);
         } else if (tcpBridge) {
           await tcpBridge.write(chunk);
         }

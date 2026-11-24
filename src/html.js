@@ -84,7 +84,15 @@ generateUuid();
 </html>`;
 }
 
-export function panelPage({ uuid, host, wsPath = '', passwordBackend, base = '', subPrefix = '', antiDetection = {} }) {
+export function panelPage({ uuid, host, reqHost = '', wsPath = '', passwordBackend, base = '', subPrefix = '', runtimeSettings = {}, antiDetection = {} }) {
+  const effectiveHost = String(host || reqHost || '');
+  const isDefaultWorkersDomain = /\.(?:workers\.dev|pages\.dev)$/i.test(effectiveHost);
+  const isLocalHost = /^(?:localhost|127\.0\.0\.1|0\.0\.0\.0)$/i.test(effectiveHost);
+  const domainAdvice = isDefaultWorkersDomain
+    ? '⚠️ 当前使用默认 *.workers.dev / *.pages.dev 域名，在中国大陆几乎全网被 DNS 污染与 SNI 阻断！如需大陆可用，请务必绑定自定义域名并配合优选 IP。'
+    : isLocalHost
+      ? 'ℹ️ 当前为本地调试域名。正式上线到大陆网络使用前，请在 Cloudflare Workers 绑定自定义域名并配置优选入口。'
+      : '✅ 已绑定自定义域名 (' + effectiveHost + ')，避免了 *.workers.dev 黑名单 SNI；搭配下方优选入口可进一步提升大陆连通性与速度。';
   return `<!doctype html>
 <html lang="zh-CN">
 <head>
@@ -203,6 +211,7 @@ body.theme-light .btn-sm,body.theme-light .card>.theme-toggle{background:#fff;co
 
   <div class="nav-tabs">
     <button class="tab-btn active" onclick="switchTab('nodes',this)">🌐 VLESS 节点 (<span id="nodeCountBadge">12</span>)</button>
+    <button class="tab-btn" onclick="switchTab('china',this)">🇨🇳 大陆可用与真连接</button>
     <button class="tab-btn" onclick="switchTab('landing',this)">🌍 落地 IP 与防检测</button>
     <button class="tab-btn" onclick="switchTab('wireguard',this)">🛡️ WARP 账户</button>
     <button class="tab-btn" onclick="switchTab('clients',this)">📑 客户端配置 (sing-box / Clash)</button>
@@ -235,6 +244,76 @@ body.theme-light .btn-sm,body.theme-light .card>.theme-toggle{background:#fff;co
       </div>
       <div id="nodeList" class="node-list">加载中…</div>
       <p class="help-note">每个节点在 WebSocket 路径中携带独立 <code>region=国家代码</code> 路由参数，由服务端匹配对应国家的独立落地 IP（SOCKS5 / HTTP / ProxyIP）出站，不会把代理账密暴露在订阅链接中。</p>
+    </div>
+  </div>
+
+  <!-- TAB 1.2: MAINLAND CHINA & TRUE CONNECTION DIAGNOSTICS -->
+  <div id="tab-china" class="tab-content" style="display:none;">
+    <div class="card">
+      <div class="card-title">
+        <span>🇨🇳 中国大陆可用性与「真连接」全链路诊断</span>
+        <div class="sub-controls">
+          <button class="btn-sm btn-primary" onclick="runTrueConnDiag()">🩺 一键执行真连接诊断</button>
+        </div>
+      </div>
+      <div class="meta-item" style="margin-bottom:14px;">
+        <div class="meta-label">是否需要配置自定义域名？（当前 SNI / Host 状态）</div>
+        <div class="meta-value" style="font-family:inherit;line-height:1.6;">${escapeHtml(domainAdvice)}</div>
+      </div>
+      <div class="meta-grid" style="margin-bottom:14px;">
+        <div class="meta-item">
+          <div class="meta-label">阶段 1：常规网络真连接 (gstatic 204)</div>
+          <div class="meta-value" id="diagGstatic">点击右上角按钮开始实测…</div>
+        </div>
+        <div class="meta-item">
+          <div class="meta-label">阶段 2：Cloudflare CDN 穿透 (cp.cloudflare.com)</div>
+          <div class="meta-value" id="diagCfCdn">点击右上角按钮检测 PROXYIP/NAT64 是否生效…</div>
+        </div>
+      </div>
+      <p class="help-note">说明：在 v2rayN / Clash 中出现「TCP 通但真连接失败(-1)」常见原因有二：① <strong>入口被墙</strong>（需绑定自定义域名 + 配置大陆优选 IP）；② <strong>访问了套用 Cloudflare CDN 的网站</strong>（如 ChatGPT / 1.1.1.1 / CF 官网），Workers 直连被 CF 拦截，必须配置可用的 <code>PROXYIP</code> 或开启 <code>NAT64</code> 兜底穿透。</p>
+    </div>
+
+    <div class="card">
+      <div class="card-title">
+        <span>⚙️ 大陆优化参数与 PROXYIP 实测保存</span>
+        <button class="btn-sm btn-primary" onclick="saveChinaSettings()">💾 保存并刷新节点</button>
+      </div>
+      <div class="meta-grid" style="margin-bottom:12px;">
+        <div class="meta-item">
+          <div class="meta-label">自定义域名 (DOMAIN，作为客户端 Host / SNI)</div>
+          <input class="region-input" style="margin:0;" id="cfgDomain" type="text" placeholder="例如 edge.yourdomain.com（留空用当前域名）" value="${escapeHtml(runtimeSettings.domain || '')}">
+        </div>
+        <div class="meta-item">
+          <div class="meta-label">全局穿透兜底 PROXYIP（解决 CF 套壳站无真连接）</div>
+          <div style="display:flex;gap:6px;">
+            <input class="region-input" style="margin:0;flex:1;" id="cfgProxyIP" type="text" placeholder="ip:port 或 域名:443（多个用逗号分隔）" value="${escapeHtml(runtimeSettings.proxyIP || '')}">
+            <button class="btn-sm" type="button" onclick="testCandidateProxyIP()">实测</button>
+          </div>
+          <div id="proxyIpDiagMsg" class="help-note"></div>
+        </div>
+      </div>
+      <div class="meta-item" style="margin-bottom:12px;">
+        <div class="meta-label">中国大陆优选接入入口 (PREFERRED_IPS，每行或逗号分隔：IP或优选域名:端口#备注)</div>
+        <textarea id="cfgPreferredIPs" rows="4" placeholder="示例（请替换为你自己网络实测通的入口）:&#10;104.16.0.1:443#移动优选&#10;visa.cn:443#优选域名">${escapeHtml(runtimeSettings.preferredIPs || '')}</textarea>
+        <div class="help-note">连接地址填写大陆可达的优选 IP / 优选域名，同时 TLS SNI 与 HTTP Host 自动保持为你上面绑定的自定义域名。</div>
+      </div>
+      <div class="meta-grid" style="margin-bottom:12px;">
+        <div class="meta-item">
+          <div class="meta-label">NAT64 IPv6 自动穿透兜底（无 PROXYIP 时推荐开启）</div>
+          <input class="region-input" style="margin:0;" id="cfgNat64" type="text" placeholder="填 true 启用默认前缀，或自定义 IPv6 前缀" value="${escapeHtml(runtimeSettings.nat64 || '')}">
+        </div>
+        <div class="meta-item" style="display:flex;flex-direction:column;gap:8px;justify-content:center;">
+          <label style="display:flex;align-items:center;gap:8px;font-size:13px;cursor:pointer;margin:0;">
+            <input type="checkbox" id="cfgEnableFragment" ${runtimeSettings.enableFragment ? 'checked' : ''} style="width:auto;">
+            <span>启用 TLS Fragment 抗 SNI 阻断（写入 vless:// 参数）</span>
+          </label>
+          <label style="display:flex;align-items:center;gap:8px;font-size:13px;cursor:pointer;margin:0;">
+            <input type="checkbox" id="cfgIncludeNoTls" ${runtimeSettings.includeNoTls ? 'checked' : ''} style="width:auto;">
+            <span>额外生成 80 端口免 TLS WS 备用节点（应对极端 SNI 干扰）</span>
+          </label>
+        </div>
+      </div>
+      <div id="chinaSaveMsg" class="help-note"></div>
     </div>
   </div>
 
@@ -384,6 +463,7 @@ body.theme-light .btn-sm,body.theme-light .card>.theme-toggle{background:#fff;co
         <div class="meta-item"><div class="meta-label">严格锁区防泄露 (STRICT_REGION)</div><div class="meta-value">${antiDetection.strictRegion ? '✅ 已开启（禁止跨区回退）' : '自动故障转移（未通时回退兜底）'}</div></div>
       </div>
       <div style="font-size:13px;line-height:1.8;color:var(--text);">
+        <p><strong>是否需要自定义域名：</strong>海外直连可直接使用默认域名；<strong>在中国大陆使用几乎必须绑定自己的自定义域名</strong>（<code>workers.dev</code> 已被污染/SNI 阻断），配合「🇨🇳 大陆可用与真连接」中的优选入口与 <code>PROXYIP</code>/<code>NAT64</code> 即可稳定真连接。</p>
         <p><strong>必配与存储说明：</strong>部署时<strong>必须配置</strong> <code>UUID</code> 与 <code>PASSWORD</code>（Secret）；<code>KV</code>（绑定名 <code>KV</code>）不是强制必选，但绑定后才能在面板在线修改密码与持久化保存各国落地 IP（不绑定仅当前实例内存生效）。</p>
         <p><strong>主动抗侦测：</strong>支持设置 <code>ADMIN_PATH</code> 隐藏后台、<code>WS_PATH</code> 校验合法隧道路径、<code>HIDE_SUB=true</code> 隐藏订阅入口，并对非授权访问、无效/不匹配 UUID、敏感探测路径（<code>/.env</code>/<code>/wp-login.php</code> 等）及扫描器 UA 统一返回 <code>FAKE_WEBSITE</code> 反代内容或完整伪装站点，同时内置登录防暴破限流与常量时间鉴权。</p>
         <p><strong>解决 IP 检测问题：</strong>Cloudflare Workers 直连出口属于机房 IP（AS13335）。在「🌍 落地 IP 与防检测」中为美国、日本、新加坡、香港、英国、埃及等地区绑定干净的住宅/ISP SOCKS5 或 ProxyIP 后，连接会优先走该地区落地出站并远端解析 DNS（Zero DNS Leak），并可通过一键出口检测实时核验归属地与 ASN。</p>
@@ -666,18 +746,18 @@ async function testTunnel(idx){
   const card = document.querySelector('.node-card[data-idx="' + idx + '"]');
   const nodePath = (card && card.dataset.wspath) ? card.dataset.wspath : TEST_WS_PATH;
   const dot=document.getElementById('dot-'+idx),lat=document.getElementById('lat-'+idx);
-  if(lat){lat.innerText='正在从本机建立隧道…';lat.style.color='var(--muted)';}
+  if(lat){lat.innerText='正在发起 HTTP 204 真连接实测…';lat.style.color='var(--muted)';}
   const wsUrl=new URL(nodePath.startsWith('/')?nodePath:('/'+nodePath),location.href);
   wsUrl.protocol=location.protocol==='https:'?'wss:':'ws:';
   const startedAt=performance.now();
   const ws=new WebSocket(wsUrl);ws.binaryType='arraybuffer';
   let settled=false;let rx=new Uint8Array(0);
   const finish=(ok,msg)=>{if(settled)return;settled=true;clearTimeout(timer);if(dot)dot.className='status-dot '+(ok?'dot-ok':'dot-err');if(lat){lat.innerText=msg;lat.style.color=ok?'var(--green)':'var(--red)';}try{ws.close();}catch{}};
-  const timer=setTimeout(()=>finish(false,'超时/当前网络不可达'),10000);
+  const timer=setTimeout(()=>finish(false,'真连接超时/当前网络不可达'),10000);
   ws.onopen=()=>{
     const id=TEST_UUID.replaceAll('-','').match(/../g).map(x=>parseInt(x,16));
-    const target=new TextEncoder().encode('example.com');
-    const req=new TextEncoder().encode('GET / HTTP/1.1\\r\\nHost: example.com\\r\\nConnection: close\\r\\n\\r\\n');
+    const target=new TextEncoder().encode('www.gstatic.com');
+    const req=new TextEncoder().encode('GET /generate_204 HTTP/1.1\\r\\nHost: www.gstatic.com\\r\\nConnection: close\\r\\n\\r\\n');
     const packet=new Uint8Array(1+16+1+1+2+1+1+target.length+req.length);let i=0;
     packet[i++]=0;packet.set(id,i);i+=16;packet[i++]=0;packet[i++]=1;packet[i++]=0;packet[i++]=80;packet[i++]=2;packet[i++]=target.length;packet.set(target,i);i+=target.length;packet.set(req,i);ws.send(packet);
   };
@@ -686,17 +766,95 @@ async function testTunnel(idx){
     const merged=new Uint8Array(rx.length+chunk.length);merged.set(rx,0);merged.set(chunk,rx.length);rx=merged;
     if(rx.length<=2)return;
     const text=new TextDecoder().decode(rx.slice(2));
-    if(text.includes('HTTP/1.0 ')||text.includes('HTTP/1.1 ')){
+    if(text.includes('HTTP/1.1 204')||text.includes('HTTP/1.0 ')||text.includes('HTTP/1.1 ')){
       const ms=Math.round(performance.now()-startedAt);
-      finish(true,'隧道与目标站响应正常 ('+ms+'ms)');
+      finish(true,'真连接 204 正常 ('+ms+'ms)');
     }else if(rx.length>256){
-      finish(false,'隧道未返回有效响应');
+      finish(false,'隧道未返回有效 HTTP 响应');
     }
   };
-  ws.onclose=()=>{if(!settled)finish(false,'隧道连接已关闭（建议配置 PROXYIP 或检查出站）');};
+  ws.onclose=()=>{if(!settled)finish(false,'隧道连接已关闭（建议配置 PROXYIP 或开启 NAT64）');};
   ws.onerror=()=>finish(false,'WebSocket 建连失败');
 }
 function testAllLatency(){document.querySelectorAll('.node-card').forEach((_,i)=>testTunnel(i));}
+
+async function runTrueConnDiag(){
+  const gEl = document.getElementById('diagGstatic');
+  const cEl = document.getElementById('diagCfCdn');
+  if(gEl){ gEl.style.color='var(--muted)'; gEl.textContent='实测中…'; }
+  if(cEl){ cEl.style.color='var(--muted)'; cEl.textContent='实测中…'; }
+  try{
+    const res = await fetch('${base}/api/diag');
+    const d = await res.json();
+    const g = d.directGstatic || {};
+    const c = d.cfCdnCheck || {};
+    if(gEl){
+      gEl.style.color = g.ok ? 'var(--green)' : 'var(--red)';
+      gEl.textContent = g.ok ? ('✅ HTTP ' + g.statusCode + ' via ' + g.via + ' (' + g.latencyMs + 'ms)') : ('❌ ' + (g.error || '失败'));
+    }
+    if(cEl){
+      cEl.style.color = c.ok ? 'var(--green)' : 'var(--yellow)';
+      cEl.textContent = c.ok
+        ? ('✅ 已穿透 CF CDN (HTTP ' + c.statusCode + ' via ' + c.via + ' ' + (c.viaTarget || '') + ', ' + c.latencyMs + 'ms)')
+        : ('⚠️ 未穿透 CF CDN（需配置 PROXYIP 或开启 NAT64）: ' + (c.error || ''));
+    }
+  }catch(e){
+    if(gEl){ gEl.style.color='var(--red)'; gEl.textContent='诊断异常: ' + e.message; }
+  }
+}
+
+async function testCandidateProxyIP(){
+  const val = (document.getElementById('cfgProxyIP')?.value || '').trim();
+  const msg = document.getElementById('proxyIpDiagMsg');
+  if(!val){ showToast('请先输入待测的 PROXYIP'); return; }
+  if(msg){ msg.style.color='var(--muted)'; msg.textContent='正在通过该 PROXYIP 测试穿透 cp.cloudflare.com…'; }
+  try{
+    const res = await fetch('${base}/api/diag', {
+      method: 'POST',
+      headers: {'content-type': 'application/json'},
+      body: JSON.stringify({ testProxyIP: val }),
+    });
+    const d = await res.json();
+    if(msg){
+      msg.style.color = d.ok ? 'var(--green)' : 'var(--red)';
+      msg.textContent = (d.ok ? '✅ ' : '❌ ') + (d.note || d.error || '测试完成');
+    }
+  }catch(e){
+    if(msg){ msg.style.color='var(--red)'; msg.textContent='测试失败: ' + e.message; }
+  }
+}
+
+async function saveChinaSettings(){
+  const msg = document.getElementById('chinaSaveMsg');
+  const payload = {
+    domain: (document.getElementById('cfgDomain')?.value || '').trim(),
+    preferredIPs: (document.getElementById('cfgPreferredIPs')?.value || '').trim(),
+    proxyIP: (document.getElementById('cfgProxyIP')?.value || '').trim(),
+    nat64: (document.getElementById('cfgNat64')?.value || '').trim(),
+    enableFragment: Boolean(document.getElementById('cfgEnableFragment')?.checked),
+    includeNoTls: Boolean(document.getElementById('cfgIncludeNoTls')?.checked),
+  };
+  try{
+    const res = await fetch('${base}/api/settings', {
+      method: 'POST',
+      headers: {'content-type': 'application/json'},
+      body: JSON.stringify(payload),
+    });
+    const d = await res.json();
+    if(d.ok){
+      msg.style.color = 'var(--green)';
+      msg.textContent = '已保存大陆优化配置 (存储于 ' + d.backend + ')，节点与订阅已即时刷新！';
+      showToast('配置已保存并刷新节点');
+      await loadNodes();
+    }else{
+      msg.style.color = 'var(--red)';
+      msg.textContent = d.error || '保存失败';
+    }
+  }catch(e){
+    msg.style.color = 'var(--red)';
+    msg.textContent = '保存异常: ' + e.message;
+  }
+}
 
 async function copyRawText(text, successMsg){
   try{

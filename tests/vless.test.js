@@ -9,6 +9,8 @@ import {
   processVlessHeader,
   buildDialPlan,
   createResilientTcpBridge,
+  handleUdpDns,
+  probeTrueConnection,
 } from '../src/vless-core.js';
 
 const UUID = 'a34b12f8-13c4-4a6b-9d32-8b7f34767c10';
@@ -205,4 +207,157 @@ test('buildDialPlan prioritizes regional landing IP and supports strictRegion is
     [['upstream', 'region']],
   );
 });
+
+test('handleUdpDns emits VLESS 2-byte response header only on the first DNS response of a UDP stream', async () => {
+  const sent = [];
+  const mockServer = {
+    readyState: 1,
+    send(buf) {
+      sent.push(new Uint8Array(buf));
+    },
+  };
+
+  function makeUdpChunk(dnsPayload) {
+    const out = new Uint8Array(2 + dnsPayload.length);
+    out[0] = (dnsPayload.length >> 8) & 0xff;
+    out[1] = dnsPayload.length & 0xff;
+    out.set(dnsPayload, 2);
+    return out;
+  }
+
+  const origFetch = globalThis.fetch;
+  globalThis.fetch = async () => ({
+    ok: true,
+    async arrayBuffer() {
+      return Uint8Array.from([0x12, 0x34, 0x81, 0x80]).buffer;
+    },
+  });
+
+  try {
+    const firstHeaderSent = await handleUdpDns(
+      mockServer,
+      makeUdpChunk(Uint8Array.from([0x12, 0x34, 0x01, 0x00])),
+      new Uint8Array([0]),
+      ['https://1.1.1.1/dns-query'],
+      false,
+    );
+    assert.equal(firstHeaderSent, true);
+    assert.equal(sent.length, 1);
+    // First packet: [0, 0] + [0, 4] + 4-byte answer = 8 bytes
+    assert.deepEqual([...sent[0].slice(0, 4)], [0, 0, 0, 4]);
+
+    const secondHeaderSent = await handleUdpDns(
+      mockServer,
+      makeUdpChunk(Uint8Array.from([0x56, 0x78, 0x01, 0x00])),
+      new Uint8Array([0]),
+      ['https://1.1.1.1/dns-query'],
+      firstHeaderSent,
+    );
+    assert.equal(secondHeaderSent, true);
+    assert.equal(sent.length, 2);
+    // Subsequent packet: [0, 4] + 4-byte answer = 6 bytes (no [0, 0] VLESS header repeated)
+    assert.deepEqual([...sent[1].slice(0, 2)], [0, 4]);
+    assert.equal(sent[1].length, 6);
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+});
+
+test('createResilientTcpBridge serializes concurrent writes without WritableStream lock errors', async () => {
+  const writtenChunks = [];
+  const mockServer = { readyState: 1, send() {}, close() {} };
+  const mockSocket = {
+    opened: Promise.resolve(),
+    writable: new WritableStream({
+      async write(chunk) {
+        await new Promise((r) => setTimeout(r, 5));
+        writtenChunks.push(new TextDecoder().decode(chunk));
+      },
+    }),
+    readable: new ReadableStream({
+      start(controller) {
+        setTimeout(() => controller.close(), 50);
+      },
+    }),
+    close() {},
+  };
+
+  const bridge = await createResilientTcpBridge({
+    connectFn: () => mockSocket,
+    server: mockServer,
+    targetHost: 'www.gstatic.com',
+    targetPort: 80,
+    initialPayload: new TextEncoder().encode('A-'),
+    version: new Uint8Array([0]),
+    dialTimeoutMs: 1000,
+  });
+
+  assert.ok(bridge);
+  await Promise.all([
+    bridge.write(new TextEncoder().encode('B-')),
+    bridge.write(new TextEncoder().encode('C-')),
+    bridge.write(new TextEncoder().encode('D')),
+  ]);
+  await new Promise((r) => setTimeout(r, 60));
+  assert.equal(writtenChunks.join(''), 'A-B-C-D');
+});
+
+test('probeTrueConnection tests both gstatic/Cloudflare 2-stage health and candidate testProxyIP', async () => {
+  function makeHttpSocket(statusLine) {
+    return {
+      opened: Promise.resolve(),
+      writable: new WritableStream({ write() {} }),
+      readable: new ReadableStream({
+        start(controller) {
+          if (statusLine) {
+            controller.enqueue(new TextEncoder().encode(`${statusLine}\r\nContent-Length: 0\r\n\r\n`));
+          }
+          controller.close();
+        },
+      }),
+      close() {},
+    };
+  }
+
+  const connectFn = ({ hostname }) => {
+    // Simulate CF Workers blocking direct CF CDN IPs while www.gstatic.com and ProxyIP succeed
+    if (hostname === 'cp.cloudflare.com') {
+      return makeHttpSocket(null);
+    }
+    if (hostname === 'www.gstatic.com' || hostname === '203.0.113.88') {
+      return makeHttpSocket('HTTP/1.1 204 No Content');
+    }
+    throw new Error('Connection refused');
+  };
+
+  const withoutProxy = await probeTrueConnection({ connectFn });
+  assert.equal(withoutProxy.ok, true);
+  assert.equal(withoutProxy.directGstatic.ok, true);
+  assert.equal(withoutProxy.directGstatic.statusCode, 204);
+  assert.equal(withoutProxy.cfCdnCheck.ok, false);
+
+  const testValidProxy = await probeTrueConnection({ connectFn, testProxyIP: '203.0.113.88:443' });
+  assert.equal(testValidProxy.ok, true);
+  assert.equal(testValidProxy.via, 'proxyip');
+  assert.equal(testValidProxy.statusCode, 204);
+
+  const testBadProxy = await probeTrueConnection({ connectFn, testProxyIP: '198.51.100.77:443' });
+  assert.equal(testBadProxy.ok, false);
+
+  const testInvalidFormat = await probeTrueConnection({
+    connectFn: () => makeHttpSocket('HTTP/1.1 204 No Content'),
+    testProxyIP: 'not valid',
+  });
+  assert.equal(testInvalidFormat.ok, false);
+
+  const testUnreachableWhenDirectOpen = await probeTrueConnection({
+    connectFn: ({ hostname }) => {
+      if (hostname === '198.51.100.77') throw new Error('Connection refused');
+      return makeHttpSocket('HTTP/1.1 204 No Content');
+    },
+    testProxyIP: '198.51.100.77:443',
+  });
+  assert.equal(testUnreachableWhenDirectOpen.ok, false);
+});
+
 

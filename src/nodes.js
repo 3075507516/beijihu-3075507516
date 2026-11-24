@@ -96,12 +96,19 @@ export function parsePreferred(envValue) {
 /**
  * 1. [VLESS] Standard Link (WS + TLS or WS plain on HTTP_PORTS)
  */
-export function vlessLink({ uuid, address, port, host, name, wsPath }) {
+export function vlessLink({ uuid, address, port, host, name, wsPath, enableFragment = false }) {
   const useTls = !HTTP_PORTS.includes(Number(port));
   const params = new URLSearchParams({
     encryption: 'none',
     security: useTls ? 'tls' : 'none',
-    ...(useTls ? { sni: host, fp: 'randomized', alpn: 'h2,http/1.1' } : {}),
+    ...(useTls
+      ? {
+          sni: host,
+          fp: 'chrome',
+          alpn: 'h2,http/1.1',
+          ...(enableFragment ? { fragment: '10-20,10-20,tlshello' } : {}),
+        }
+      : {}),
     type: 'ws',
     host,
     path: wsPath || DEFAULT_WS_PATH,
@@ -362,7 +369,7 @@ export function buildNodes(cfg) {
   const preferred = parsePreferred(cfg.preferred);
   // Unless the operator supplies verified endpoints, connect to the actual
   // deployment hostname. Repeating public anycast IPs is not a health strategy.
-  const endpoints = preferred.length
+  const baseEndpoints = preferred.length
     ? preferred
     : [
         {
@@ -372,9 +379,13 @@ export function buildNodes(cfg) {
           port: 443,
         },
       ];
+  const endpoints = [...baseEndpoints];
+  const noTlsRequested =
+    Boolean(cfg.includeNoTls) && !baseEndpoints.some((e) => HTTP_PORTS.includes(Number(e.port)));
 
   const regionExits = cfg.regionExits || {};
   const strictRegion = Boolean(cfg.strictRegion);
+  const enableFragment = Boolean(cfg.enableFragment);
   const regionFilter = cfg.region
     ? String(cfg.region)
         .split(/[\s,]+/)
@@ -415,8 +426,37 @@ export function buildNodes(cfg) {
       tls,
       wsPath: nodeWsPath,
       isBest: Boolean(exitRaw) || p.tag === 'best' || p.note.includes('最佳推荐'),
-      link: vlessLink({ uuid, address: p.addr, port, host, name, wsPath: nodeWsPath }),
+      link: vlessLink({ uuid, address: p.addr, port, host, name, wsPath: nodeWsPath, enableFragment }),
     });
+  }
+
+  if (noTlsRequested) {
+    for (let i = 0; i < count; i++) {
+      const p = baseEndpoints[i % baseEndpoints.length];
+      const region = regionPool[i % regionPool.length];
+      const exitRaw = regionExits[region.code] || '';
+      const exitSpec = parseRegionExitSpec(exitRaw);
+      const indexStr = String(count + i + 1).padStart(2, '0');
+      const landingTag = exitRaw ? `独立落地:${exitSpec.kind.toUpperCase()}-80` : `${p.note}-免TLS(80)`;
+      const name = `北极狐-${indexStr}-${region.flag}${region.name}-${landingTag}`;
+      const nodeWsPath = buildRegionWsPath(cfg.wsPath, region.code, strictRegion && Boolean(exitRaw));
+
+      vless.push({
+        type: 'vless',
+        name,
+        region: region.code,
+        regionFlag: region.flag,
+        regionName: region.name,
+        landingConfigured: Boolean(exitRaw),
+        landingType: exitSpec.kind,
+        address: p.addr,
+        port: 80,
+        tls: false,
+        wsPath: nodeWsPath,
+        isBest: false,
+        link: vlessLink({ uuid, address: p.addr, port: 80, host, name, wsPath: nodeWsPath, enableFragment: false }),
+      });
+    }
   }
 
   const socks = buildSocksNodes(cfg);
@@ -595,10 +635,11 @@ export function buildClashSocksProxies(cfg) {
  * Ports 1081..1092 = dedicated per-country SOCKS5 nodes routed to each country's VLESS exit.
  */
 export function buildSingboxLocalProxyConfig(cfg) {
+  const baseCount = Math.max(POPULAR_REGIONS.length, Number(cfg.count) || POPULAR_REGIONS.length);
   const fullNodes = buildNodes({
     ...cfg,
     region: '',
-    count: Math.max(POPULAR_REGIONS.length, Number(cfg.count) || POPULAR_REGIONS.length),
+    count: baseCount,
   });
   const vlessNodes = fullNodes.vless;
   if (!vlessNodes.length) throw new Error('没有可用的 VLESS 出站配置');
@@ -607,7 +648,7 @@ export function buildSingboxLocalProxyConfig(cfg) {
     buildSingboxOutbounds({
       ...cfg,
       region: '',
-      count: vlessNodes.length,
+      count: baseCount,
     }),
   );
   const tags = vlessOutbounds.map((o) => o.tag);

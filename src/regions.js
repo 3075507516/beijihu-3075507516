@@ -230,3 +230,98 @@ export function summarizeRegions(exitsMap = {}) {
     };
   });
 }
+
+const memoryRuntimeSettings = {};
+const RUNTIME_SETTING_KEYS = ['domain', 'preferredIPs', 'proxyIP', 'nat64', 'enableFragment', 'includeNoTls'];
+
+export async function loadRuntimeSettings(env = {}) {
+  const base = {
+    domain: String(env.DOMAIN || '').trim(),
+    preferredIPs: String(env.PREFERRED_IPS || '').trim(),
+    proxyIP: String(env.PROXYIP || '').trim(),
+    nat64: String(env.NAT64 || '').trim(),
+    enableFragment: env.ENABLE_FRAGMENT === 'true' || env.ENABLE_FRAGMENT === '1',
+    includeNoTls: env.INCLUDE_NOTLS === 'true' || env.INCLUDE_NOTLS === '1',
+  };
+
+  let persisted = null;
+  if (env.DB && typeof env.DB.prepare === 'function') {
+    try {
+      const row = await env.DB.prepare('SELECT value FROM settings WHERE key = ?')
+        .bind('runtime_settings')
+        .first();
+      if (row && row.value) persisted = JSON.parse(String(row.value));
+    } catch {
+      // ignore
+    }
+  }
+  if (!persisted && env.KV && typeof env.KV.get === 'function') {
+    try {
+      const raw = await env.KV.get('runtime_settings');
+      if (raw) persisted = JSON.parse(raw);
+    } catch {
+      // ignore
+    }
+  }
+  if (!persisted && Object.keys(memoryRuntimeSettings).length > 0) {
+    persisted = { ...memoryRuntimeSettings };
+  }
+
+  if (persisted && typeof persisted === 'object') {
+    for (const k of RUNTIME_SETTING_KEYS) {
+      if (persisted[k] !== undefined && persisted[k] !== null) {
+        if (k === 'enableFragment' || k === 'includeNoTls') {
+          base[k] = Boolean(persisted[k]);
+        } else {
+          base[k] = String(persisted[k]).trim();
+        }
+      }
+    }
+  }
+
+  return base;
+}
+
+export async function saveRuntimeSettings(env = {}, updates = {}) {
+  const current = await loadRuntimeSettings(env);
+  const next = { ...current };
+
+  for (const k of RUNTIME_SETTING_KEYS) {
+    if (updates[k] === undefined) continue;
+    if (k === 'enableFragment' || k === 'includeNoTls') {
+      next[k] = Boolean(updates[k]);
+    } else {
+      next[k] = String(updates[k] ?? '').trim();
+    }
+    memoryRuntimeSettings[k] = next[k];
+  }
+
+  const serialized = JSON.stringify(next);
+  if (env.DB && typeof env.DB.prepare === 'function') {
+    try {
+      await env.DB.prepare(
+        'CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT)',
+      ).run();
+      await env.DB.prepare(
+        'INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value',
+      )
+        .bind('runtime_settings', serialized)
+        .run();
+      return { backend: 'D1', settings: next };
+    } catch {
+      // fall through
+    }
+  }
+
+  if (env.KV && typeof env.KV.put === 'function') {
+    try {
+      await env.KV.put('runtime_settings', serialized);
+      return { backend: 'KV', settings: next };
+    } catch {
+      // fall through
+    }
+  }
+
+  return { backend: '内存会话 (绑定 KV/D1 可永久保存)', settings: next };
+}
+

@@ -564,6 +564,7 @@ async function resolveNat64Target(targetHost, prefix, dohUrls = DEFAULT_DOH_URLS
       url.searchParams.set('type', 'A');
       const res = await fetch(url.toString(), {
         headers: { accept: 'application/dns-json' },
+        signal: typeof AbortSignal !== 'undefined' && AbortSignal.timeout ? AbortSignal.timeout(4000) : undefined,
       });
       if (!res.ok) continue;
       const data = await res.json();
@@ -767,6 +768,26 @@ export async function createResilientTcpBridge({
     }
   }
 
+  let writeChain = Promise.resolve();
+
+  function enqueueSocketWrite(socket, data) {
+    const task = writeChain.then(async () => {
+      if (closed || !socket || !socket.writable) return;
+      const writer = socket.writable.getWriter();
+      try {
+        await writer.write(data);
+      } finally {
+        try {
+          writer.releaseLock();
+        } catch {
+          // ignore
+        }
+      }
+    });
+    writeChain = task.catch(() => {});
+    return task;
+  }
+
   async function connectNext() {
     while (!closed && candidateIndex < plan.length) {
       const candidate = plan[candidateIndex++];
@@ -784,9 +805,7 @@ export async function createResilientTcpBridge({
       const replay = combinedReplay();
       if (replay && replay.byteLength > 0) {
         try {
-          const writer = socket.writable.getWriter();
-          await writer.write(replay);
-          writer.releaseLock();
+          await enqueueSocketWrite(socket, replay);
         } catch (err) {
           console.warn(`Write replay failed (${candidate.kind}):`, err?.message || err);
           try {
@@ -794,7 +813,7 @@ export async function createResilientTcpBridge({
           } catch {
             // ignore
           }
-          activeSocket = null;
+          if (activeSocket === socket) activeSocket = null;
           continue;
         }
       }
@@ -859,10 +878,13 @@ export async function createResilientTcpBridge({
       const bytes = toUint8Array(chunk);
       if (!bytes.byteLength) return;
       appendReplay(bytes);
-      if (activeSocket && activeSocket.writable) {
-        const writer = activeSocket.writable.getWriter();
-        await writer.write(bytes);
-        writer.releaseLock();
+      const targetSocket = activeSocket;
+      if (targetSocket && targetSocket.writable) {
+        try {
+          await enqueueSocketWrite(targetSocket, bytes);
+        } catch (err) {
+          console.warn('Socket write error:', err?.message || err);
+        }
       }
     },
     close() {
@@ -879,8 +901,15 @@ export async function createResilientTcpBridge({
   };
 }
 
-export async function handleUdpDns(server, rawChunk, version, dohUrls = DEFAULT_DOH_URLS) {
+export async function handleUdpDns(
+  server,
+  rawChunk,
+  version,
+  dohUrls = DEFAULT_DOH_URLS,
+  headerAlreadySent = false,
+) {
   const bytes = toUint8Array(rawChunk);
+  let sentHeader = Boolean(headerAlreadySent);
   try {
     let index = 0;
     while (index < bytes.byteLength) {
@@ -900,6 +929,7 @@ export async function handleUdpDns(server, rawChunk, version, dohUrls = DEFAULT_
             method: 'POST',
             headers: { 'content-type': 'application/dns-message' },
             body: dnsQuery,
+            signal: typeof AbortSignal !== 'undefined' && AbortSignal.timeout ? AbortSignal.timeout(4000) : undefined,
           });
           if (dohRes.ok) {
             dnsAnswer = await dohRes.arrayBuffer();
@@ -913,11 +943,20 @@ export async function handleUdpDns(server, rawChunk, version, dohUrls = DEFAULT_
       if (!dnsAnswer) continue;
       const ansLen = dnsAnswer.byteLength;
       const ansLenBuf = new Uint8Array([(ansLen >> 8) & 0xff, ansLen & 0xff]);
-      const vlessResponseHeader = new Uint8Array([version[0] || 0, 0]);
-      const combined = new Uint8Array(vlessResponseHeader.length + ansLenBuf.length + ansLen);
-      combined.set(vlessResponseHeader, 0);
-      combined.set(ansLenBuf, vlessResponseHeader.length);
-      combined.set(new Uint8Array(dnsAnswer), vlessResponseHeader.length + ansLenBuf.length);
+      const ansBytes = new Uint8Array(dnsAnswer);
+      let combined;
+      if (!sentHeader) {
+        sentHeader = true;
+        const vlessResponseHeader = new Uint8Array([version[0] || 0, 0]);
+        combined = new Uint8Array(vlessResponseHeader.length + ansLenBuf.length + ansLen);
+        combined.set(vlessResponseHeader, 0);
+        combined.set(ansLenBuf, vlessResponseHeader.length);
+        combined.set(ansBytes, vlessResponseHeader.length + ansLenBuf.length);
+      } else {
+        combined = new Uint8Array(ansLenBuf.length + ansLen);
+        combined.set(ansLenBuf, 0);
+        combined.set(ansBytes, ansLenBuf.length);
+      }
 
       if (server.readyState === WS_READY_STATE_OPEN) {
         server.send(combined.buffer);
@@ -926,6 +965,7 @@ export async function handleUdpDns(server, rawChunk, version, dohUrls = DEFAULT_
   } catch (e) {
     console.error('handleUdpDns error:', e);
   }
+  return sentHeader;
 }
 
 /**
@@ -1083,3 +1123,205 @@ export async function probeEgressIp({
 
   return { ok: false, error: lastError, latencyMs: Date.now() - startedAt };
 }
+
+/**
+ * Probe an HTTP target through buildDialPlan to verify real end-to-end TCP + HTTP connectivity
+ * (used by True Connection diagnostics and ProxyIP validation).
+ */
+export async function probeHttpTarget({
+  connectFn,
+  targetHost = 'www.gstatic.com',
+  targetPort = 80,
+  path = '/generate_204',
+  proxyIP = '',
+  upstreamProxy = '',
+  socks5Relay = false,
+  nat64 = '',
+  landingFirst = false,
+  allowDirect = true,
+  dohUrls = DEFAULT_DOH_URLS,
+  dialTimeoutMs = DEFAULT_DIAL_TIMEOUT_MS,
+}) {
+  const fullPlan = buildDialPlan({
+    targetHost,
+    targetPort,
+    proxyIP,
+    upstreamProxy,
+    socks5Relay,
+    nat64,
+    landingFirst,
+  });
+  const plan = allowDirect ? fullPlan : fullPlan.filter((c) => c.kind !== 'direct');
+
+  const startedAt = Date.now();
+  let lastError = 'No outbound route succeeded';
+
+  for (const candidate of plan) {
+    let socket = null;
+    try {
+      let leftover = null;
+      if (candidate.kind === 'direct' || candidate.kind === 'proxyip') {
+        socket = await openSocketWithTimeout(connectFn, candidate.host, candidate.port, dialTimeoutMs);
+      } else if (candidate.kind === 'upstream') {
+        const res =
+          candidate.proxy.type === 'http'
+            ? await dialHttpConnect(connectFn, candidate.proxy, targetHost, targetPort, dialTimeoutMs)
+            : await dialSocks5(connectFn, candidate.proxy, targetHost, targetPort, dialTimeoutMs);
+        socket = res.socket;
+        leftover = res.leftover;
+      } else if (candidate.kind === 'nat64') {
+        const v6 = await resolveNat64Target(candidate.host, candidate.prefix, dohUrls);
+        if (!v6) throw new Error('NAT64 DNS resolution failed');
+        socket = await openSocketWithTimeout(connectFn, v6, candidate.port, dialTimeoutMs);
+      }
+
+      if (!socket) continue;
+
+      const writer = socket.writable.getWriter();
+      const httpReq =
+        `GET ${path} HTTP/1.1\r\n` +
+        `Host: ${targetHost}\r\n` +
+        'User-Agent: curl/8.5.0\r\n' +
+        'Connection: close\r\n\r\n';
+      await writer.write(new TextEncoder().encode(httpReq));
+      writer.releaseLock();
+
+      const chunks = [];
+      if (leftover && leftover.byteLength) chunks.push(leftover);
+      const reader = socket.readable.getReader();
+      let total = leftover ? leftover.byteLength : 0;
+      const deadline = Date.now() + dialTimeoutMs;
+      while (Date.now() < deadline && total < 4096) {
+        const { value, done } = await Promise.race([
+          reader.read(),
+          new Promise((resolve) => setTimeout(() => resolve({ value: null, done: true }), Math.max(200, deadline - Date.now()))),
+        ]);
+        if (done) break;
+        if (value) {
+          const b = toUint8Array(value);
+          chunks.push(b);
+          total += b.byteLength;
+          if (total >= 16) break;
+        }
+      }
+      try {
+        reader.releaseLock();
+      } catch {
+        // ignore
+      }
+
+      if (total === 0) {
+        lastError = `${candidate.kind} closed with 0 bytes (Cloudflare IP blocked or unreachable)`;
+        continue;
+      }
+
+      const merged = new Uint8Array(total);
+      let off = 0;
+      for (const c of chunks) {
+        merged.set(c, off);
+        off += c.byteLength;
+      }
+      const statusLine = new TextDecoder().decode(merged).split('\r\n')[0] || '';
+      const statusMatch = statusLine.match(/^HTTP\/1\.[01]\s+(\d{3})/);
+      if (!statusMatch) {
+        lastError = `${candidate.kind} invalid HTTP response: ${statusLine.slice(0, 60)}`;
+        continue;
+      }
+
+      return {
+        ok: true,
+        via: candidate.kind,
+        viaTarget: candidate.host || candidate.proxy?.host || candidate.prefix || 'direct',
+        statusCode: Number(statusMatch[1]),
+        latencyMs: Date.now() - startedAt,
+      };
+    } catch (err) {
+      lastError = err?.message || String(err);
+    } finally {
+      if (socket) {
+        try {
+          socket.close();
+        } catch {
+          // ignore
+        }
+      }
+    }
+  }
+
+  return { ok: false, error: lastError, latencyMs: Date.now() - startedAt };
+}
+
+/**
+ * Run a 2-stage True Connection diagnostic:
+ *  1) Direct / global outbound to www.gstatic.com/generate_204
+ *  2) Cloudflare CDN penetration to cp.cloudflare.com/generate_204 (requires working PROXYIP/Upstream/NAT64)
+ */
+export async function probeTrueConnection({
+  connectFn,
+  proxyIP = '',
+  upstreamProxy = '',
+  socks5Relay = false,
+  nat64 = '',
+  landingFirst = false,
+  dohUrls = DEFAULT_DOH_URLS,
+  testProxyIP = '',
+}) {
+  if (testProxyIP) {
+    const candidatePlan = parseProxyList(testProxyIP).filter((c) => c.host && !/\s/.test(c.host));
+    if (!candidatePlan.length) {
+      return { ok: false, error: '无效的 PROXYIP 格式，请使用 ip 或 ip:port' };
+    }
+    const probe = await probeHttpTarget({
+      connectFn,
+      targetHost: 'cp.cloudflare.com',
+      targetPort: 80,
+      path: '/generate_204',
+      proxyIP: testProxyIP,
+      landingFirst: true,
+      allowDirect: false,
+      dohUrls,
+    });
+    const proxyOk = Boolean(probe.ok && probe.via === 'proxyip');
+    return {
+      ...probe,
+      ok: proxyOk,
+      note: proxyOk
+        ? `PROXYIP (${probe.viaTarget}) 成功穿透 Cloudflare CDN (${probe.latencyMs}ms)`
+        : probe.error || 'PROXYIP 未能成功穿透 Cloudflare CDN',
+    };
+  }
+
+  const [directGstatic, cfCdnCheck] = await Promise.all([
+    probeHttpTarget({
+      connectFn,
+      targetHost: 'www.gstatic.com',
+      targetPort: 80,
+      path: '/generate_204',
+      proxyIP,
+      upstreamProxy,
+      socks5Relay,
+      nat64,
+      landingFirst,
+      dohUrls,
+    }),
+    probeHttpTarget({
+      connectFn,
+      targetHost: 'cp.cloudflare.com',
+      targetPort: 80,
+      path: '/generate_204',
+      proxyIP,
+      upstreamProxy,
+      socks5Relay,
+      nat64,
+      landingFirst,
+      dohUrls,
+    }),
+  ]);
+
+  return {
+    ok: directGstatic.ok,
+    directGstatic,
+    cfCdnCheck,
+  };
+}
+

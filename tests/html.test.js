@@ -37,3 +37,27 @@ test('panel exposes WireGuard QR import and accurate local proxy labels', () => 
   assert.match(panel, /127\.0\.0\.1:1080/);
   assert.doesNotMatch(panel, /onlyBest/);
 });
+
+test('panel includes China connectivity, True Connection diagnostics, and custom domain guidance', () => {
+  const workersPanel = panelPage({
+    uuid: '86c50e3a-5b87-49dd-bd20-03c7f2735e40',
+    host: 'demo.workers.dev',
+    reqHost: 'demo.workers.dev',
+    passwordBackend: 'KV',
+    runtimeSettings: {
+      domain: '',
+      preferredIPs: '203.0.113.10:443#clean',
+      proxyIP: '203.0.113.99:443',
+      nat64: 'true',
+      enableFragment: true,
+      includeNoTls: true,
+    },
+  });
+  assert.match(workersPanel, /id="tab-china"/);
+  assert.match(workersPanel, /runTrueConnDiag/);
+  assert.match(workersPanel, /testCandidateProxyIP/);
+  assert.match(workersPanel, /saveChinaSettings/);
+  assert.match(workersPanel, /请务必绑定自定义域名/);
+  assert.match(workersPanel, /203\.0\.113\.10:443#clean/);
+  for (const script of scriptsFrom(workersPanel)) assert.doesNotThrow(() => new Function(script));
+});

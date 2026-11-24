@@ -8,6 +8,8 @@ import {
   saveRegionExits,
   parseRegionExitSpec,
   summarizeRegions,
+  loadRuntimeSettings,
+  saveRuntimeSettings,
 } from '../src/regions.js';
 import { camouflage } from '../src/camouflage.js';
 import {
@@ -110,3 +112,44 @@ test('timingSafeEqual and login rate limiter enforce brute-force lockout', () =>
   clearLoginFailures(testIp);
   assert.equal(isLoginRateLimited(testIp), false);
 });
+
+test('loadRuntimeSettings and saveRuntimeSettings merge env defaults with KV persistence', async () => {
+  const kvStore = new Map();
+  const mockEnv = {
+    DOMAIN: 'env.example.com',
+    PROXYIP: '198.51.100.1:443',
+    ENABLE_FRAGMENT: 'false',
+    KV: {
+      async get(k) {
+        return kvStore.get(k) || null;
+      },
+      async put(k, v) {
+        kvStore.set(k, v);
+      },
+    },
+  };
+
+  const initial = await loadRuntimeSettings(mockEnv);
+  assert.equal(initial.domain, 'env.example.com');
+  assert.equal(initial.proxyIP, '198.51.100.1:443');
+  assert.equal(initial.enableFragment, false);
+
+  const saved = await saveRuntimeSettings(mockEnv, {
+    domain: 'custom.example.org',
+    preferredIPs: '203.0.113.10:443#cn',
+    proxyIP: '203.0.113.20:443',
+    nat64: 'true',
+    enableFragment: true,
+    includeNoTls: true,
+  });
+  assert.equal(saved.backend, 'KV');
+
+  const reloaded = await loadRuntimeSettings(mockEnv);
+  assert.equal(reloaded.domain, 'custom.example.org');
+  assert.equal(reloaded.preferredIPs, '203.0.113.10:443#cn');
+  assert.equal(reloaded.proxyIP, '203.0.113.20:443');
+  assert.equal(reloaded.nat64, 'true');
+  assert.equal(reloaded.enableFragment, true);
+  assert.equal(reloaded.includeNoTls, true);
+});
+

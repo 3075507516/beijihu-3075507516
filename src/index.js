@@ -1,7 +1,7 @@
 // Entry point / HTTP router for both Cloudflare Workers and Pages.
 // - WebSocket upgrade  -> Resilient VLESS proxy core with per-region landing IP routing
 // - HTTP routes        -> login page, admin panel, >=10-node multi-region subscriptions, IP check & JSON APIs
-import { vlessOverWSHandler, isValidUUID, probeRegionEgress, maskUpstreamProxy } from './vless.js';
+import { vlessOverWSHandler, isValidUUID, probeRegionEgress, runConnectionDiagnostics, maskUpstreamProxy } from './vless.js';
 import {
   normalizeWsPath,
   buildNodes,
@@ -25,7 +25,14 @@ import {
   recordLoginFailure,
   clearLoginFailures,
 } from './auth.js';
-import { loadRegionExits, saveRegionExits, summarizeRegions, normalizeRegionCode } from './regions.js';
+import {
+  loadRegionExits,
+  saveRegionExits,
+  summarizeRegions,
+  normalizeRegionCode,
+  loadRuntimeSettings,
+  saveRuntimeSettings,
+} from './regions.js';
 import { loginPage, panelPage } from './html.js';
 import { generateWarpNode, WARP_ENDPOINTS } from './warp.js';
 import { camouflage } from './camouflage.js';
@@ -63,12 +70,13 @@ async function handleFetch(request, env) {
   if (!userID) return new Response('配置错误：请在部署平台设置 UUID（标准 UUIDv4）和 PASSWORD。', { status: 503 });
   if (!env.PASSWORD && !env.DB && !env.KV) return new Response('配置错误：请在部署平台设置 PASSWORD。', { status: 503 });
 
-  const proxyIP = env.PROXYIP || '';
+  const runtimeSettings = await loadRuntimeSettings(env);
+  const proxyIP = runtimeSettings.proxyIP || '';
   const upstreamProxy = env.SOCKS5 || env.UPSTREAM_PROXY || '';
   const socks5Relay = env.SOCKS5_RELAY === 'true' || env.SOCKS5_RELAY === '1';
   const landingFirst = env.LANDING_FIRST === 'true' || env.LANDING_FIRST === '1';
   const strictRegion = env.STRICT_REGION === 'true' || env.STRICT_REGION === '1';
-  const nat64 = env.NAT64 || '';
+  const nat64 = runtimeSettings.nat64 || '';
   const dohUrl = env.DOH_URL || '';
   const rawWsPath = env.WS_PATH || '';
   const wsPath = rawWsPath ? (rawWsPath.startsWith('/') ? rawWsPath : `/${rawWsPath}`) : '';
@@ -86,7 +94,7 @@ async function handleFetch(request, env) {
       reqHost = url.hostname;
     }
   }
-  const host = env.DOMAIN || reqHost;
+  const host = runtimeSettings.domain || reqHost;
   const path = url.pathname;
 
   // 1) WebSocket upgrade — VLESS proxy core.
@@ -128,12 +136,14 @@ async function handleFetch(request, env) {
         uuid: subUuid,
         host,
         password: env.TUIC_PASSWORD || subUuid,
-        preferred: env.PREFERRED_IPS,
+        preferred: runtimeSettings.preferredIPs,
         wsPath: wsPath ? normalizeWsPath(wsPath) : '',
         count,
         region: regionFilter,
         regionExits,
         strictRegion: subStrict,
+        enableFragment: runtimeSettings.enableFragment,
+        includeNoTls: runtimeSettings.includeNoTls,
         upstreamProxy,
         socksHost: url.searchParams.get('socksHost') || '127.0.0.1',
         socksPort: url.searchParams.get('socksPort') || '1080',
@@ -156,6 +166,7 @@ async function handleFetch(request, env) {
   const ctx = {
     userID,
     host,
+    reqHost,
     wsPath,
     proxyIP,
     upstreamProxy,
@@ -166,6 +177,7 @@ async function handleFetch(request, env) {
     dohUrl,
     hideSub,
     adminBase,
+    runtimeSettings,
   };
 
   // 3) Admin area (login page, panel, APIs). When ADMIN_PATH is set, everything
@@ -186,7 +198,21 @@ async function handleFetch(request, env) {
  * Handle admin routes. `route` is the path relative to the admin base.
  */
 async function handleAdmin(request, env, url, route, base, ctx) {
-  const { userID, host, wsPath, proxyIP, upstreamProxy, socks5Relay, landingFirst, strictRegion, nat64, dohUrl, hideSub } = ctx;
+  const {
+    userID,
+    host,
+    reqHost,
+    wsPath,
+    proxyIP,
+    upstreamProxy,
+    socks5Relay,
+    landingFirst,
+    strictRegion,
+    nat64,
+    dohUrl,
+    hideSub,
+    runtimeSettings,
+  } = ctx;
 
   if (route === '/login' && request.method === 'POST') {
     const clientIp = getClientIp(request);
@@ -229,12 +255,14 @@ async function handleAdmin(request, env, url, route, base, ctx) {
         uuid,
         host,
         password: env.TUIC_PASSWORD || uuid,
-        preferred: env.PREFERRED_IPS,
+        preferred: runtimeSettings.preferredIPs,
         wsPath: wsPath ? normalizeWsPath(wsPath) : '',
         count,
         region: regionFilter,
         regionExits,
         strictRegion,
+        enableFragment: runtimeSettings.enableFragment,
+        includeNoTls: runtimeSettings.includeNoTls,
         upstreamProxy,
         socksHost: url.searchParams.get('socksHost') || '127.0.0.1',
         socksPort: url.searchParams.get('socksPort') || '1080',
@@ -245,6 +273,8 @@ async function handleAdmin(request, env, url, route, base, ctx) {
       const nodesData = buildNodes(cfg);
       return json({
         ...nodesData,
+        host,
+        runtimeSettings,
         regions: summarizeRegions(regionExits),
         singbox: buildSingboxOutbounds(cfg),
         localProxyConfig: buildSingboxLocalProxyConfig(cfg),
@@ -252,6 +282,33 @@ async function handleAdmin(request, env, url, route, base, ctx) {
         socksClash: buildClashSocksProxies(cfg),
         clash: buildClashMetaProxies(cfg),
       });
+    }
+
+    if (route === '/api/settings') {
+      if (request.method === 'POST') {
+        const body = await request.json().catch(() => ({}));
+        const saved = await saveRuntimeSettings(env, body || {});
+        return json({ ok: true, backend: saved.backend, settings: saved.settings });
+      }
+      return json({ ok: true, settings: runtimeSettings });
+    }
+
+    if (route === '/api/diag') {
+      let testProxyIP = url.searchParams.get('testProxyIP') || '';
+      if (request.method === 'POST') {
+        const body = await request.json().catch(() => ({}));
+        if (body && typeof body.testProxyIP === 'string') testProxyIP = body.testProxyIP.trim();
+      }
+      const diag = await runConnectionDiagnostics({
+        proxyIP,
+        upstreamProxy,
+        socks5Relay,
+        nat64,
+        landingFirst,
+        dohUrl,
+        testProxyIP,
+      });
+      return json(diag);
     }
 
     if (route === '/api/regions') {
@@ -325,10 +382,12 @@ async function handleAdmin(request, env, url, route, base, ctx) {
         panelPage({
           uuid: userID,
           host,
+          reqHost,
           wsPath,
           passwordBackend: passwordBackendLabel(env),
           base,
           subPrefix: hideSub && base ? base : '',
+          runtimeSettings,
           antiDetection: {
             adminPathSet: Boolean(base),
             wsPathSet: Boolean(wsPath),

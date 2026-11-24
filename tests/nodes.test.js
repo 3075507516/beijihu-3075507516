@@ -196,3 +196,28 @@ test('preferred endpoints support custom ports and non-TLS HTTP ports', () => {
   assert.equal(singbox[0].server_port, 80);
   assert.equal(singbox[0].tls, undefined);
 });
+
+test('enableFragment emits tlshello fragment with fp=chrome and includeNoTls appends port 80 fallback nodes', () => {
+  const result = buildNodes({
+    uuid: UUID,
+    host: 'custom.example.com',
+    preferred: '203.0.113.10#hk-clean',
+    enableFragment: true,
+    includeNoTls: true,
+    count: 10,
+  });
+  // First 10 are primary TLS nodes with fragment + fp=chrome
+  assert.equal(result.items.length, 20);
+  const tlsNode = result.items[0];
+  assert.equal(tlsNode.port, 443);
+  assert.match(tlsNode.link, /fp=chrome/);
+  assert.match(tlsNode.link, /fragment=10-20%2C10-20%2Ctlshello/);
+  assert.match(tlsNode.link, /sni=custom\.example\.com/);
+
+  // Appended non-TLS fallback nodes on port 80 preserve host header & address
+  const noTlsNode = result.items[10];
+  assert.equal(noTlsNode.port, 80);
+  assert.equal(noTlsNode.address, '203.0.113.10');
+  assert.match(noTlsNode.link, /security=none/);
+  assert.match(noTlsNode.link, /host=custom\.example\.com/);
+});

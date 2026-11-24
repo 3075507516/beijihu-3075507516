@@ -107,15 +107,43 @@ npm run deploy
 
 > 若未配置 `UUID` 或 `PASSWORD`，访问站点会收到 HTTP `503 配置错误`。
 
-### 3. 绑定自定义域名（强烈建议）
+### 3. 是否需要配置自定义域名？（重要说明）
 
-为了稳定性与抗封锁，建议不要长期直接使用默认的 `*.workers.dev`：
-1. 在 Cloudflare 托管自己的域名，进入 Worker 的 **Settings → Domains & Routes → Add** 绑定子域名（如 `edge.yourdomain.com`）。
-2. 在环境变量中添加普通变量 `DOMAIN=edge.yourdomain.com`（不填则自动使用当前访问域名）。
+**结论：海外环境直连可选；中国大陆使用强烈建议（几乎必须）配置自定义域名。**
+
+1. **为什么 `*.workers.dev` 和 `*.pages.dev` 在中国大陆不可靠？**
+   - Cloudflare 分配的默认域名 `*.workers.dev`、`*.pages.dev` 在中国大陆长期存在 DNS 污染与 TLS SNI 阻断，直接连接大概率出现 `-1ms`、超时或“有延迟无网速（无真连接）”。
+2. **自定义域名的双重作用**：
+   - 将自己托管在 Cloudflare 的域名（如 `edge.yourdomain.com`）绑定到 Worker（**Workers & Pages → Settings → Domains & Routes → Add**）并在环境变量或面板「🇨🇳 大陆可用与真连接」填写 `DOMAIN=edge.yourdomain.com` 后，既可以绕过 `workers.dev` 默认封锁，也能作为配合 `PREFERRED_IPS`（优选 Cloudflare IP）使用的真实 TLS SNI 与 HTTP `Host` 请求头。
+3. **没有独立域名时的临时替代方案**：
+   - 若暂时没有自定义域名，但手头有已绑定 Workers 的第三方/自有域名或可访问入口，可仅在节点接入上配合 **优选 IP (`PREFERRED_IPS`) + TLS Fragment 分片 (`ENABLE_FRAGMENT`)** 或 **80 端口明文 WS 回退 (`INCLUDE_NOTLS`)** 测试；但要获得长期稳定的中国大陆可用性，**仍强烈建议绑定一个独立域名**。
 
 ---
 
-## 四、SOCKS5 节点生成与使用说明
+## 四、重点：解决“节点没有真连接”与实现中国大陆可用
+
+很多用户导入订阅后能看到 Ping 延迟，但点击「真连接测试 (HTTP 204)」失败或显示 `-1ms` / `无法打开网页`。本版本从协议内核到面板诊断全面解决了这一问题，打开控制台 **「🇨🇳 大陆可用与真连接」** 页签按以下 3 步排查即可：
+
+### 第一步：区分“本地连不上 Cloudflare”还是“Worker 出站不通”
+
+点击面板中的 **「⚡ 开始 2 阶段真连接诊断」**：
+1. **阶段 1（`www.gstatic.com/generate_204`）失败**：
+   - 说明 Worker 侧直连出现问题（极少数网络限制），或在客户端侧根本没连上 Worker 入口（DNS 污染 / `workers.dev` 被墙 / 客户端 TLS SNI 被阻断）。
+   - **解决办法**：配置自定义域名 `DOMAIN`、填入适合本地运营商的 `PREFERRED_IPS`（优选 IP），并勾选开启 **TLS Fragment 分片 (`10-20,10-20,tlshello`)**。若部分严苛网络仍阻断 443 TLS 握手，可临时开启 **80 端口明文 WS 备用节点 (`INCLUDE_NOTLS`)**。
+2. **阶段 1 通过，但阶段 2（`cp.cloudflare.com/generate_204`）失败**：
+   - **这是 Cloudflare Workers 节点“没有真连接”最常见的原因！**
+   - Cloudflare Workers 默认禁止通过直连 Socket 访问同属 Cloudflare CDN 的网站（如 `cp.cloudflare.com`、ChatGPT、各类套 CF 的网站及部分真连接测速接口），导致连接建立后直接被切断并返回 0 字节。
+   - **解决办法**：在 **「🇨🇳 大陆可用与真连接」** 页中填入有效的 **`PROXYIP`（支持 `ip:port` 多个逗号分隔）** 或开启 **`NAT64=true`**，先点击 **「🧪 验证该 PROXYIP」** 确认返回 HTTP 204 成功，再保存并开启重试即可解决！
+
+### 第二步：核对客户端（v2rayN / Clash / Shadowrocket / Nekobox）常见配置坑
+
+- **真连接原理修复**：本版已在 VLESS 内核层修复了 **多条 UDP DNS 查询重复发送 VLESS 响应头导致 DNS 断流** 与 **客户端分帧发送首包时的 `WritableStream` 锁竞争冲突**，确保 v2rayN / Mihomo / sing-box 的 HTTP 204 真连接测速与浏览器 DNS 解析不再中途卡死。
+- **v2rayN / Nekoray 用户提示**：如果开启了 **TLS Fragment**，请确认客户端核心使用 **Xray-core 1.8.1+** 或 **sing-box 1.9+**（旧版 v2ray-core 不识别 `fragment` 参数会导致导入报错或无法建连，此时在面板关闭 TLS Fragment 即可）。
+- **本机系统时间**：TLS 握手要求本机系统时间与标准 UTC 时间误差不超过 90 秒，请开启系统自动对时。
+
+---
+
+## 五、SOCKS5 节点生成与使用说明
 
 Cloudflare Workers 边缘网络只接受 HTTP/HTTPS/WebSocket 入站请求，不能直接把 Worker 的公网 443 端口当作原始 TCP SOCKS5 端口来连。为确保生成的每一个 SOCKS5 节点**真实可用、不造假**，本面板提供两种真实模式：
 
@@ -139,7 +167,7 @@ Cloudflare Workers 边缘网络只接受 HTTP/HTTPS/WebSocket 入站请求，不
 
 ---
 
-## 五、多国落地 IP、解决 IP 检测与防侦测配置
+## 六、多国落地 IP、解决 IP 检测与防侦测配置
 
 ### 1. 解决 IP 检测 / 纯净度 / DNS 泄露问题
 - Cloudflare Workers 默认直连出口属于 Cloudflare 机房 IP（AS13335），部分流媒体、银行或严格站点会拦截。
@@ -157,15 +185,17 @@ Cloudflare Workers 边缘网络只接受 HTTP/HTTPS/WebSocket 入站请求，不
 
 ---
 
-## 六、完整环境变量参考
+## 七、完整环境变量参考
 
 | 变量名 | 是否必填 | 默认值 | 用途说明 |
 |---|---|---|---|
 | **`UUID`** | **必填 (Secret)** | 无 | VLESS 鉴权 & 订阅路径验证（标准 UUIDv4），缺失返回 503 |
 | **`PASSWORD`** | **必填 (Secret)** | 无 | 管理面板登录密码（首次登录必配），缺失返回 503 |
-| `KV` (Binding) | 选填 (推荐) | 无 | KV 命名空间绑定（变量名必须为 `KV`），用于在线改密和持久化保存各国落地 IP |
-| `DOMAIN` | 选填 | 当前域名 | VLESS TLS SNI 与 Host（建议填已绑定的自有域名） |
+| `KV` (Binding) | 选填 (推荐) | 无 | KV 命名空间绑定（变量名必须为 `KV`），用于在线改密、保存各国落地 IP 与大陆连接设置 |
+| `DOMAIN` | 选填 (大陆必设) | 当前域名 | VLESS TLS SNI 与 Host（强烈建议填已绑定的自有域名） |
 | `PREFERRED_IPS` | 选填 | 空 | 经目标网络实测可用的优选接入入口，格式 `IP或域名:端口#备注`（逗号/换行分隔） |
+| `ENABLE_FRAGMENT` | 选填 | `false` | 设为 `true` 时生成的 VLESS TLS 链接自动附带 `fragment=10-20,10-20,tlshello`（抗 SNI 干扰） |
+| `INCLUDE_NOTLS` | 选填 | `false` | 设为 `true` 时在订阅中额外附带 80 端口明文 WS 备用节点 |
 | `ADMIN_PATH` | 选填 (强烈建议) | 空 | 隐藏后台路径前缀（如 `/my-admin-9x2k`），启用后根路径完全伪装 |
 | `HIDE_SUB` | 选填 | `false` | 配合 `ADMIN_PATH` 使用，设为 `true` 后订阅入口隐藏到 `${ADMIN_PATH}/sub/<UUID>` |
 | `WS_PATH` | 选填 (建议) | `/?ed=2560` | 自定义 WebSocket 校验路径 |
@@ -184,7 +214,7 @@ Cloudflare Workers 边缘网络只接受 HTTP/HTTPS/WebSocket 入站请求，不
 
 ---
 
-## 七、常用运维命令与故障排查
+## 八、常用运维命令与故障排查
 
 ```bash
 npm ci                     # 安装依赖

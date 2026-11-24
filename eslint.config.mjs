@@ -36,6 +36,7 @@ export default [
         JSON: 'readonly',
         TypeError: 'readonly',
         Error: 'readonly',
+        AbortSignal: 'readonly',
         process: 'readonly',
       },
     },
