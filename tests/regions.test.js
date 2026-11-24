@@ -2,6 +2,8 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   POPULAR_REGIONS,
+  BUILTIN_PROXYIPS,
+  DEFAULT_PROXYIP,
   normalizeRegionCode,
   parseExitProxiesEnv,
   loadRegionExits,
@@ -10,6 +12,7 @@ import {
   summarizeRegions,
   loadRuntimeSettings,
   saveRuntimeSettings,
+  sanitizeDomainInput,
 } from '../src/regions.js';
 import { camouflage } from '../src/camouflage.js';
 import {
@@ -113,6 +116,18 @@ test('timingSafeEqual and login rate limiter enforce brute-force lockout', () =>
   assert.equal(isLoginRateLimited(testIp), false);
 });
 
+test('BUILTIN_PROXYIPS exposes 10 selectable entries and loadRuntimeSettings defaults proxyIP safely', async () => {
+  assert.equal(BUILTIN_PROXYIPS.length, 10);
+  const uniqueValues = new Set(BUILTIN_PROXYIPS.map((p) => p.value));
+  assert.equal(uniqueValues.size, 10);
+
+  const defaults = await loadRuntimeSettings({});
+  assert.equal(defaults.proxyIP, DEFAULT_PROXYIP);
+
+  const disabled = await loadRuntimeSettings({ PROXYIP: 'none' });
+  assert.equal(disabled.proxyIP, '');
+});
+
 test('loadRuntimeSettings and saveRuntimeSettings merge env defaults with KV persistence', async () => {
   const kvStore = new Map();
   const mockEnv = {
@@ -151,5 +166,9 @@ test('loadRuntimeSettings and saveRuntimeSettings merge env defaults with KV per
   assert.equal(reloaded.nat64, 'true');
   assert.equal(reloaded.enableFragment, true);
   assert.equal(reloaded.includeNoTls, true);
+
+  assert.equal(sanitizeDomainInput('https://edge.example.com:8443/sub/test'), 'edge.example.com');
+  assert.equal(sanitizeDomainInput('  my.domain.org/ '), 'my.domain.org');
 });
+
 

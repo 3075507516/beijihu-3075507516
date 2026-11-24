@@ -1,0 +1,194 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import net from 'node:net';
+import http from 'node:http';
+import crypto from 'node:crypto';
+import fs from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
+import {
+  nodeConnect,
+  createDiskKv,
+  createNodeWebSocketBridge,
+  nodeRequestToWeb,
+  sendWebResponseToNode,
+} from '../src/node-runtime.js';
+import { createApp } from '../src/app.js';
+
+const UUID = 'a34b12f8-13c4-4a6b-9d32-8b7f34767c10';
+
+test('nodeConnect bridges TCP reads and writes cleanly against a live TCP server', async () => {
+  const tcpServer = net.createServer((sock) => {
+    sock.on('data', (chunk) => sock.write(chunk));
+  });
+  await new Promise((resolve) => tcpServer.listen(0, '127.0.0.1', resolve));
+  const { port } = tcpServer.address();
+
+  const client = nodeConnect({ hostname: '127.0.0.1', port });
+  try {
+    await client.opened;
+    const writer = client.writable.getWriter();
+    await writer.write(new TextEncoder().encode('ping-node-connect'));
+    const reader = client.readable.getReader();
+    const { value } = await reader.read();
+    assert.equal(new TextDecoder().decode(value), 'ping-node-connect');
+    reader.releaseLock();
+    writer.releaseLock();
+  } finally {
+    client.close();
+    await new Promise((resolve) => tcpServer.close(resolve));
+  }
+});
+
+test('createDiskKv persists values atomically across reads and restarts', async () => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'beijihu-kv-'));
+  const kvFile = path.join(dir, 'kv.json');
+  try {
+    const kv1 = createDiskKv(kvFile);
+    assert.equal(await kv1.get('missing'), null);
+    await kv1.put('domain', 'edge.example.com');
+    await kv1.put('proxyIP', 'proxyip.cmliussss.net');
+
+    const kv2 = createDiskKv(kvFile);
+    assert.equal(await kv2.get('domain'), 'edge.example.com');
+    assert.equal(await kv2.get('proxyIP'), 'proxyip.cmliussss.net');
+  } finally {
+    await fs.rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('createApp + Node HTTP/WebSocket bridge authenticates, serves nodes, and tunnels VLESS over WS', async () => {
+  const targetHttp = http.createServer((req, res) => {
+    res.writeHead(200, { 'content-type': 'text/plain' });
+    res.end('DOCKER_TARGET_OK');
+  });
+  await new Promise((resolve) => targetHttp.listen(0, '127.0.0.1', resolve));
+  const targetPort = targetHttp.address().port;
+
+  const { handleFetch } = createApp({ connect: nodeConnect, platform: 'docker' });
+  const env = { UUID, PASSWORD: 'test-docker-pass', PREFERRED_IPS: 'direct' };
+
+  const proxyServer = http.createServer(async (req, res) => {
+    const webReq = await nodeRequestToWeb(req);
+    const webRes = await handleFetch(webReq, env);
+    await sendWebResponseToNode(res, webRes);
+  });
+  proxyServer.on('upgrade', async (req, socket, head) => {
+    const host = req.headers.host || '127.0.0.1';
+    const headers = new Headers();
+    for (const [k, v] of Object.entries(req.headers)) {
+      if (v !== undefined) headers.set(k, Array.isArray(v) ? v.join(', ') : String(v));
+    }
+    const webReq = new Request(`http://${host}${req.url}`, { method: 'GET', headers });
+    const bridge = createNodeWebSocketBridge(req, socket, head);
+    const res = await handleFetch(webReq, env, bridge);
+    if (res && typeof res.status === 'number' && res.status !== 101) {
+      socket.write(`HTTP/1.1 ${res.status} Forbidden\r\nConnection: close\r\n\r\n`);
+      socket.destroy();
+    }
+  });
+
+  await new Promise((resolve) => proxyServer.listen(0, '127.0.0.1', resolve));
+  const proxyPort = proxyServer.address().port;
+
+  try {
+    // 1. Login and check /api/nodes
+    const loginRes = await fetch(`http://127.0.0.1:${proxyPort}/login`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/x-www-form-urlencoded' },
+      body: 'password=test-docker-pass',
+      redirect: 'manual',
+    });
+    assert.equal(loginRes.status, 302);
+    const cookie = loginRes.headers.get('set-cookie').split(';')[0];
+
+    const nodesRes = await fetch(`http://127.0.0.1:${proxyPort}/api/nodes`, {
+      headers: { cookie },
+    });
+    assert.equal(nodesRes.status, 200);
+    const nodesData = await nodesRes.json();
+    assert.equal(nodesData.platform, 'docker');
+    assert.equal(nodesData.shadowsocks.length, 12);
+    assert.equal(nodesData.builtinProxyIPs.length, 10);
+
+    // 2. Real VLESS WebSocket tunnel to local HTTP server
+    const idBytes = UUID.replace(/-/g, '').match(/.{2}/g).map((h) => parseInt(h, 16));
+    const hostBytes = Buffer.from('127.0.0.1');
+    const httpPayload = Buffer.from(`GET / HTTP/1.1\r\nHost: 127.0.0.1:${targetPort}\r\nConnection: close\r\n\r\n`);
+    const vlessPkt = Buffer.concat([
+      Buffer.from([0]),
+      Buffer.from(idBytes),
+      Buffer.from([0, 1, (targetPort >> 8) & 0xff, targetPort & 0xff, 2, hostBytes.length]),
+      hostBytes,
+      httpPayload,
+    ]);
+
+    const replyText = await new Promise((resolve, reject) => {
+      const sock = net.createConnection({ host: '127.0.0.1', port: proxyPort });
+      const wsKey = crypto.randomBytes(16).toString('base64');
+      let upgraded = false;
+      let buf = Buffer.alloc(0);
+      const chunks = [];
+      const timer = setTimeout(() => {
+        sock.destroy();
+        reject(new Error('WS timeout'));
+      }, 4000);
+
+      sock.on('connect', () => {
+        sock.write(
+          `GET /?ed=2560 HTTP/1.1\r\nHost: 127.0.0.1:${proxyPort}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: ${wsKey}\r\nSec-WebSocket-Version: 13\r\n\r\n`,
+        );
+      });
+      sock.on('data', (data) => {
+        buf = Buffer.concat([buf, data]);
+        if (!upgraded) {
+          const idx = buf.indexOf('\r\n\r\n');
+          if (idx === -1) return;
+          assert.match(buf.subarray(0, idx).toString('utf8'), /101 Switching Protocols/);
+          buf = buf.subarray(idx + 4);
+          upgraded = true;
+          // Send masked binary WS frame
+          const mask = crypto.randomBytes(4);
+          const hdr =
+            vlessPkt.length < 126
+              ? Buffer.from([0x82, 0x80 | vlessPkt.length])
+              : Buffer.from([0x82, 0x80 | 126, (vlessPkt.length >> 8) & 0xff, vlessPkt.length & 0xff]);
+          const masked = Buffer.from(vlessPkt);
+          for (let i = 0; i < masked.length; i++) masked[i] ^= mask[i & 3];
+          sock.write(Buffer.concat([hdr, mask, masked]));
+        }
+        while (buf.length >= 2) {
+          const opcode = buf[0] & 0x0f;
+          let len = buf[1] & 0x7f;
+          let off = 2;
+          if (len === 126) {
+            if (buf.length < 4) break;
+            len = buf.readUInt16BE(2);
+            off = 4;
+          }
+          if (buf.length < off + len) break;
+          const payload = buf.subarray(off, off + len);
+          buf = buf.subarray(off + len);
+          if (opcode === 0x2) {
+            chunks.push(payload);
+            const all = Buffer.concat(chunks);
+            if (all.toString('utf8').includes('DOCKER_TARGET_OK')) {
+              clearTimeout(timer);
+              sock.destroy();
+              resolve(all.subarray(2).toString('utf8'));
+              return;
+            }
+          }
+        }
+      });
+      sock.on('error', (e) => {
+        clearTimeout(timer);
+        reject(e);
+      });
+    });
+    assert.match(replyText, /DOCKER_TARGET_OK/);
+  } finally {
+    await new Promise((resolve) => proxyServer.close(resolve));
+    await new Promise((resolve) => targetHttp.close(resolve));
+  }
+});

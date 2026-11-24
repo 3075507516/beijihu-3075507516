@@ -231,14 +231,43 @@ export function summarizeRegions(exitsMap = {}) {
   });
 }
 
+export const BUILTIN_PROXYIPS = [
+  { id: 'cmliu', value: 'proxyip.cmliussss.net', label: '综合主线 · cmliu', region: 'GLOBAL', note: '社区默认主线路（自动均衡）' },
+  { id: 'fxxk', value: 'proxyip.fxxk.dedyn.io', label: '经典主线 · fxxk', region: 'GLOBAL', note: 'edgetunnel 经典通用线' },
+  { id: 'us', value: 'proxyip.us.fxxk.dedyn.io', label: '🇺🇸 美国专线', region: 'US', note: '北美优化穿透节点' },
+  { id: 'sg', value: 'proxyip.sg.fxxk.dedyn.io', label: '🇸🇬 新加坡专线', region: 'SG', note: '东南亚低延迟节点' },
+  { id: 'jp', value: 'proxyip.jp.fxxk.dedyn.io', label: '🇯🇵 日本专线', region: 'JP', note: '日本东京/大阪穿透节点' },
+  { id: 'hk', value: 'proxyip.hk.fxxk.dedyn.io', label: '🇭🇰 香港专线', region: 'HK', note: '港台亚太穿透节点' },
+  { id: 'kr', value: 'proxyip.kr.fxxk.dedyn.io', label: '🇰🇷 韩国专线', region: 'KR', note: '首尔线路穿透节点' },
+  { id: 'aliyun', value: 'proxyip.aliyun.fxxk.dedyn.io', label: '☁️ 阿里云专线', region: 'CLOUD', note: '阿里云 BGP 优化穿透' },
+  { id: 'oracle', value: 'proxyip.oracle.fxxk.dedyn.io', label: '☁️ 甲骨文专线', region: 'CLOUD', note: 'Oracle Cloud 穿透节点' },
+  { id: 'do', value: 'proxyip.digitalocean.fxxk.dedyn.io', label: '☁️ DigitalOcean', region: 'CLOUD', note: 'DO 多区穿透节点' },
+];
+
+export const DEFAULT_PROXYIP = 'proxyip.cmliussss.net,proxyip.fxxk.dedyn.io';
+
 const memoryRuntimeSettings = {};
 const RUNTIME_SETTING_KEYS = ['domain', 'preferredIPs', 'proxyIP', 'nat64', 'enableFragment', 'includeNoTls'];
 
+export function sanitizeDomainInput(raw) {
+  const s = String(raw || '').trim();
+  if (!s) return '';
+  try {
+    const candidate = /^[a-z]+:\/\//i.test(s) ? s : `https://${s}`;
+    const parsed = new URL(candidate);
+    return (parsed.hostname || '').replace(/^\[|\]$/g, '').trim();
+  } catch {
+    return s.replace(/^[a-z]+:\/\//i, '').split('/')[0].split(':')[0].trim();
+  }
+}
+
 export async function loadRuntimeSettings(env = {}) {
+  const rawEnvProxy = env.PROXYIP !== undefined ? String(env.PROXYIP).trim() : '';
+  const baseProxyIP = /^(?:none|off|disable)$/i.test(rawEnvProxy) ? '' : (rawEnvProxy || DEFAULT_PROXYIP);
   const base = {
-    domain: String(env.DOMAIN || '').trim(),
+    domain: sanitizeDomainInput(env.DOMAIN || ''),
     preferredIPs: String(env.PREFERRED_IPS || '').trim(),
-    proxyIP: String(env.PROXYIP || '').trim(),
+    proxyIP: baseProxyIP,
     nat64: String(env.NAT64 || '').trim(),
     enableFragment: env.ENABLE_FRAGMENT === 'true' || env.ENABLE_FRAGMENT === '1',
     includeNoTls: env.INCLUDE_NOTLS === 'true' || env.INCLUDE_NOTLS === '1',
@@ -272,6 +301,8 @@ export async function loadRuntimeSettings(env = {}) {
       if (persisted[k] !== undefined && persisted[k] !== null) {
         if (k === 'enableFragment' || k === 'includeNoTls') {
           base[k] = Boolean(persisted[k]);
+        } else if (k === 'domain') {
+          base[k] = sanitizeDomainInput(persisted[k]);
         } else {
           base[k] = String(persisted[k]).trim();
         }
@@ -290,6 +321,8 @@ export async function saveRuntimeSettings(env = {}, updates = {}) {
     if (updates[k] === undefined) continue;
     if (k === 'enableFragment' || k === 'includeNoTls') {
       next[k] = Boolean(updates[k]);
+    } else if (k === 'domain') {
+      next[k] = sanitizeDomainInput(updates[k]);
     } else {
       next[k] = String(updates[k] ?? '').trim();
     }

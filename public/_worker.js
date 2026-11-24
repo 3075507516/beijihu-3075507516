@@ -1,18 +1,32 @@
-// src/vless.js
+// src/index.js
 import { connect } from "cloudflare:sockets";
+
+// src/vless-core.js
 var WS_READY_STATE_OPEN = 1;
-var WS_READY_STATE_CLOSING = 2;
+var DEFAULT_DIAL_TIMEOUT_MS = 5e3;
+var MAX_REPLAY_BYTES = 64 * 1024;
+var DEFAULT_NAT64_PREFIX = "2602:fc59:b0:64::";
+var DEFAULT_DOH_URLS = ["https://1.1.1.1/dns-query", "https://dns.google/dns-query"];
 function isValidUUID(uuid) {
   const re = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
   return typeof uuid === "string" && re.test(uuid);
 }
 function safeCloseWebSocket(socket) {
   try {
-    if (socket && (socket.readyState === WS_READY_STATE_OPEN || socket.readyState === WS_READY_STATE_CLOSING)) {
+    if (socket && socket.readyState === WS_READY_STATE_OPEN) {
       socket.close();
     }
   } catch {
   }
+}
+function toUint8Array(data) {
+  if (data instanceof Uint8Array) return data;
+  if (data instanceof ArrayBuffer) return new Uint8Array(data);
+  if (ArrayBuffer.isView(data)) {
+    return new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
+  }
+  if (typeof data === "string") return new TextEncoder().encode(data);
+  return new Uint8Array(0);
 }
 function stringifyUUID(arr, offset = 0) {
   const byteToHex = [];
@@ -22,34 +36,266 @@ function stringifyUUID(arr, offset = 0) {
   return (byteToHex[arr[offset + 0]] + byteToHex[arr[offset + 1]] + byteToHex[arr[offset + 2]] + byteToHex[arr[offset + 3]] + "-" + byteToHex[arr[offset + 4]] + byteToHex[arr[offset + 5]] + "-" + byteToHex[arr[offset + 6]] + byteToHex[arr[offset + 7]] + "-" + byteToHex[arr[offset + 8]] + byteToHex[arr[offset + 9]] + "-" + byteToHex[arr[offset + 10]] + byteToHex[arr[offset + 11]] + byteToHex[arr[offset + 12]] + byteToHex[arr[offset + 13]] + byteToHex[arr[offset + 14]] + byteToHex[arr[offset + 15]]).toLowerCase();
 }
 function decodeEarlyData(header) {
-  if (!header) return null;
+  if (!header || typeof header !== "string") return null;
+  const candidate = header.split(",")[0].trim();
+  if (candidate.length < 32) return null;
   try {
-    const sanitized = header.replace(/-/g, "+").replace(/_/g, "/");
-    const binary = atob(sanitized);
+    const sanitized = candidate.replace(/-/g, "+").replace(/_/g, "/");
+    const padded = sanitized.padEnd(Math.ceil(sanitized.length / 4) * 4, "=");
+    const binary = atob(padded);
+    if (binary.length < 24) return null;
     const bytes = new Uint8Array(binary.length);
     for (let i = 0; i < binary.length; i++) {
       bytes[i] = binary.charCodeAt(i);
     }
-    return bytes.buffer;
+    if (bytes[0] !== 0) return null;
+    return bytes;
   } catch {
     return null;
   }
 }
-function processVlessHeader(buffer, expectedUUID) {
-  if (!buffer || buffer.byteLength < 24) {
-    return { hasError: true, message: "VLESS buffer too short" };
+function parseProxyList(raw) {
+  if (!raw) return [];
+  const entries = Array.isArray(raw) ? raw : String(raw).split(/[\n,;]+/);
+  const seen = /* @__PURE__ */ new Set();
+  const out = [];
+  for (const item of entries) {
+    const trimmed = String(item || "").trim();
+    if (!trimmed) continue;
+    let host = trimmed;
+    let port = null;
+    if (trimmed.startsWith("[")) {
+      const endBracket = trimmed.indexOf("]");
+      if (endBracket === -1) continue;
+      host = trimmed.slice(1, endBracket).trim();
+      const rest = trimmed.slice(endBracket + 1).trim();
+      if (rest.startsWith(":")) {
+        const parsedPort = Number(rest.slice(1));
+        if (Number.isInteger(parsedPort) && parsedPort >= 1 && parsedPort <= 65535) {
+          port = parsedPort;
+        }
+      }
+    } else {
+      const firstColon = trimmed.indexOf(":");
+      const lastColon = trimmed.lastIndexOf(":");
+      if (firstColon !== -1 && firstColon === lastColon) {
+        const maybeHost = trimmed.slice(0, firstColon).trim();
+        const maybePort = Number(trimmed.slice(firstColon + 1).trim());
+        if (maybeHost && Number.isInteger(maybePort) && maybePort >= 1 && maybePort <= 65535) {
+          host = maybeHost;
+          port = maybePort;
+        }
+      }
+    }
+    if (!host) continue;
+    const key = `${host.toLowerCase()}:${port ?? ""}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push({ host, port });
   }
-  const view = new DataView(buffer);
-  const version = new Uint8Array(buffer.slice(0, 1));
-  const rawUUIDBytes = new Uint8Array(buffer.slice(1, 17));
-  const clientUUID = stringifyUUID(rawUUIDBytes);
+  return out;
+}
+function parseUpstreamProxy(raw) {
+  if (!raw || typeof raw !== "string") return null;
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  const hasScheme = /^[a-z0-9+.-]+:\/\//i.test(trimmed);
+  const normalized = hasScheme ? trimmed : `socks5://${trimmed}`;
+  try {
+    const parsed = new URL(normalized);
+    const scheme = parsed.protocol.replace(":", "").toLowerCase();
+    const type = scheme === "http" || scheme === "https" ? "http" : "socks5";
+    const host = parsed.hostname.replace(/^\[|\]$/g, "");
+    const defaultPort = type === "http" ? 8080 : 1080;
+    const port = parsed.port ? Number(parsed.port) : defaultPort;
+    if (!host || !Number.isInteger(port) || port < 1 || port > 65535) return null;
+    return {
+      type,
+      host,
+      port,
+      username: parsed.username ? decodeURIComponent(parsed.username) : "",
+      password: parsed.password ? decodeURIComponent(parsed.password) : ""
+    };
+  } catch {
+    return null;
+  }
+}
+function maskUpstreamProxy(raw) {
+  const parsed = parseUpstreamProxy(raw);
+  if (!parsed) return "";
+  const hostPart = parsed.host.includes(":") ? `[${parsed.host}]` : parsed.host;
+  return `${parsed.type}://${parsed.username ? "***@" : ""}${hostPart}:${parsed.port}`;
+}
+function normalizeNat64Prefix(raw) {
+  if (!raw) return "";
+  const s = String(raw).trim();
+  if (!s || s === "false" || s === "0" || s === "off") return "";
+  if (s === "true" || s === "1" || s === "on") return DEFAULT_NAT64_PREFIX;
+  if (s.includes(":")) return s.endsWith(":") ? s : `${s}:`;
+  return "";
+}
+function ipv4ToNat64(ipv4, prefix = DEFAULT_NAT64_PREFIX) {
+  const parts = String(ipv4).trim().split(".");
+  if (parts.length !== 4) return "";
+  const nums = parts.map((n) => Number(n));
+  if (nums.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) return "";
+  const high = (nums[0] << 8 | nums[1]).toString(16);
+  const low = (nums[2] << 8 | nums[3]).toString(16);
+  const base = prefix.endsWith("::") ? prefix : prefix.replace(/:+$/, "") + "::";
+  return `${base}${high}:${low}`;
+}
+var SHA224_K = new Uint32Array([
+  1116352408,
+  1899447441,
+  3049323471,
+  3921009573,
+  961987163,
+  1508970993,
+  2453635748,
+  2870763221,
+  3624381080,
+  310598401,
+  607225278,
+  1426881987,
+  1925078388,
+  2162078206,
+  2614888103,
+  3248222580,
+  3835390401,
+  4022224774,
+  264347078,
+  604807628,
+  770255983,
+  1249150122,
+  1555081692,
+  1996064986,
+  2554220882,
+  2821834349,
+  2952996808,
+  3210313671,
+  3336571891,
+  3584528711,
+  113926993,
+  338241895,
+  666307205,
+  773529912,
+  1294757372,
+  1396182291,
+  1695183700,
+  1986661051,
+  2177026350,
+  2456956037,
+  2730485921,
+  2820302411,
+  3259730800,
+  3345764771,
+  3516065817,
+  3600352804,
+  4094571909,
+  275423344,
+  430227734,
+  506948616,
+  659060556,
+  883997877,
+  958139571,
+  1322822218,
+  1537002063,
+  1747873779,
+  1955562222,
+  2024104815,
+  2227730452,
+  2361852424,
+  2428436474,
+  2756734187,
+  3204031479,
+  3329325298
+]);
+function sha224Hex(input) {
+  const bytes = new TextEncoder().encode(String(input ?? ""));
+  const bitLen = bytes.length * 8;
+  const paddedLen = Math.ceil((bytes.length + 9) / 64) * 64;
+  const padded = new Uint8Array(paddedLen);
+  padded.set(bytes, 0);
+  padded[bytes.length] = 128;
+  const view = new DataView(padded.buffer);
+  view.setUint32(paddedLen - 8, Math.floor(bitLen / 4294967296), false);
+  view.setUint32(paddedLen - 4, bitLen >>> 0, false);
+  const H = new Uint32Array([
+    3238371032,
+    914150663,
+    812702999,
+    4144912697,
+    4290775857,
+    1750603025,
+    1694076839,
+    3204075428
+  ]);
+  const W = new Uint32Array(64);
+  const rotr = (x, n) => x >>> n | x << 32 - n;
+  for (let offset = 0; offset < paddedLen; offset += 64) {
+    for (let i = 0; i < 16; i++) {
+      W[i] = view.getUint32(offset + i * 4, false);
+    }
+    for (let i = 16; i < 64; i++) {
+      const s0 = rotr(W[i - 15], 7) ^ rotr(W[i - 15], 18) ^ W[i - 15] >>> 3;
+      const s1 = rotr(W[i - 2], 17) ^ rotr(W[i - 2], 19) ^ W[i - 2] >>> 10;
+      W[i] = W[i - 16] + s0 + W[i - 7] + s1 >>> 0;
+    }
+    let [a, b, c, d, e, f, g, h] = H;
+    for (let i = 0; i < 64; i++) {
+      const S1 = rotr(e, 6) ^ rotr(e, 11) ^ rotr(e, 25);
+      const ch = e & f ^ ~e & g;
+      const temp1 = h + S1 + ch + SHA224_K[i] + W[i] >>> 0;
+      const S0 = rotr(a, 2) ^ rotr(a, 13) ^ rotr(a, 22);
+      const maj = a & b ^ a & c ^ b & c;
+      const temp2 = S0 + maj >>> 0;
+      h = g;
+      g = f;
+      f = e;
+      e = d + temp1 >>> 0;
+      d = c;
+      c = b;
+      b = a;
+      a = temp1 + temp2 >>> 0;
+    }
+    H[0] = H[0] + a >>> 0;
+    H[1] = H[1] + b >>> 0;
+    H[2] = H[2] + c >>> 0;
+    H[3] = H[3] + d >>> 0;
+    H[4] = H[4] + e >>> 0;
+    H[5] = H[5] + f >>> 0;
+    H[6] = H[6] + g >>> 0;
+    H[7] = H[7] + h >>> 0;
+  }
+  let hex = "";
+  for (let i = 0; i < 7; i++) {
+    hex += H[i].toString(16).padStart(8, "0");
+  }
+  return hex;
+}
+function constantTimeStringEqual(a, b) {
+  if (typeof a !== "string" || typeof b !== "string" || a.length !== b.length) return false;
+  let diff = 0;
+  for (let i = 0; i < a.length; i++) {
+    diff |= a.charCodeAt(i) ^ b.charCodeAt(i);
+  }
+  return diff === 0;
+}
+function processVlessHeader(input, expectedUUID) {
+  const bytes = toUint8Array(input);
+  if (bytes.byteLength < 24) {
+    return { hasError: true, needMore: true, message: "VLESS buffer too short" };
+  }
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const version = bytes.slice(0, 1);
+  const clientUUID = stringifyUUID(bytes, 1);
   if (expectedUUID && clientUUID !== expectedUUID.toLowerCase()) {
     return { hasError: true, message: `Invalid UUID: ${clientUUID}` };
   }
   const addonsLen = view.getUint8(17);
   let cursor = 18 + addonsLen;
-  if (buffer.byteLength < cursor + 4) {
-    return { hasError: true, message: "Incomplete VLESS header" };
+  if (bytes.byteLength < cursor + 4) {
+    return { hasError: true, needMore: true, message: "Incomplete VLESS header" };
   }
   const command = view.getUint8(cursor);
   cursor += 1;
@@ -63,18 +309,18 @@ function processVlessHeader(buffer, expectedUUID) {
   cursor += 1;
   let remoteAddress = "";
   if (addressType === 1) {
-    if (buffer.byteLength < cursor + 4) return { hasError: true, message: "Malformed IPv4" };
-    remoteAddress = new Uint8Array(buffer.slice(cursor, cursor + 4)).join(".");
+    if (bytes.byteLength < cursor + 4) return { hasError: true, needMore: true, message: "Malformed IPv4" };
+    remoteAddress = Array.from(bytes.subarray(cursor, cursor + 4)).join(".");
     cursor += 4;
   } else if (addressType === 2) {
-    if (buffer.byteLength < cursor + 1) return { hasError: true, message: "Malformed domain" };
+    if (bytes.byteLength < cursor + 1) return { hasError: true, needMore: true, message: "Malformed domain" };
     const domainLen = view.getUint8(cursor);
     cursor += 1;
-    if (buffer.byteLength < cursor + domainLen) return { hasError: true, message: "Domain truncated" };
-    remoteAddress = new TextDecoder().decode(buffer.slice(cursor, cursor + domainLen));
+    if (bytes.byteLength < cursor + domainLen) return { hasError: true, needMore: true, message: "Domain truncated" };
+    remoteAddress = new TextDecoder().decode(bytes.subarray(cursor, cursor + domainLen));
     cursor += domainLen;
   } else if (addressType === 3) {
-    if (buffer.byteLength < cursor + 16) return { hasError: true, message: "Malformed IPv6" };
+    if (bytes.byteLength < cursor + 16) return { hasError: true, needMore: true, message: "Malformed IPv6" };
     const parts = [];
     for (let i = 0; i < 8; i++) {
       parts.push(view.getUint16(cursor + i * 2).toString(16));
@@ -86,6 +332,7 @@ function processVlessHeader(buffer, expectedUUID) {
   }
   return {
     hasError: false,
+    protocol: "vless",
     version,
     isUDP,
     remoteAddress,
@@ -93,204 +340,1098 @@ function processVlessHeader(buffer, expectedUUID) {
     payloadIndex: cursor
   };
 }
-async function vlessOverWSHandler(request, expectedUUID, proxyIP) {
-  const [client, server] = Object.values(new WebSocketPair());
-  server.accept();
-  const earlyDataHeader = request.headers.get("sec-websocket-protocol") || "";
-  const earlyData = decodeEarlyData(earlyDataHeader);
-  let remoteSocket = null;
-  let isDnsQuery = false;
-  let headerParsed = false;
+function processTrojanHeader(input, expectedHashes = []) {
+  const bytes = toUint8Array(input);
+  if (bytes.byteLength < 58) {
+    return { hasError: true, needMore: true, message: "Trojan buffer too short" };
+  }
+  const hashStr = new TextDecoder().decode(bytes.subarray(0, 56));
+  if (!/^[0-9a-f]{56}$/i.test(hashStr)) {
+    return { hasError: true, message: "Invalid Trojan hash format" };
+  }
+  if (bytes[56] !== 13 || bytes[57] !== 10) {
+    return { hasError: true, message: "Missing CRLF after Trojan hash" };
+  }
+  const normalizedHash = hashStr.toLowerCase();
+  const candidates = Array.isArray(expectedHashes) ? expectedHashes : [expectedHashes];
+  if (candidates.length && !candidates.some((h) => constantTimeStringEqual(normalizedHash, String(h || "").toLowerCase()))) {
+    return { hasError: true, message: "Invalid Trojan password hash" };
+  }
+  if (bytes.byteLength < 62) {
+    return { hasError: true, needMore: true, message: "Incomplete Trojan request" };
+  }
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  let cursor = 58;
+  const command = view.getUint8(cursor++);
+  if (command !== 1 && command !== 3) {
+    return { hasError: true, message: `Unsupported Trojan command: ${command}` };
+  }
+  const isUDP = command === 3;
+  const atyp = view.getUint8(cursor++);
   let remoteAddress = "";
-  let remotePort = 443;
-  let vlessVersion = new Uint8Array([0, 0]);
-  const inboundStream = new ReadableStream({
-    start(controller) {
-      if (earlyData) {
-        controller.enqueue(earlyData);
-      }
-      server.addEventListener("message", (event) => {
-        controller.enqueue(event.data);
-      });
-      server.addEventListener("close", () => {
-        safeCloseWebSocket(server);
-        controller.close();
-      });
-      server.addEventListener("error", (err) => {
-        console.error("Server WS Error:", err);
-        controller.error(err);
-      });
-    },
-    cancel() {
-      safeCloseWebSocket(server);
-      if (remoteSocket) {
-        try {
-          remoteSocket.close();
-        } catch {
-        }
-      }
+  if (atyp === 1) {
+    if (bytes.byteLength < cursor + 4) return { hasError: true, needMore: true, message: "Trojan IPv4 truncated" };
+    remoteAddress = Array.from(bytes.subarray(cursor, cursor + 4)).join(".");
+    cursor += 4;
+  } else if (atyp === 3) {
+    if (bytes.byteLength < cursor + 1) return { hasError: true, needMore: true, message: "Trojan domain len missing" };
+    const domainLen = view.getUint8(cursor++);
+    if (bytes.byteLength < cursor + domainLen) return { hasError: true, needMore: true, message: "Trojan domain truncated" };
+    remoteAddress = new TextDecoder().decode(bytes.subarray(cursor, cursor + domainLen));
+    cursor += domainLen;
+  } else if (atyp === 4) {
+    if (bytes.byteLength < cursor + 16) return { hasError: true, needMore: true, message: "Trojan IPv6 truncated" };
+    const parts = [];
+    for (let i = 0; i < 8; i++) {
+      parts.push(view.getUint16(cursor + i * 2).toString(16));
     }
-  });
-  (async () => {
-    try {
-      const reader = inboundStream.getReader();
-      while (true) {
-        const { value, done } = await reader.read();
-        if (done) break;
-        if (!value) continue;
-        if (!headerParsed) {
-          const parsed = processVlessHeader(value, expectedUUID);
-          if (parsed.hasError) {
-            console.error("VLESS Header Error:", parsed.message);
-            safeCloseWebSocket(server);
-            return;
-          }
-          headerParsed = true;
-          vlessVersion = parsed.version;
-          remoteAddress = parsed.remoteAddress;
-          remotePort = parsed.remotePort;
-          const initialPayload = value.slice(parsed.payloadIndex);
-          if (parsed.isUDP) {
-            if (remotePort === 53) {
-              isDnsQuery = true;
-              handleUdpDns(server, initialPayload, vlessVersion);
-            } else {
-              console.warn(`Non-DNS UDP requested: ${remoteAddress}:${remotePort}`);
-              safeCloseWebSocket(server);
-              return;
-            }
-            continue;
-          }
-          const success = await establishTcpProxy(
-            server,
-            remoteAddress,
-            remotePort,
-            initialPayload,
-            vlessVersion,
-            proxyIP,
-            (sock) => {
-              remoteSocket = sock;
-            }
-          );
-          if (!success) {
-            safeCloseWebSocket(server);
-            return;
-          }
-        } else {
-          if (isDnsQuery) {
-            handleUdpDns(server, value, vlessVersion);
-          } else if (remoteSocket && remoteSocket.writable) {
-            const writer = remoteSocket.writable.getWriter();
-            await writer.write(value);
-            writer.releaseLock();
-          }
-        }
-      }
-    } catch (err) {
-      console.error("Proxy loop exception:", err);
-    } finally {
-      safeCloseWebSocket(server);
-      if (remoteSocket) {
-        try {
-          remoteSocket.close();
-        } catch {
-        }
-      }
-    }
-  })();
-  const responseHeaders = new Headers();
-  if (earlyDataHeader) {
-    responseHeaders.set("Sec-WebSocket-Protocol", earlyDataHeader);
+    remoteAddress = parts.join(":");
+    cursor += 16;
+  } else {
+    return { hasError: true, message: `Invalid Trojan address type: ${atyp}` };
   }
-  return new Response(null, {
-    status: 101,
-    webSocket: client,
-    headers: responseHeaders
-  });
+  if (bytes.byteLength < cursor + 4) {
+    return { hasError: true, needMore: true, message: "Trojan port/CRLF truncated" };
+  }
+  const remotePort = view.getUint16(cursor);
+  cursor += 2;
+  if (bytes[cursor] !== 13 || bytes[cursor + 1] !== 10) {
+    return { hasError: true, message: "Missing trailing CRLF in Trojan header" };
+  }
+  cursor += 2;
+  return {
+    hasError: false,
+    protocol: "trojan",
+    version: new Uint8Array([0]),
+    isUDP,
+    remoteAddress,
+    remotePort,
+    payloadIndex: cursor
+  };
 }
-async function establishTcpProxy(server, targetHost, targetPort, initialPayload, version, proxyIP, onSocket) {
-  async function dial(hostname, port) {
-    const socket2 = connect({ hostname, port });
-    await socket2.opened;
-    return socket2;
-  }
-  let socket = null;
-  try {
-    socket = await dial(targetHost, targetPort);
-  } catch (directErr) {
-    console.warn(`Direct connection failed to ${targetHost}:${targetPort}, checking ProxyIP...`, directErr);
-    if (proxyIP) {
-      try {
-        socket = await dial(proxyIP, targetPort);
-      } catch (proxyErr) {
-        console.error(`ProxyIP fallback failed to ${proxyIP}:${targetPort}:`, proxyErr);
-        return false;
-      }
-    } else {
-      return false;
-    }
-  }
-  onSocket(socket);
-  if (initialPayload && initialPayload.byteLength > 0) {
-    const writer = socket.writable.getWriter();
-    await writer.write(initialPayload);
-    writer.releaseLock();
-  }
-  pipeSocketToWs(socket, server, version);
-  return true;
+var MD5_S = new Uint8Array([
+  7,
+  12,
+  17,
+  22,
+  7,
+  12,
+  17,
+  22,
+  7,
+  12,
+  17,
+  22,
+  7,
+  12,
+  17,
+  22,
+  5,
+  9,
+  14,
+  20,
+  5,
+  9,
+  14,
+  20,
+  5,
+  9,
+  14,
+  20,
+  5,
+  9,
+  14,
+  20,
+  4,
+  11,
+  16,
+  23,
+  4,
+  11,
+  16,
+  23,
+  4,
+  11,
+  16,
+  23,
+  4,
+  11,
+  16,
+  23,
+  6,
+  10,
+  15,
+  21,
+  6,
+  10,
+  15,
+  21,
+  6,
+  10,
+  15,
+  21,
+  6,
+  10,
+  15,
+  21
+]);
+var MD5_K = new Uint32Array(64);
+for (let i = 0; i < 64; i++) {
+  MD5_K[i] = Math.floor(Math.abs(Math.sin(i + 1)) * 4294967296) >>> 0;
 }
-async function pipeSocketToWs(socket, server, version) {
-  let isFirstPacket = true;
-  const vlessResponseHeader = new Uint8Array([version[0] || 0, 0]);
-  try {
-    const reader = socket.readable.getReader();
-    while (true) {
-      const { value, done } = await reader.read();
-      if (done) break;
-      if (server.readyState !== WS_READY_STATE_OPEN) break;
-      if (isFirstPacket) {
-        isFirstPacket = false;
-        const combined = new Uint8Array(vlessResponseHeader.length + value.byteLength);
-        combined.set(vlessResponseHeader, 0);
-        combined.set(new Uint8Array(value), vlessResponseHeader.length);
-        server.send(combined.buffer);
+function md5Bytes(input) {
+  const bytes = toUint8Array(input);
+  const bitLen = bytes.length * 8;
+  const paddedLen = Math.ceil((bytes.length + 9) / 64) * 64;
+  const padded = new Uint8Array(paddedLen);
+  padded.set(bytes, 0);
+  padded[bytes.length] = 128;
+  const view = new DataView(padded.buffer);
+  view.setUint32(paddedLen - 8, bitLen >>> 0, true);
+  view.setUint32(paddedLen - 4, Math.floor(bitLen / 4294967296), true);
+  let a0 = 1732584193;
+  let b0 = 4023233417;
+  let c0 = 2562383102;
+  let d0 = 271733878;
+  const M = new Uint32Array(16);
+  for (let offset = 0; offset < paddedLen; offset += 64) {
+    for (let i = 0; i < 16; i++) {
+      M[i] = view.getUint32(offset + i * 4, true);
+    }
+    let A = a0;
+    let B = b0;
+    let C = c0;
+    let D = d0;
+    for (let i = 0; i < 64; i++) {
+      let F;
+      let g;
+      if (i < 16) {
+        F = B & C | ~B & D;
+        g = i;
+      } else if (i < 32) {
+        F = D & B | ~D & C;
+        g = (5 * i + 1) % 16;
+      } else if (i < 48) {
+        F = B ^ C ^ D;
+        g = (3 * i + 5) % 16;
       } else {
-        server.send(value);
+        F = C ^ (B | ~D);
+        g = 7 * i % 16;
       }
+      F = F + A + MD5_K[i] + M[g] >>> 0;
+      A = D;
+      D = C;
+      C = B;
+      const rot = MD5_S[i];
+      B = B + (F << rot | F >>> 32 - rot) >>> 0;
     }
-  } catch (err) {
-    console.error("pipeSocketToWs exception:", err);
-  } finally {
-    safeCloseWebSocket(server);
+    a0 = a0 + A >>> 0;
+    b0 = b0 + B >>> 0;
+    c0 = c0 + C >>> 0;
+    d0 = d0 + D >>> 0;
+  }
+  const out = new Uint8Array(16);
+  const outView = new DataView(out.buffer);
+  outView.setUint32(0, a0, true);
+  outView.setUint32(4, b0, true);
+  outView.setUint32(8, c0, true);
+  outView.setUint32(12, d0, true);
+  return out;
+}
+function evpBytesToKey(password, keyLen = 16) {
+  const passBytes = new TextEncoder().encode(String(password ?? ""));
+  const blocks = [];
+  let total = 0;
+  let prev = new Uint8Array(0);
+  while (total < keyLen) {
+    const merged = new Uint8Array(prev.length + passBytes.length);
+    merged.set(prev, 0);
+    merged.set(passBytes, prev.length);
+    prev = md5Bytes(merged);
+    blocks.push(prev);
+    total += prev.length;
+  }
+  const out = new Uint8Array(keyLen);
+  let off = 0;
+  for (const b of blocks) {
+    const take = Math.min(b.length, keyLen - off);
+    out.set(b.subarray(0, take), off);
+    off += take;
+  }
+  return out;
+}
+var SS_SUBKEY_INFO = new TextEncoder().encode("ss-subkey");
+function incrementNonceLE(nonce) {
+  for (let i = 0; i < nonce.length; i++) {
+    nonce[i] = nonce[i] + 1 & 255;
+    if (nonce[i] !== 0) break;
   }
 }
-async function handleUdpDns(server, rawChunk, version) {
+async function deriveShadowsocksSubkey(masterKey, salt, keyLen, usage) {
+  const ikm = await crypto.subtle.importKey("raw", masterKey, "HKDF", false, ["deriveKey"]);
+  return crypto.subtle.deriveKey(
+    { name: "HKDF", hash: "SHA-1", salt, info: SS_SUBKEY_INFO },
+    ikm,
+    { name: "AES-GCM", length: keyLen * 8 },
+    false,
+    [usage]
+  );
+}
+function parseSocks5AddressHeader(input) {
+  const bytes = toUint8Array(input);
+  if (bytes.byteLength < 4) {
+    return { hasError: true, needMore: true, message: "SOCKS5 address header too short" };
+  }
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  let cursor = 0;
+  const atyp = view.getUint8(cursor++);
+  let remoteAddress = "";
+  if (atyp === 1) {
+    if (bytes.byteLength < cursor + 4 + 2) return { hasError: true, needMore: true, message: "SS IPv4 truncated" };
+    remoteAddress = Array.from(bytes.subarray(cursor, cursor + 4)).join(".");
+    cursor += 4;
+  } else if (atyp === 3) {
+    if (bytes.byteLength < cursor + 1) return { hasError: true, needMore: true, message: "SS domain len missing" };
+    const dlen = view.getUint8(cursor++);
+    if (!dlen || bytes.byteLength < cursor + dlen + 2) {
+      return { hasError: true, needMore: true, message: "SS domain truncated" };
+    }
+    remoteAddress = new TextDecoder().decode(bytes.subarray(cursor, cursor + dlen));
+    cursor += dlen;
+  } else if (atyp === 4) {
+    if (bytes.byteLength < cursor + 16 + 2) return { hasError: true, needMore: true, message: "SS IPv6 truncated" };
+    const parts = [];
+    for (let i = 0; i < 8; i++) parts.push(view.getUint16(cursor + i * 2).toString(16));
+    remoteAddress = parts.join(":");
+    cursor += 16;
+  } else {
+    return { hasError: true, message: `Invalid Shadowsocks ATYP: ${atyp}` };
+  }
+  const remotePort = view.getUint16(cursor);
+  cursor += 2;
+  return { hasError: false, remoteAddress, remotePort, payloadIndex: cursor };
+}
+var ShadowsocksAeadCodec = class {
+  constructor({ keyLen = 16, masterKey, decryptKey, rxNonce, rxBuffer = new Uint8Array(0) }) {
+    this.keyLen = keyLen;
+    this.masterKey = masterKey;
+    this.decryptKey = decryptKey;
+    this.rxNonce = rxNonce;
+    this.rxBuffer = rxBuffer;
+    this.encryptKey = null;
+    this.txNonce = new Uint8Array(12);
+    this.serverSaltSent = false;
+    this.txChain = Promise.resolve();
+    this.rxChain = Promise.resolve();
+  }
+  async decryptChunk(cipherBytes) {
+    const task = this.rxChain.then(async () => {
+      const incoming = toUint8Array(cipherBytes);
+      if (incoming.byteLength) {
+        const merged = new Uint8Array(this.rxBuffer.length + incoming.length);
+        merged.set(this.rxBuffer, 0);
+        merged.set(incoming, this.rxBuffer.length);
+        this.rxBuffer = merged;
+      }
+      const plains = [];
+      while (this.rxBuffer.length >= 18) {
+        const lenPlainBuf = await crypto.subtle.decrypt(
+          { name: "AES-GCM", iv: this.rxNonce },
+          this.decryptKey,
+          this.rxBuffer.subarray(0, 18)
+        );
+        const lenBytes = new Uint8Array(lenPlainBuf);
+        const payloadLen = (lenBytes[0] << 8 | lenBytes[1]) & 16383;
+        if (payloadLen === 0 || (lenBytes[0] & 192) !== 0) {
+          throw new Error("Invalid Shadowsocks AEAD chunk length");
+        }
+        if (this.rxBuffer.length < 18 + payloadLen + 16) {
+          break;
+        }
+        incrementNonceLE(this.rxNonce);
+        const payloadPlainBuf = await crypto.subtle.decrypt(
+          { name: "AES-GCM", iv: this.rxNonce },
+          this.decryptKey,
+          this.rxBuffer.subarray(18, 18 + payloadLen + 16)
+        );
+        incrementNonceLE(this.rxNonce);
+        plains.push(new Uint8Array(payloadPlainBuf));
+        this.rxBuffer = this.rxBuffer.subarray(18 + payloadLen + 16);
+      }
+      if (!plains.length) return new Uint8Array(0);
+      const total = plains.reduce((s, b) => s + b.length, 0);
+      const out = new Uint8Array(total);
+      let off = 0;
+      for (const p of plains) {
+        out.set(p, off);
+        off += p.length;
+      }
+      return out;
+    });
+    this.rxChain = task.catch(() => {
+    });
+    return task;
+  }
+  async encryptChunk(plainBytes) {
+    const task = this.txChain.then(async () => {
+      const data = toUint8Array(plainBytes);
+      if (!data.byteLength) return new Uint8Array(0);
+      const parts = [];
+      if (!this.serverSaltSent) {
+        this.serverSaltSent = true;
+        const salt = crypto.getRandomValues(new Uint8Array(this.keyLen));
+        this.encryptKey = await deriveShadowsocksSubkey(this.masterKey, salt, this.keyLen, "encrypt");
+        parts.push(salt);
+      }
+      const maxSlice = 16383;
+      for (let off = 0; off < data.byteLength; off += maxSlice) {
+        const slice = data.subarray(off, Math.min(off + maxSlice, data.byteLength));
+        const lenBuf = new Uint8Array([slice.length >> 8 & 255, slice.length & 255]);
+        const encLen = new Uint8Array(
+          await crypto.subtle.encrypt({ name: "AES-GCM", iv: this.txNonce }, this.encryptKey, lenBuf)
+        );
+        incrementNonceLE(this.txNonce);
+        const encPayload = new Uint8Array(
+          await crypto.subtle.encrypt({ name: "AES-GCM", iv: this.txNonce }, this.encryptKey, slice)
+        );
+        incrementNonceLE(this.txNonce);
+        parts.push(encLen, encPayload);
+      }
+      const total = parts.reduce((s, p) => s + p.length, 0);
+      const out = new Uint8Array(total);
+      let cursor = 0;
+      for (const p of parts) {
+        out.set(p, cursor);
+        cursor += p.length;
+      }
+      return out;
+    });
+    this.txChain = task.catch(() => {
+    });
+    return task;
+  }
+};
+function buildShadowsocksKeySpecs(passwords = []) {
+  const specs = [];
+  const seen = /* @__PURE__ */ new Set();
+  for (const pw of passwords) {
+    const str = String(pw || "");
+    if (!str || seen.has(str)) continue;
+    seen.add(str);
+    specs.push({ method: "aes-128-gcm", keyLen: 16, masterKey: evpBytesToKey(str, 16) });
+    specs.push({ method: "aes-256-gcm", keyLen: 32, masterKey: evpBytesToKey(str, 32) });
+  }
+  return specs;
+}
+async function probeShadowsocksHeader(input, ssSpecs = []) {
+  const bytes = toUint8Array(input);
+  if (!ssSpecs || !ssSpecs.length) {
+    return { hasError: true, message: "No Shadowsocks keys configured" };
+  }
+  const minKeyLen = Math.min(...ssSpecs.map((s) => s.keyLen));
+  if (bytes.byteLength < minKeyLen + 18 + 7 + 16) {
+    return { hasError: true, needMore: true, message: "Shadowsocks buffer too short" };
+  }
+  for (const spec of ssSpecs) {
+    const { keyLen, masterKey, method } = spec;
+    if (bytes.byteLength < keyLen + 18) continue;
+    const salt = bytes.subarray(0, keyLen);
+    const rxNonce = new Uint8Array(12);
+    let decryptKey;
+    let lenBuf;
+    try {
+      decryptKey = await deriveShadowsocksSubkey(masterKey, salt, keyLen, "decrypt");
+      lenBuf = new Uint8Array(
+        await crypto.subtle.decrypt({ name: "AES-GCM", iv: rxNonce }, decryptKey, bytes.subarray(keyLen, keyLen + 18))
+      );
+    } catch {
+      continue;
+    }
+    const payloadLen = (lenBuf[0] << 8 | lenBuf[1]) & 16383;
+    if (payloadLen === 0 || (lenBuf[0] & 192) !== 0) {
+      return { hasError: true, message: "Invalid Shadowsocks payload length" };
+    }
+    if (bytes.byteLength < keyLen + 18 + payloadLen + 16) {
+      return { hasError: true, needMore: true, message: "Incomplete Shadowsocks first block" };
+    }
+    incrementNonceLE(rxNonce);
+    let firstPlain;
+    try {
+      firstPlain = new Uint8Array(
+        await crypto.subtle.decrypt(
+          { name: "AES-GCM", iv: rxNonce },
+          decryptKey,
+          bytes.subarray(keyLen + 18, keyLen + 18 + payloadLen + 16)
+        )
+      );
+    } catch {
+      return { hasError: true, message: "Shadowsocks AEAD payload verification failed" };
+    }
+    incrementNonceLE(rxNonce);
+    const addrParsed = parseSocks5AddressHeader(firstPlain);
+    if (addrParsed.hasError) {
+      return { hasError: true, message: addrParsed.message };
+    }
+    const ssCodec = new ShadowsocksAeadCodec({
+      keyLen,
+      masterKey,
+      decryptKey,
+      rxNonce,
+      rxBuffer: bytes.subarray(keyLen + 18 + payloadLen + 16)
+    });
+    const extraPlain = await ssCodec.decryptChunk(new Uint8Array(0));
+    const headPayload = firstPlain.subarray(addrParsed.payloadIndex);
+    const initialPayload = new Uint8Array(headPayload.length + extraPlain.length);
+    initialPayload.set(headPayload, 0);
+    initialPayload.set(extraPlain, headPayload.length);
+    return {
+      hasError: false,
+      protocol: "shadowsocks",
+      method,
+      version: new Uint8Array([0]),
+      isUDP: false,
+      remoteAddress: addrParsed.remoteAddress,
+      remotePort: addrParsed.remotePort,
+      initialPayload,
+      payloadIndex: bytes.byteLength,
+      ssCodec
+    };
+  }
+  return { hasError: true, message: "Unrecognized Shadowsocks header or password mismatch" };
+}
+async function detectProxyProtocol(input, { expectedUUID = "", expectedTrojanHashes = [], ssSpecs = [] } = {}) {
+  const bytes = toUint8Array(input);
+  if (!bytes.byteLength) {
+    return { hasError: true, needMore: true, message: "Empty proxy packet" };
+  }
+  if (bytes[0] === 0) {
+    const vlessRes = processVlessHeader(bytes, expectedUUID);
+    if (!vlessRes.hasError || vlessRes.needMore) return vlessRes;
+    if (ssSpecs.length && bytes.byteLength >= 57) {
+      const ssRes = await probeShadowsocksHeader(bytes, ssSpecs);
+      if (!ssRes.hasError || ssRes.needMore) return ssRes;
+    }
+    return vlessRes;
+  }
+  if (expectedTrojanHashes && expectedTrojanHashes.length) {
+    const first = bytes[0];
+    const looksHex = first >= 48 && first <= 57 || first >= 97 && first <= 102 || first >= 65 && first <= 70;
+    if (looksHex) {
+      const trojanRes = processTrojanHeader(bytes, expectedTrojanHashes);
+      if (!trojanRes.hasError || trojanRes.needMore) return trojanRes;
+      if (ssSpecs.length && bytes.byteLength >= 57) {
+        const ssRes = await probeShadowsocksHeader(bytes, ssSpecs);
+        if (!ssRes.hasError || ssRes.needMore) return ssRes;
+      }
+      return trojanRes;
+    }
+  }
+  if (ssSpecs.length) {
+    return probeShadowsocksHeader(bytes, ssSpecs);
+  }
+  return { hasError: true, message: "Unrecognized proxy protocol header" };
+}
+async function openSocketWithTimeout(connectFn, hostname, port, timeoutMs = DEFAULT_DIAL_TIMEOUT_MS) {
+  const socket = connectFn({ hostname, port });
+  let timer;
+  try {
+    await Promise.race([
+      socket.opened,
+      new Promise((_, reject) => {
+        timer = setTimeout(() => reject(new Error(`Dial timeout to ${hostname}:${port}`)), timeoutMs);
+      })
+    ]);
+    return socket;
+  } catch (err) {
+    try {
+      socket.close();
+    } catch {
+    }
+    throw err;
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+function encodeIPv6Bytes(addr) {
+  const clean = addr.replace(/^\[|\]$/g, "");
+  const [left, right] = clean.split("::");
+  const leftParts = left ? left.split(":").filter(Boolean) : [];
+  const rightParts = right !== void 0 ? right.split(":").filter(Boolean) : [];
+  const missing = 8 - (leftParts.length + rightParts.length);
+  if (missing < 0) return null;
+  const full = [...leftParts, ...Array(Math.max(0, missing)).fill("0"), ...rightParts];
+  if (full.length !== 8) return null;
+  const out = new Uint8Array(16);
+  const view = new DataView(out.buffer);
+  for (let i = 0; i < 8; i++) {
+    view.setUint16(i * 2, parseInt(full[i], 16) || 0);
+  }
+  return out;
+}
+var BufferedSocketReader = class {
+  constructor(readable) {
+    this.reader = readable.getReader();
+    this.buf = new Uint8Array(0);
+  }
+  async fill() {
+    const { value, done } = await this.reader.read();
+    if (done || !value) return false;
+    const chunk = toUint8Array(value);
+    if (!chunk.byteLength) return this.fill();
+    const merged = new Uint8Array(this.buf.length + chunk.length);
+    merged.set(this.buf, 0);
+    merged.set(chunk, this.buf.length);
+    this.buf = merged;
+    return true;
+  }
+  async readExact(n) {
+    while (this.buf.length < n) {
+      const ok = await this.fill();
+      if (!ok) throw new Error("Unexpected EOF during proxy handshake");
+    }
+    const out = this.buf.slice(0, n);
+    this.buf = this.buf.slice(n);
+    return out;
+  }
+  async readUntil(delimiterBytes, maxBytes = 8192) {
+    while (true) {
+      for (let i = 0; i <= this.buf.length - delimiterBytes.length; i++) {
+        let matched = true;
+        for (let j = 0; j < delimiterBytes.length; j++) {
+          if (this.buf[i + j] !== delimiterBytes[j]) {
+            matched = false;
+            break;
+          }
+        }
+        if (matched) {
+          const end = i + delimiterBytes.length;
+          const out = this.buf.slice(0, end);
+          this.buf = this.buf.slice(end);
+          return out;
+        }
+      }
+      if (this.buf.length >= maxBytes) {
+        throw new Error("HTTP proxy response header too large");
+      }
+      const ok = await this.fill();
+      if (!ok) throw new Error("Unexpected EOF during HTTP proxy handshake");
+    }
+  }
+  release() {
+    const leftover = this.buf;
+    this.buf = new Uint8Array(0);
+    this.reader.releaseLock();
+    return leftover;
+  }
+};
+async function withTimeout(promise, ms, label) {
+  let timer;
+  try {
+    return await Promise.race([
+      promise,
+      new Promise((_, reject) => {
+        timer = setTimeout(() => reject(new Error(`${label} timed out after ${ms}ms`)), ms);
+      })
+    ]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+function encodeBase64Utf8(str) {
+  const bytes = new TextEncoder().encode(str);
+  let binary = "";
+  for (const b of bytes) binary += String.fromCharCode(b);
+  return btoa(binary);
+}
+async function dialSocks5(connectFn, proxy, targetHost, targetPort, timeoutMs) {
+  const socket = await openSocketWithTimeout(connectFn, proxy.host, proxy.port, timeoutMs);
+  const writer = socket.writable.getWriter();
+  const buffered = new BufferedSocketReader(socket.readable);
+  try {
+    const hasAuth = Boolean(proxy.username || proxy.password);
+    const greeting = hasAuth ? new Uint8Array([5, 2, 0, 2]) : new Uint8Array([5, 1, 0]);
+    await withTimeout(writer.write(greeting), timeoutMs, "SOCKS5 greeting write");
+    const methodReply = await withTimeout(buffered.readExact(2), timeoutMs, "SOCKS5 method reply");
+    if (methodReply[0] !== 5) throw new Error("Invalid SOCKS5 version");
+    if (methodReply[1] === 255) throw new Error("SOCKS5 no acceptable auth method");
+    if (methodReply[1] === 2) {
+      const userBytes = new TextEncoder().encode(proxy.username || "");
+      const passBytes = new TextEncoder().encode(proxy.password || "");
+      if (userBytes.length > 255 || passBytes.length > 255) {
+        throw new Error("SOCKS5 username/password exceeds 255 bytes");
+      }
+      const authReq = new Uint8Array(3 + userBytes.length + passBytes.length);
+      authReq[0] = 1;
+      authReq[1] = userBytes.length;
+      authReq.set(userBytes, 2);
+      authReq[2 + userBytes.length] = passBytes.length;
+      authReq.set(passBytes, 3 + userBytes.length);
+      await withTimeout(writer.write(authReq), timeoutMs, "SOCKS5 auth write");
+      const authReply = await withTimeout(buffered.readExact(2), timeoutMs, "SOCKS5 auth reply");
+      if (authReply[1] !== 0) throw new Error("SOCKS5 authentication failed");
+    }
+    let atyp;
+    let addrBytes;
+    if (/^\d{1,3}(?:\.\d{1,3}){3}$/.test(targetHost)) {
+      atyp = 1;
+      addrBytes = Uint8Array.from(targetHost.split(".").map(Number));
+    } else if (targetHost.includes(":")) {
+      const v6 = encodeIPv6Bytes(targetHost);
+      if (!v6) throw new Error("Invalid IPv6 target for SOCKS5");
+      atyp = 4;
+      addrBytes = v6;
+    } else {
+      atyp = 3;
+      const domainBytes = new TextEncoder().encode(targetHost);
+      if (domainBytes.length > 255) throw new Error("SOCKS5 domain target exceeds 255 bytes");
+      addrBytes = new Uint8Array(1 + domainBytes.length);
+      addrBytes[0] = domainBytes.length;
+      addrBytes.set(domainBytes, 1);
+    }
+    const req = new Uint8Array(4 + addrBytes.length + 2);
+    req[0] = 5;
+    req[1] = 1;
+    req[2] = 0;
+    req[3] = atyp;
+    req.set(addrBytes, 4);
+    req[4 + addrBytes.length] = targetPort >> 8 & 255;
+    req[5 + addrBytes.length] = targetPort & 255;
+    await withTimeout(writer.write(req), timeoutMs, "SOCKS5 connect write");
+    const head = await withTimeout(buffered.readExact(4), timeoutMs, "SOCKS5 connect reply");
+    if (head[0] !== 5 || head[1] !== 0) {
+      throw new Error(`SOCKS5 connect failed (code ${head[1]})`);
+    }
+    if (head[3] === 1) {
+      await withTimeout(buffered.readExact(6), timeoutMs, "SOCKS5 bind IPv4");
+    } else if (head[3] === 3) {
+      const lenBuf = await withTimeout(buffered.readExact(1), timeoutMs, "SOCKS5 bind domain len");
+      await withTimeout(buffered.readExact(lenBuf[0] + 2), timeoutMs, "SOCKS5 bind domain");
+    } else if (head[3] === 4) {
+      await withTimeout(buffered.readExact(18), timeoutMs, "SOCKS5 bind IPv6");
+    } else {
+      throw new Error(`Unknown SOCKS5 address type ${head[3]}`);
+    }
+    writer.releaseLock();
+    const leftover = buffered.release();
+    return { socket, leftover };
+  } catch (err) {
+    try {
+      writer.releaseLock();
+    } catch {
+    }
+    try {
+      buffered.release();
+    } catch {
+    }
+    try {
+      socket.close();
+    } catch {
+    }
+    throw err;
+  }
+}
+async function dialHttpConnect(connectFn, proxy, targetHost, targetPort, timeoutMs) {
+  const socket = await openSocketWithTimeout(connectFn, proxy.host, proxy.port, timeoutMs);
+  const writer = socket.writable.getWriter();
+  const buffered = new BufferedSocketReader(socket.readable);
+  try {
+    const hostHeader = targetHost.includes(":") ? `[${targetHost}]` : targetHost;
+    const lines = [
+      `CONNECT ${hostHeader}:${targetPort} HTTP/1.1`,
+      `Host: ${hostHeader}:${targetPort}`,
+      "Proxy-Connection: Keep-Alive"
+    ];
+    if (proxy.username || proxy.password) {
+      const creds = encodeBase64Utf8(`${proxy.username}:${proxy.password}`);
+      lines.push(`Proxy-Authorization: Basic ${creds}`);
+    }
+    lines.push("", "");
+    await withTimeout(writer.write(new TextEncoder().encode(lines.join("\r\n"))), timeoutMs, "HTTP CONNECT write");
+    const headerBytes = await withTimeout(
+      buffered.readUntil(new Uint8Array([13, 10, 13, 10])),
+      timeoutMs,
+      "HTTP CONNECT reply"
+    );
+    const statusLine = new TextDecoder().decode(headerBytes).split("\r\n")[0] || "";
+    if (!/^HTTP\/1\.[01]\s+2\d\d/.test(statusLine)) {
+      throw new Error(`HTTP CONNECT rejected: ${statusLine}`);
+    }
+    writer.releaseLock();
+    const leftover = buffered.release();
+    return { socket, leftover };
+  } catch (err) {
+    try {
+      writer.releaseLock();
+    } catch {
+    }
+    try {
+      buffered.release();
+    } catch {
+    }
+    try {
+      socket.close();
+    } catch {
+    }
+    throw err;
+  }
+}
+async function resolveNat64Target(targetHost, prefix, dohUrls = DEFAULT_DOH_URLS) {
+  if (/^\d{1,3}(?:\.\d{1,3}){3}$/.test(targetHost)) {
+    return ipv4ToNat64(targetHost, prefix);
+  }
+  if (targetHost.includes(":")) return "";
+  for (const dohUrl of dohUrls) {
+    try {
+      const url = new URL(dohUrl);
+      url.searchParams.set("name", targetHost);
+      url.searchParams.set("type", "A");
+      const res = await fetch(url.toString(), {
+        headers: { accept: "application/dns-json" },
+        signal: typeof AbortSignal !== "undefined" && AbortSignal.timeout ? AbortSignal.timeout(4e3) : void 0
+      });
+      if (!res.ok) continue;
+      const data = await res.json();
+      const answer = Array.isArray(data.Answer) ? data.Answer.find((a) => a.type === 1 && a.data) : null;
+      if (answer) {
+        const mapped = ipv4ToNat64(answer.data, prefix);
+        if (mapped) return mapped;
+      }
+    } catch {
+    }
+  }
+  return "";
+}
+function buildDialPlan({
+  targetHost,
+  targetPort,
+  proxyIP = "",
+  upstreamProxy = "",
+  socks5Relay = false,
+  nat64 = "",
+  regionProxyIP = "",
+  regionUpstreamProxy = "",
+  regionNat64 = "",
+  landingFirst = false,
+  strictRegion = false
+}) {
+  const candidates = [];
+  const parsedRegionUpstream = parseUpstreamProxy(regionUpstreamProxy);
+  const regionProxyList = parseProxyList(regionProxyIP);
+  const regionNat64Prefix = normalizeNat64Prefix(regionNat64);
+  const parsedUpstream = parseUpstreamProxy(upstreamProxy);
+  const proxyList = parseProxyList(proxyIP);
+  const nat64Prefix = normalizeNat64Prefix(nat64);
+  const hasRegionExit = Boolean(parsedRegionUpstream || regionProxyList.length || regionNat64Prefix);
+  if (hasRegionExit) {
+    if (parsedRegionUpstream) {
+      candidates.push({ kind: "upstream", proxy: parsedRegionUpstream, scope: "region" });
+    }
+    for (const entry of regionProxyList) {
+      candidates.push({
+        kind: "proxyip",
+        host: entry.host,
+        port: entry.port || targetPort,
+        scope: "region"
+      });
+    }
+    if (regionNat64Prefix) {
+      candidates.push({ kind: "nat64", prefix: regionNat64Prefix, host: targetHost, port: targetPort, scope: "region" });
+    }
+    if (strictRegion) {
+      return candidates;
+    }
+  }
+  if ((socks5Relay || landingFirst) && parsedUpstream) {
+    candidates.push({ kind: "upstream", proxy: parsedUpstream });
+  }
+  if (landingFirst && !socks5Relay) {
+    for (const entry of proxyList) {
+      candidates.push({
+        kind: "proxyip",
+        host: entry.host,
+        port: entry.port || targetPort
+      });
+    }
+  }
+  candidates.push({ kind: "direct", host: targetHost, port: targetPort });
+  if (!landingFirst) {
+    for (const entry of proxyList) {
+      candidates.push({
+        kind: "proxyip",
+        host: entry.host,
+        port: entry.port || targetPort
+      });
+    }
+    if (!socks5Relay && parsedUpstream) {
+      candidates.push({ kind: "upstream", proxy: parsedUpstream });
+    }
+  }
+  if (nat64Prefix) {
+    candidates.push({ kind: "nat64", prefix: nat64Prefix, host: targetHost, port: targetPort });
+  }
+  return candidates;
+}
+async function createResilientTcpBridge({
+  connectFn,
+  server,
+  targetHost,
+  targetPort,
+  initialPayload,
+  version,
+  sendResponseHeader = true,
+  encodeDownstream = null,
+  proxyIP = "",
+  upstreamProxy = "",
+  socks5Relay = false,
+  nat64 = "",
+  regionProxyIP = "",
+  regionUpstreamProxy = "",
+  regionNat64 = "",
+  landingFirst = false,
+  strictRegion = false,
+  dohUrls = DEFAULT_DOH_URLS,
+  dialTimeoutMs = DEFAULT_DIAL_TIMEOUT_MS
+}) {
+  const plan = buildDialPlan({
+    targetHost,
+    targetPort,
+    proxyIP,
+    upstreamProxy,
+    socks5Relay,
+    nat64,
+    regionProxyIP,
+    regionUpstreamProxy,
+    regionNat64,
+    landingFirst,
+    strictRegion
+  });
+  let activeSocket = null;
+  let hasIncomingData = false;
+  let responseHeaderSent = !sendResponseHeader;
+  let closed = false;
+  let candidateIndex = 0;
+  let replayChunks = [];
+  let replaySize = 0;
+  function appendReplay(chunk) {
+    if (hasIncomingData || !chunk || !chunk.byteLength) return;
+    if (replaySize + chunk.byteLength > MAX_REPLAY_BYTES) return;
+    replayChunks.push(chunk);
+    replaySize += chunk.byteLength;
+  }
+  if (initialPayload && initialPayload.byteLength > 0) {
+    appendReplay(toUint8Array(initialPayload));
+  }
+  function combinedReplay() {
+    if (!replayChunks.length) return null;
+    const out = new Uint8Array(replaySize);
+    let offset = 0;
+    for (const c of replayChunks) {
+      out.set(c, offset);
+      offset += c.length;
+    }
+    return out;
+  }
+  async function dialCandidate(candidate) {
+    if (candidate.kind === "direct" || candidate.kind === "proxyip") {
+      const socket = await openSocketWithTimeout(connectFn, candidate.host, candidate.port, dialTimeoutMs);
+      return { socket, leftover: null };
+    }
+    if (candidate.kind === "upstream") {
+      if (candidate.proxy.type === "http") {
+        return dialHttpConnect(connectFn, candidate.proxy, targetHost, targetPort, dialTimeoutMs);
+      }
+      return dialSocks5(connectFn, candidate.proxy, targetHost, targetPort, dialTimeoutMs);
+    }
+    if (candidate.kind === "nat64") {
+      const v6Host = await resolveNat64Target(candidate.host, candidate.prefix, dohUrls);
+      if (!v6Host) throw new Error("NAT64 DNS resolution failed");
+      const socket = await openSocketWithTimeout(connectFn, v6Host, candidate.port, dialTimeoutMs);
+      return { socket, leftover: null };
+    }
+    throw new Error("Unknown dial candidate");
+  }
+  async function sendToWs(payload) {
+    if (server.readyState !== WS_READY_STATE_OPEN) return;
+    if (encodeDownstream) {
+      const encoded = await encodeDownstream(payload);
+      if (encoded && encoded.byteLength && server.readyState === WS_READY_STATE_OPEN) {
+        server.send(encoded);
+      }
+      return;
+    }
+    if (!responseHeaderSent) {
+      responseHeaderSent = true;
+      const vlessHeader = new Uint8Array([version[0] || 0, 0]);
+      const combined = new Uint8Array(vlessHeader.length + payload.byteLength);
+      combined.set(vlessHeader, 0);
+      combined.set(payload, vlessHeader.length);
+      server.send(combined.buffer);
+    } else {
+      server.send(payload);
+    }
+  }
+  let writeChain = Promise.resolve();
+  function enqueueSocketWrite(socket, data) {
+    const task = writeChain.then(async () => {
+      if (closed || !socket || !socket.writable) return;
+      const writer = socket.writable.getWriter();
+      try {
+        await writer.write(data);
+      } finally {
+        try {
+          writer.releaseLock();
+        } catch {
+        }
+      }
+    });
+    writeChain = task.catch(() => {
+    });
+    return task;
+  }
+  async function connectNext() {
+    while (!closed && candidateIndex < plan.length) {
+      const candidate = plan[candidateIndex++];
+      let dialed;
+      try {
+        dialed = await dialCandidate(candidate);
+      } catch (err) {
+        console.warn(`Dial candidate failed (${candidate.kind}):`, err?.message || err);
+        continue;
+      }
+      const { socket, leftover } = dialed;
+      activeSocket = socket;
+      const replay = combinedReplay();
+      if (replay && replay.byteLength > 0) {
+        try {
+          await enqueueSocketWrite(socket, replay);
+        } catch (err) {
+          console.warn(`Write replay failed (${candidate.kind}):`, err?.message || err);
+          try {
+            socket.close();
+          } catch {
+          }
+          if (activeSocket === socket) activeSocket = null;
+          continue;
+        }
+      }
+      (async () => {
+        try {
+          if (leftover && leftover.byteLength > 0) {
+            hasIncomingData = true;
+            replayChunks = [];
+            replaySize = 0;
+            await sendToWs(leftover);
+          }
+          const reader = socket.readable.getReader();
+          while (!closed) {
+            const { value, done } = await reader.read();
+            if (done) break;
+            if (!value) continue;
+            const bytes = toUint8Array(value);
+            if (!bytes.byteLength) continue;
+            hasIncomingData = true;
+            replayChunks = [];
+            replaySize = 0;
+            if (server.readyState !== WS_READY_STATE_OPEN) break;
+            await sendToWs(bytes);
+          }
+        } catch (err) {
+          console.warn(`Remote stream error (${candidate.kind}):`, err?.message || err);
+        } finally {
+          try {
+            socket.close();
+          } catch {
+          }
+          if (activeSocket === socket) activeSocket = null;
+          if (!closed && !hasIncomingData && candidateIndex < plan.length) {
+            const retried = await connectNext();
+            if (!retried) {
+              safeCloseWebSocket(server);
+            }
+          } else {
+            safeCloseWebSocket(server);
+          }
+        }
+      })();
+      return true;
+    }
+    return false;
+  }
+  const connected = await connectNext();
+  if (!connected) return null;
+  return {
+    async write(chunk) {
+      if (closed) return;
+      const bytes = toUint8Array(chunk);
+      if (!bytes.byteLength) return;
+      appendReplay(bytes);
+      const targetSocket = activeSocket;
+      if (targetSocket && targetSocket.writable) {
+        try {
+          await enqueueSocketWrite(targetSocket, bytes);
+        } catch (err) {
+          console.warn("Socket write error:", err?.message || err);
+        }
+      }
+    },
+    close() {
+      closed = true;
+      if (activeSocket) {
+        try {
+          activeSocket.close();
+        } catch {
+        }
+        activeSocket = null;
+      }
+    }
+  };
+}
+async function handleUdpDns(server, rawChunk, version, dohUrls = DEFAULT_DOH_URLS, headerAlreadySent = false) {
+  const bytes = toUint8Array(rawChunk);
+  let sentHeader = Boolean(headerAlreadySent);
   try {
     let index = 0;
-    while (index < rawChunk.byteLength) {
-      if (index + 2 > rawChunk.byteLength) break;
-      const lengthView = new DataView(rawChunk.slice(index, index + 2));
+    while (index < bytes.byteLength) {
+      if (index + 2 > bytes.byteLength) break;
+      const lengthView = new DataView(bytes.buffer, bytes.byteOffset + index, 2);
       const packetLen = lengthView.getUint16(0);
       index += 2;
-      if (index + packetLen > rawChunk.byteLength) break;
-      const dnsQuery = rawChunk.slice(index, index + packetLen);
+      if (index + packetLen > bytes.byteLength) break;
+      const dnsQuery = bytes.slice(index, index + packetLen);
       index += packetLen;
-      const dohRes = await fetch("https://1.1.1.1/dns-query", {
-        method: "POST",
-        headers: {
-          "content-type": "application/dns-message"
-        },
-        body: dnsQuery
-      });
-      if (!dohRes.ok) continue;
-      const dnsAnswer = await dohRes.arrayBuffer();
+      let dnsAnswer = null;
+      for (const dohUrl of dohUrls) {
+        try {
+          const dohRes = await fetch(dohUrl, {
+            method: "POST",
+            headers: { "content-type": "application/dns-message" },
+            body: dnsQuery,
+            signal: typeof AbortSignal !== "undefined" && AbortSignal.timeout ? AbortSignal.timeout(4e3) : void 0
+          });
+          if (dohRes.ok) {
+            dnsAnswer = await dohRes.arrayBuffer();
+            break;
+          }
+        } catch {
+        }
+      }
+      if (!dnsAnswer) continue;
       const ansLen = dnsAnswer.byteLength;
       const ansLenBuf = new Uint8Array([ansLen >> 8 & 255, ansLen & 255]);
-      const vlessResponseHeader = new Uint8Array([version[0] || 0, 0]);
-      const combined = new Uint8Array(vlessResponseHeader.length + ansLenBuf.length + ansLen);
-      combined.set(vlessResponseHeader, 0);
-      combined.set(ansLenBuf, vlessResponseHeader.length);
-      combined.set(new Uint8Array(dnsAnswer), vlessResponseHeader.length + ansLenBuf.length);
+      const ansBytes = new Uint8Array(dnsAnswer);
+      let combined;
+      if (!sentHeader) {
+        sentHeader = true;
+        const vlessResponseHeader = new Uint8Array([version[0] || 0, 0]);
+        combined = new Uint8Array(vlessResponseHeader.length + ansLenBuf.length + ansLen);
+        combined.set(vlessResponseHeader, 0);
+        combined.set(ansLenBuf, vlessResponseHeader.length);
+        combined.set(ansBytes, vlessResponseHeader.length + ansLenBuf.length);
+      } else {
+        combined = new Uint8Array(ansLenBuf.length + ansLen);
+        combined.set(ansLenBuf, 0);
+        combined.set(ansBytes, ansLenBuf.length);
+      }
       if (server.readyState === WS_READY_STATE_OPEN) {
         server.send(combined.buffer);
       }
@@ -298,11 +1439,950 @@ async function handleUdpDns(server, rawChunk, version) {
   } catch (e) {
     console.error("handleUdpDns error:", e);
   }
+  return sentHeader;
+}
+async function handleTrojanUdpDns(server, rawChunk, dohUrls = DEFAULT_DOH_URLS) {
+  const bytes = toUint8Array(rawChunk);
+  try {
+    let index = 0;
+    while (index < bytes.byteLength) {
+      if (index + 2 > bytes.byteLength) break;
+      const addrStart = index;
+      const atyp = bytes[index++];
+      if (atyp === 1) {
+        index += 4;
+      } else if (atyp === 3) {
+        if (index >= bytes.byteLength) break;
+        const dlen = bytes[index++];
+        index += dlen;
+      } else if (atyp === 4) {
+        index += 16;
+      } else {
+        break;
+      }
+      const addrPortEnd = index + 2;
+      if (addrPortEnd + 4 > bytes.byteLength) break;
+      const headerSlice = bytes.subarray(addrStart, addrPortEnd);
+      const view = new DataView(bytes.buffer, bytes.byteOffset + addrPortEnd, 4);
+      const packetLen = view.getUint16(0);
+      index = addrPortEnd + 4;
+      if (index + packetLen > bytes.byteLength) break;
+      const dnsQuery = bytes.slice(index, index + packetLen);
+      index += packetLen;
+      let dnsAnswer = null;
+      for (const dohUrl of dohUrls) {
+        try {
+          const dohRes = await fetch(dohUrl, {
+            method: "POST",
+            headers: { "content-type": "application/dns-message" },
+            body: dnsQuery,
+            signal: typeof AbortSignal !== "undefined" && AbortSignal.timeout ? AbortSignal.timeout(4e3) : void 0
+          });
+          if (dohRes.ok) {
+            dnsAnswer = await dohRes.arrayBuffer();
+            break;
+          }
+        } catch {
+        }
+      }
+      if (!dnsAnswer) continue;
+      const ansBytes = new Uint8Array(dnsAnswer);
+      const out = new Uint8Array(headerSlice.length + 4 + ansBytes.length);
+      out.set(headerSlice, 0);
+      out[headerSlice.length] = ansBytes.length >> 8 & 255;
+      out[headerSlice.length + 1] = ansBytes.length & 255;
+      out[headerSlice.length + 2] = 13;
+      out[headerSlice.length + 3] = 10;
+      out.set(ansBytes, headerSlice.length + 4);
+      if (server.readyState === WS_READY_STATE_OPEN) {
+        server.send(out.buffer);
+      }
+    }
+  } catch (e) {
+    console.error("handleTrojanUdpDns error:", e);
+  }
+}
+async function probeEgressIp({
+  connectFn,
+  proxyIP = "",
+  upstreamProxy = "",
+  socks5Relay = false,
+  nat64 = "",
+  regionProxyIP = "",
+  regionUpstreamProxy = "",
+  regionNat64 = "",
+  landingFirst = false,
+  strictRegion = false,
+  dohUrls = DEFAULT_DOH_URLS,
+  dialTimeoutMs = DEFAULT_DIAL_TIMEOUT_MS
+}) {
+  const targetHost = "ip-api.com";
+  const targetPort = 80;
+  const plan = buildDialPlan({
+    targetHost,
+    targetPort,
+    proxyIP,
+    upstreamProxy,
+    socks5Relay,
+    nat64,
+    regionProxyIP,
+    regionUpstreamProxy,
+    regionNat64,
+    landingFirst,
+    strictRegion
+  });
+  const startedAt = Date.now();
+  let lastError = "No outbound route succeeded";
+  for (const candidate of plan) {
+    let socket = null;
+    try {
+      let leftover = null;
+      if (candidate.kind === "direct" || candidate.kind === "proxyip") {
+        socket = await openSocketWithTimeout(connectFn, candidate.host, candidate.port, dialTimeoutMs);
+      } else if (candidate.kind === "upstream") {
+        const res = candidate.proxy.type === "http" ? await dialHttpConnect(connectFn, candidate.proxy, targetHost, targetPort, dialTimeoutMs) : await dialSocks5(connectFn, candidate.proxy, targetHost, targetPort, dialTimeoutMs);
+        socket = res.socket;
+        leftover = res.leftover;
+      } else if (candidate.kind === "nat64") {
+        const v6 = await resolveNat64Target(candidate.host, candidate.prefix, dohUrls);
+        if (!v6) throw new Error("NAT64 DNS resolution failed");
+        socket = await openSocketWithTimeout(connectFn, v6, candidate.port, dialTimeoutMs);
+      }
+      if (!socket) continue;
+      const writer = socket.writable.getWriter();
+      const httpReq = "GET /json/?fields=status,message,country,countryCode,regionName,city,isp,org,as,hosting,proxy,query HTTP/1.1\r\nHost: ip-api.com\r\nUser-Agent: curl/8.5.0\r\nAccept: application/json\r\nConnection: close\r\n\r\n";
+      await writer.write(new TextEncoder().encode(httpReq));
+      writer.releaseLock();
+      const chunks = [];
+      if (leftover && leftover.byteLength) chunks.push(leftover);
+      const reader = socket.readable.getReader();
+      let total = leftover ? leftover.byteLength : 0;
+      const deadline = Date.now() + dialTimeoutMs;
+      while (Date.now() < deadline && total < 16384) {
+        const { value, done } = await Promise.race([
+          reader.read(),
+          new Promise((resolve) => setTimeout(() => resolve({ value: null, done: true }), Math.max(200, deadline - Date.now())))
+        ]);
+        if (done) break;
+        if (value) {
+          const b = toUint8Array(value);
+          chunks.push(b);
+          total += b.byteLength;
+        }
+      }
+      try {
+        reader.releaseLock();
+      } catch {
+      }
+      if (total === 0) {
+        lastError = `${candidate.kind} returned empty response`;
+        continue;
+      }
+      const merged = new Uint8Array(total);
+      let off = 0;
+      for (const c of chunks) {
+        merged.set(c, off);
+        off += c.byteLength;
+      }
+      const rawText = new TextDecoder().decode(merged);
+      const bodySplit = rawText.indexOf("\r\n\r\n");
+      if (bodySplit === -1) {
+        lastError = `${candidate.kind} returned malformed HTTP response`;
+        continue;
+      }
+      let body = rawText.slice(bodySplit + 4).trim();
+      const jsonStart = body.indexOf("{");
+      const jsonEnd = body.lastIndexOf("}");
+      if (jsonStart === -1 || jsonEnd === -1) {
+        lastError = `${candidate.kind} returned non-JSON payload`;
+        continue;
+      }
+      body = body.slice(jsonStart, jsonEnd + 1);
+      const info = JSON.parse(body);
+      if (info.status !== "success") {
+        lastError = info.message || "IP lookup failed";
+        continue;
+      }
+      return {
+        ok: true,
+        via: candidate.kind,
+        scope: candidate.scope || "global",
+        latencyMs: Date.now() - startedAt,
+        ip: info.query,
+        country: info.country,
+        countryCode: info.countryCode,
+        regionName: info.regionName,
+        city: info.city,
+        isp: info.isp,
+        org: info.org,
+        asn: info.as,
+        hosting: Boolean(info.hosting),
+        proxy: Boolean(info.proxy)
+      };
+    } catch (err) {
+      lastError = err?.message || String(err);
+    } finally {
+      if (socket) {
+        try {
+          socket.close();
+        } catch {
+        }
+      }
+    }
+  }
+  return { ok: false, error: lastError, latencyMs: Date.now() - startedAt };
+}
+async function probeHttpTarget({
+  connectFn,
+  targetHost = "www.gstatic.com",
+  targetPort = 80,
+  path = "/generate_204",
+  proxyIP = "",
+  upstreamProxy = "",
+  socks5Relay = false,
+  nat64 = "",
+  landingFirst = false,
+  allowDirect = true,
+  dohUrls = DEFAULT_DOH_URLS,
+  dialTimeoutMs = DEFAULT_DIAL_TIMEOUT_MS
+}) {
+  const fullPlan = buildDialPlan({
+    targetHost,
+    targetPort,
+    proxyIP,
+    upstreamProxy,
+    socks5Relay,
+    nat64,
+    landingFirst
+  });
+  const plan = allowDirect ? fullPlan : fullPlan.filter((c) => c.kind !== "direct");
+  const startedAt = Date.now();
+  let lastError = "No outbound route succeeded";
+  for (const candidate of plan) {
+    let socket = null;
+    try {
+      let leftover = null;
+      if (candidate.kind === "direct" || candidate.kind === "proxyip") {
+        socket = await openSocketWithTimeout(connectFn, candidate.host, candidate.port, dialTimeoutMs);
+      } else if (candidate.kind === "upstream") {
+        const res = candidate.proxy.type === "http" ? await dialHttpConnect(connectFn, candidate.proxy, targetHost, targetPort, dialTimeoutMs) : await dialSocks5(connectFn, candidate.proxy, targetHost, targetPort, dialTimeoutMs);
+        socket = res.socket;
+        leftover = res.leftover;
+      } else if (candidate.kind === "nat64") {
+        const v6 = await resolveNat64Target(candidate.host, candidate.prefix, dohUrls);
+        if (!v6) throw new Error("NAT64 DNS resolution failed");
+        socket = await openSocketWithTimeout(connectFn, v6, candidate.port, dialTimeoutMs);
+      }
+      if (!socket) continue;
+      const writer = socket.writable.getWriter();
+      const httpReq = `GET ${path} HTTP/1.1\r
+Host: ${targetHost}\r
+User-Agent: curl/8.5.0\r
+Connection: close\r
+\r
+`;
+      await writer.write(new TextEncoder().encode(httpReq));
+      writer.releaseLock();
+      const chunks = [];
+      if (leftover && leftover.byteLength) chunks.push(leftover);
+      const reader = socket.readable.getReader();
+      let total = leftover ? leftover.byteLength : 0;
+      const deadline = Date.now() + dialTimeoutMs;
+      while (Date.now() < deadline && total < 4096) {
+        const { value, done } = await Promise.race([
+          reader.read(),
+          new Promise((resolve) => setTimeout(() => resolve({ value: null, done: true }), Math.max(200, deadline - Date.now())))
+        ]);
+        if (done) break;
+        if (value) {
+          const b = toUint8Array(value);
+          chunks.push(b);
+          total += b.byteLength;
+          if (total >= 16) break;
+        }
+      }
+      try {
+        reader.releaseLock();
+      } catch {
+      }
+      if (total === 0) {
+        lastError = `${candidate.kind} closed with 0 bytes (Cloudflare IP blocked or unreachable)`;
+        continue;
+      }
+      const merged = new Uint8Array(total);
+      let off = 0;
+      for (const c of chunks) {
+        merged.set(c, off);
+        off += c.byteLength;
+      }
+      const statusLine = new TextDecoder().decode(merged).split("\r\n")[0] || "";
+      const statusMatch = statusLine.match(/^HTTP\/1\.[01]\s+(\d{3})/);
+      if (!statusMatch) {
+        lastError = `${candidate.kind} invalid HTTP response: ${statusLine.slice(0, 60)}`;
+        continue;
+      }
+      return {
+        ok: true,
+        via: candidate.kind,
+        viaTarget: candidate.host || candidate.proxy?.host || candidate.prefix || "direct",
+        statusCode: Number(statusMatch[1]),
+        latencyMs: Date.now() - startedAt
+      };
+    } catch (err) {
+      lastError = err?.message || String(err);
+    } finally {
+      if (socket) {
+        try {
+          socket.close();
+        } catch {
+        }
+      }
+    }
+  }
+  return { ok: false, error: lastError, latencyMs: Date.now() - startedAt };
+}
+async function probeTrueConnection({
+  connectFn,
+  proxyIP = "",
+  upstreamProxy = "",
+  socks5Relay = false,
+  nat64 = "",
+  landingFirst = false,
+  dohUrls = DEFAULT_DOH_URLS,
+  testProxyIP = ""
+}) {
+  if (testProxyIP) {
+    const candidatePlan = parseProxyList(testProxyIP).filter((c) => c.host && !/\s/.test(c.host));
+    if (!candidatePlan.length) {
+      return { ok: false, error: "\u65E0\u6548\u7684 PROXYIP \u683C\u5F0F\uFF0C\u8BF7\u4F7F\u7528 ip \u6216 ip:port" };
+    }
+    const probe = await probeHttpTarget({
+      connectFn,
+      targetHost: "cp.cloudflare.com",
+      targetPort: 80,
+      path: "/generate_204",
+      proxyIP: testProxyIP,
+      landingFirst: true,
+      allowDirect: false,
+      dohUrls
+    });
+    const proxyOk = Boolean(probe.ok && probe.via === "proxyip");
+    return {
+      ...probe,
+      ok: proxyOk,
+      note: proxyOk ? `PROXYIP (${probe.viaTarget}) \u6210\u529F\u7A7F\u900F Cloudflare CDN (${probe.latencyMs}ms)` : probe.error || "PROXYIP \u672A\u80FD\u6210\u529F\u7A7F\u900F Cloudflare CDN"
+    };
+  }
+  const [directGstatic, cfCdnCheck] = await Promise.all([
+    probeHttpTarget({
+      connectFn,
+      targetHost: "www.gstatic.com",
+      targetPort: 80,
+      path: "/generate_204",
+      proxyIP,
+      upstreamProxy,
+      socks5Relay,
+      nat64,
+      landingFirst,
+      dohUrls
+    }),
+    probeHttpTarget({
+      connectFn,
+      targetHost: "cp.cloudflare.com",
+      targetPort: 80,
+      path: "/generate_204",
+      proxyIP,
+      upstreamProxy,
+      socks5Relay,
+      nat64,
+      landingFirst,
+      dohUrls
+    })
+  ]);
+  return {
+    ok: directGstatic.ok,
+    directGstatic,
+    cfCdnCheck
+  };
+}
+
+// src/regions.js
+var POPULAR_REGIONS = [
+  { code: "US", flag: "\u{1F1FA}\u{1F1F8}", name: "\u7F8E\u56FD", en: "United States", tier: "core" },
+  { code: "JP", flag: "\u{1F1EF}\u{1F1F5}", name: "\u65E5\u672C", en: "Japan", tier: "core" },
+  { code: "SG", flag: "\u{1F1F8}\u{1F1EC}", name: "\u65B0\u52A0\u5761", en: "Singapore", tier: "core" },
+  { code: "HK", flag: "\u{1F1ED}\u{1F1F0}", name: "\u9999\u6E2F", en: "Hong Kong", tier: "core" },
+  { code: "GB", flag: "\u{1F1EC}\u{1F1E7}", name: "\u82F1\u56FD", en: "United Kingdom", tier: "core" },
+  { code: "EG", flag: "\u{1F1EA}\u{1F1EC}", name: "\u57C3\u53CA", en: "Egypt", tier: "core" },
+  { code: "DE", flag: "\u{1F1E9}\u{1F1EA}", name: "\u5FB7\u56FD", en: "Germany", tier: "popular" },
+  { code: "KR", flag: "\u{1F1F0}\u{1F1F7}", name: "\u97E9\u56FD", en: "South Korea", tier: "popular" },
+  { code: "TW", flag: "\u{1F1F9}\u{1F1FC}", name: "\u53F0\u6E7E", en: "Taiwan", tier: "popular" },
+  { code: "NL", flag: "\u{1F1F3}\u{1F1F1}", name: "\u8377\u5170", en: "Netherlands", tier: "popular" },
+  { code: "CA", flag: "\u{1F1E8}\u{1F1E6}", name: "\u52A0\u62FF\u5927", en: "Canada", tier: "popular" },
+  { code: "AU", flag: "\u{1F1E6}\u{1F1FA}", name: "\u6FB3\u5927\u5229\u4E9A", en: "Australia", tier: "popular" }
+];
+var REGION_ALIASES = {
+  UK: "GB"
+};
+var memoryRegionExits = /* @__PURE__ */ new Map();
+function normalizeRegionCode(code) {
+  if (!code) return "";
+  const upper = String(code).trim().toUpperCase();
+  return REGION_ALIASES[upper] || upper;
+}
+function getRegionMeta(code) {
+  const normalized = normalizeRegionCode(code);
+  return POPULAR_REGIONS.find((r) => r.code === normalized) || null;
+}
+function parseExitProxiesEnv(raw) {
+  const result = {};
+  if (!raw) return result;
+  const trimmed = String(raw).trim();
+  if (!trimmed) return result;
+  if (trimmed.startsWith("{")) {
+    try {
+      const parsed = JSON.parse(trimmed);
+      for (const [k, v] of Object.entries(parsed)) {
+        const cc = normalizeRegionCode(k);
+        if (cc && v) result[cc] = String(v).trim();
+      }
+      return result;
+    } catch {
+    }
+  }
+  for (const line of trimmed.split(/[\n;]+/)) {
+    const clean = line.trim();
+    if (!clean || clean.startsWith("#")) continue;
+    const eq = clean.indexOf("=");
+    if (eq === -1) continue;
+    const cc = normalizeRegionCode(clean.slice(0, eq));
+    const val = clean.slice(eq + 1).trim();
+    if (cc && val) result[cc] = val;
+  }
+  return result;
+}
+async function loadRegionExits(env = {}) {
+  const merged = {
+    ...parseExitProxiesEnv(env.EXIT_PROXIES)
+  };
+  for (const r of POPULAR_REGIONS) {
+    const envKey = `EXIT_${r.code}`;
+    if (env[envKey]) merged[r.code] = String(env[envKey]).trim();
+  }
+  if (env.EXIT_UK && !merged.GB) {
+    merged.GB = String(env.EXIT_UK).trim();
+  }
+  let persisted = null;
+  if (env.DB && typeof env.DB.prepare === "function") {
+    try {
+      const row = await env.DB.prepare("SELECT value FROM settings WHERE key = ?").bind("region_exits").first();
+      if (row && row.value) persisted = JSON.parse(String(row.value));
+    } catch {
+    }
+  }
+  if (!persisted && env.KV && typeof env.KV.get === "function") {
+    try {
+      const raw = await env.KV.get("region_exits");
+      if (raw) persisted = JSON.parse(raw);
+    } catch {
+    }
+  }
+  if (!persisted && memoryRegionExits.size > 0) {
+    persisted = Object.fromEntries(memoryRegionExits.entries());
+  }
+  if (persisted && typeof persisted === "object") {
+    for (const [k, v] of Object.entries(persisted)) {
+      const cc = normalizeRegionCode(k);
+      if (cc && typeof v === "string") {
+        if (v.trim()) merged[cc] = v.trim();
+        else delete merged[cc];
+      }
+    }
+  }
+  return merged;
+}
+async function saveRegionExits(env = {}, updates = {}) {
+  const current = await loadRegionExits(env);
+  const next = { ...current };
+  for (const [k, v] of Object.entries(updates || {})) {
+    const cc = normalizeRegionCode(k);
+    if (!getRegionMeta(cc)) continue;
+    const val = typeof v === "string" ? v.trim() : "";
+    if (val) {
+      next[cc] = val;
+      memoryRegionExits.set(cc, val);
+    } else {
+      delete next[cc];
+      memoryRegionExits.delete(cc);
+    }
+  }
+  const serialized = JSON.stringify(next);
+  if (env.DB && typeof env.DB.prepare === "function") {
+    try {
+      await env.DB.prepare(
+        "CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT)"
+      ).run();
+      await env.DB.prepare(
+        "INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value"
+      ).bind("region_exits", serialized).run();
+      return { backend: "D1", exits: next };
+    } catch {
+    }
+  }
+  if (env.KV && typeof env.KV.put === "function") {
+    try {
+      await env.KV.put("region_exits", serialized);
+      return { backend: "KV", exits: next };
+    } catch {
+    }
+  }
+  return { backend: "\u5185\u5B58\u4F1A\u8BDD (\u7ED1\u5B9A D1/KV \u53EF\u6C38\u4E45\u4FDD\u5B58)", exits: next };
+}
+function parseRegionExitSpec(rawSpec) {
+  if (!rawSpec || typeof rawSpec !== "string") {
+    return { upstreamProxy: "", proxyIP: "", nat64: "", kind: "direct" };
+  }
+  const tokens = rawSpec.split(/[\n,;]+/).map((s) => s.trim()).filter(Boolean);
+  const upstreams = [];
+  const proxyIPs = [];
+  let nat64 = "";
+  for (const token of tokens) {
+    if (/^nat64:/i.test(token)) {
+      const prefix = normalizeNat64Prefix(token.slice("nat64:".length) || "true");
+      if (prefix) nat64 = prefix;
+    } else if (/^(socks5?|https?):\/\//i.test(token) || token.includes("@")) {
+      if (parseUpstreamProxy(token)) upstreams.push(token);
+    } else if (parseProxyList(token).length > 0) {
+      proxyIPs.push(token);
+    }
+  }
+  const upstreamProxy = upstreams[0] || "";
+  const proxyIP = proxyIPs.join(",");
+  const parsedUp = parseUpstreamProxy(upstreamProxy);
+  const kind = parsedUp ? parsedUp.type : proxyIP ? "proxyip" : nat64 ? "nat64" : "direct";
+  return { upstreamProxy, proxyIP, nat64, kind };
+}
+function summarizeRegions(exitsMap = {}) {
+  return POPULAR_REGIONS.map((region) => {
+    const raw = exitsMap[region.code] || "";
+    const spec = parseRegionExitSpec(raw);
+    const hasExit = Boolean(raw);
+    let masked = "";
+    if (spec.upstreamProxy) {
+      masked = maskUpstreamProxy(spec.upstreamProxy);
+    } else if (spec.proxyIP) {
+      masked = spec.proxyIP;
+    } else if (spec.nat64) {
+      masked = `nat64:${spec.nat64}`;
+    }
+    return {
+      ...region,
+      configured: hasExit,
+      exitType: spec.kind,
+      maskedExit: masked
+    };
+  });
+}
+var BUILTIN_PROXYIPS = [
+  { id: "cmliu", value: "proxyip.cmliussss.net", label: "\u7EFC\u5408\u4E3B\u7EBF \xB7 cmliu", region: "GLOBAL", note: "\u793E\u533A\u9ED8\u8BA4\u4E3B\u7EBF\u8DEF\uFF08\u81EA\u52A8\u5747\u8861\uFF09" },
+  { id: "fxxk", value: "proxyip.fxxk.dedyn.io", label: "\u7ECF\u5178\u4E3B\u7EBF \xB7 fxxk", region: "GLOBAL", note: "edgetunnel \u7ECF\u5178\u901A\u7528\u7EBF" },
+  { id: "us", value: "proxyip.us.fxxk.dedyn.io", label: "\u{1F1FA}\u{1F1F8} \u7F8E\u56FD\u4E13\u7EBF", region: "US", note: "\u5317\u7F8E\u4F18\u5316\u7A7F\u900F\u8282\u70B9" },
+  { id: "sg", value: "proxyip.sg.fxxk.dedyn.io", label: "\u{1F1F8}\u{1F1EC} \u65B0\u52A0\u5761\u4E13\u7EBF", region: "SG", note: "\u4E1C\u5357\u4E9A\u4F4E\u5EF6\u8FDF\u8282\u70B9" },
+  { id: "jp", value: "proxyip.jp.fxxk.dedyn.io", label: "\u{1F1EF}\u{1F1F5} \u65E5\u672C\u4E13\u7EBF", region: "JP", note: "\u65E5\u672C\u4E1C\u4EAC/\u5927\u962A\u7A7F\u900F\u8282\u70B9" },
+  { id: "hk", value: "proxyip.hk.fxxk.dedyn.io", label: "\u{1F1ED}\u{1F1F0} \u9999\u6E2F\u4E13\u7EBF", region: "HK", note: "\u6E2F\u53F0\u4E9A\u592A\u7A7F\u900F\u8282\u70B9" },
+  { id: "kr", value: "proxyip.kr.fxxk.dedyn.io", label: "\u{1F1F0}\u{1F1F7} \u97E9\u56FD\u4E13\u7EBF", region: "KR", note: "\u9996\u5C14\u7EBF\u8DEF\u7A7F\u900F\u8282\u70B9" },
+  { id: "aliyun", value: "proxyip.aliyun.fxxk.dedyn.io", label: "\u2601\uFE0F \u963F\u91CC\u4E91\u4E13\u7EBF", region: "CLOUD", note: "\u963F\u91CC\u4E91 BGP \u4F18\u5316\u7A7F\u900F" },
+  { id: "oracle", value: "proxyip.oracle.fxxk.dedyn.io", label: "\u2601\uFE0F \u7532\u9AA8\u6587\u4E13\u7EBF", region: "CLOUD", note: "Oracle Cloud \u7A7F\u900F\u8282\u70B9" },
+  { id: "do", value: "proxyip.digitalocean.fxxk.dedyn.io", label: "\u2601\uFE0F DigitalOcean", region: "CLOUD", note: "DO \u591A\u533A\u7A7F\u900F\u8282\u70B9" }
+];
+var DEFAULT_PROXYIP = "proxyip.cmliussss.net,proxyip.fxxk.dedyn.io";
+var memoryRuntimeSettings = {};
+var RUNTIME_SETTING_KEYS = ["domain", "preferredIPs", "proxyIP", "nat64", "enableFragment", "includeNoTls"];
+function sanitizeDomainInput(raw) {
+  const s = String(raw || "").trim();
+  if (!s) return "";
+  try {
+    const candidate = /^[a-z]+:\/\//i.test(s) ? s : `https://${s}`;
+    const parsed = new URL(candidate);
+    return (parsed.hostname || "").replace(/^\[|\]$/g, "").trim();
+  } catch {
+    return s.replace(/^[a-z]+:\/\//i, "").split("/")[0].split(":")[0].trim();
+  }
+}
+async function loadRuntimeSettings(env = {}) {
+  const rawEnvProxy = env.PROXYIP !== void 0 ? String(env.PROXYIP).trim() : "";
+  const baseProxyIP = /^(?:none|off|disable)$/i.test(rawEnvProxy) ? "" : rawEnvProxy || DEFAULT_PROXYIP;
+  const base = {
+    domain: sanitizeDomainInput(env.DOMAIN || ""),
+    preferredIPs: String(env.PREFERRED_IPS || "").trim(),
+    proxyIP: baseProxyIP,
+    nat64: String(env.NAT64 || "").trim(),
+    enableFragment: env.ENABLE_FRAGMENT === "true" || env.ENABLE_FRAGMENT === "1",
+    includeNoTls: env.INCLUDE_NOTLS === "true" || env.INCLUDE_NOTLS === "1"
+  };
+  let persisted = null;
+  if (env.DB && typeof env.DB.prepare === "function") {
+    try {
+      const row = await env.DB.prepare("SELECT value FROM settings WHERE key = ?").bind("runtime_settings").first();
+      if (row && row.value) persisted = JSON.parse(String(row.value));
+    } catch {
+    }
+  }
+  if (!persisted && env.KV && typeof env.KV.get === "function") {
+    try {
+      const raw = await env.KV.get("runtime_settings");
+      if (raw) persisted = JSON.parse(raw);
+    } catch {
+    }
+  }
+  if (!persisted && Object.keys(memoryRuntimeSettings).length > 0) {
+    persisted = { ...memoryRuntimeSettings };
+  }
+  if (persisted && typeof persisted === "object") {
+    for (const k of RUNTIME_SETTING_KEYS) {
+      if (persisted[k] !== void 0 && persisted[k] !== null) {
+        if (k === "enableFragment" || k === "includeNoTls") {
+          base[k] = Boolean(persisted[k]);
+        } else if (k === "domain") {
+          base[k] = sanitizeDomainInput(persisted[k]);
+        } else {
+          base[k] = String(persisted[k]).trim();
+        }
+      }
+    }
+  }
+  return base;
+}
+async function saveRuntimeSettings(env = {}, updates = {}) {
+  const current = await loadRuntimeSettings(env);
+  const next = { ...current };
+  for (const k of RUNTIME_SETTING_KEYS) {
+    if (updates[k] === void 0) continue;
+    if (k === "enableFragment" || k === "includeNoTls") {
+      next[k] = Boolean(updates[k]);
+    } else if (k === "domain") {
+      next[k] = sanitizeDomainInput(updates[k]);
+    } else {
+      next[k] = String(updates[k] ?? "").trim();
+    }
+    memoryRuntimeSettings[k] = next[k];
+  }
+  const serialized = JSON.stringify(next);
+  if (env.DB && typeof env.DB.prepare === "function") {
+    try {
+      await env.DB.prepare(
+        "CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT)"
+      ).run();
+      await env.DB.prepare(
+        "INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value"
+      ).bind("runtime_settings", serialized).run();
+      return { backend: "D1", settings: next };
+    } catch {
+    }
+  }
+  if (env.KV && typeof env.KV.put === "function") {
+    try {
+      await env.KV.put("runtime_settings", serialized);
+      return { backend: "KV", settings: next };
+    } catch {
+    }
+  }
+  return { backend: "\u5185\u5B58\u4F1A\u8BDD (\u7ED1\u5B9A KV/D1 \u53EF\u6C38\u4E45\u4FDD\u5B58)", settings: next };
+}
+
+// src/proxy-handler.js
+function extractWsOverrides(requestUrl) {
+  const out = {};
+  try {
+    const url = new URL(requestUrl);
+    const qProxy = url.searchParams.get("proxyip") || url.searchParams.get("PROXYIP");
+    if (qProxy) out.proxyIP = qProxy;
+    const qSocks5 = url.searchParams.get("socks5") || url.searchParams.get("SOCKS5");
+    const qHttp = url.searchParams.get("http") || url.searchParams.get("HTTP");
+    if (qSocks5) out.upstreamProxy = qSocks5.includes("://") ? qSocks5 : `socks5://${qSocks5}`;
+    else if (qHttp) out.upstreamProxy = qHttp.includes("://") ? qHttp : `http://${qHttp}`;
+    const qRelay = url.searchParams.get("socks5relay");
+    if (qRelay === "1" || qRelay === "true") out.socks5Relay = true;
+    const qNat64 = url.searchParams.get("nat64");
+    if (qNat64) out.nat64 = qNat64;
+    const qRegion = url.searchParams.get("region") || url.searchParams.get("country");
+    if (qRegion) out.region = normalizeRegionCode(qRegion);
+    const qStrict = url.searchParams.get("strict");
+    if (qStrict === "1" || qStrict === "true") out.strictRegion = true;
+    const qLandingFirst = url.searchParams.get("landingFirst");
+    if (qLandingFirst === "1" || qLandingFirst === "true") out.landingFirst = true;
+    const path = decodeURIComponent(url.pathname);
+    const proxyMatch = path.match(/\/proxyip=([^/]+)/i);
+    if (proxyMatch && !out.proxyIP) out.proxyIP = proxyMatch[1];
+    const regionMatch = path.match(/\/region=([a-z]{2})/i);
+    if (regionMatch && !out.region) out.region = normalizeRegionCode(regionMatch[1]);
+    const socksMatch = path.match(/\/socks5=([^/]+)/i);
+    if (socksMatch && !out.upstreamProxy) {
+      out.upstreamProxy = socksMatch[1].includes("://") ? socksMatch[1] : `socks5://${socksMatch[1]}`;
+    }
+    const httpMatch = path.match(/\/http=([^/]+)/i);
+    if (httpMatch && !out.upstreamProxy) {
+      out.upstreamProxy = httpMatch[1].includes("://") ? httpMatch[1] : `http://${httpMatch[1]}`;
+    }
+  } catch {
+  }
+  return out;
+}
+function createProxyRuntime(connectFn) {
+  async function probeRegionEgress({
+    region = "",
+    regionExits = {},
+    proxyIP = "",
+    upstreamProxy = "",
+    socks5Relay = false,
+    nat64 = "",
+    landingFirst = false,
+    strictRegion = false,
+    dohUrl = ""
+  } = {}) {
+    const cc = normalizeRegionCode(region);
+    const rawSpec = cc && regionExits ? regionExits[cc] || "" : "";
+    const regionSpec = parseRegionExitSpec(rawSpec);
+    const dohUrls = dohUrl ? [dohUrl, "https://1.1.1.1/dns-query", "https://dns.google/dns-query"] : void 0;
+    return probeEgressIp({
+      connectFn,
+      proxyIP,
+      upstreamProxy,
+      socks5Relay,
+      nat64,
+      regionProxyIP: regionSpec.proxyIP,
+      regionUpstreamProxy: regionSpec.upstreamProxy,
+      regionNat64: regionSpec.nat64,
+      landingFirst,
+      strictRegion,
+      dohUrls
+    });
+  }
+  async function runConnectionDiagnostics({
+    proxyIP = "",
+    upstreamProxy = "",
+    socks5Relay = false,
+    nat64 = "",
+    landingFirst = false,
+    dohUrl = "",
+    testProxyIP = ""
+  } = {}) {
+    const dohUrls = dohUrl ? [dohUrl, "https://1.1.1.1/dns-query", "https://dns.google/dns-query"] : void 0;
+    return probeTrueConnection({
+      connectFn,
+      proxyIP,
+      upstreamProxy,
+      socks5Relay,
+      nat64,
+      landingFirst,
+      dohUrls,
+      testProxyIP
+    });
+  }
+  async function vlessOverWSHandler(request, expectedUUID, proxyOrOptions = "") {
+    const baseOpts = typeof proxyOrOptions === "string" ? { proxyIP: proxyOrOptions } : { ...proxyOrOptions || {} };
+    const overrides = extractWsOverrides(request.url);
+    const regionCode = overrides.region || normalizeRegionCode(baseOpts.region || "");
+    const rawRegionSpec = regionCode && baseOpts.regionExits ? baseOpts.regionExits[regionCode] || "" : "";
+    const regionSpec = parseRegionExitSpec(rawRegionSpec);
+    const trojanPasswords = Array.isArray(baseOpts.trojanPasswords) && baseOpts.trojanPasswords.length ? baseOpts.trojanPasswords : [expectedUUID].filter(Boolean);
+    const expectedTrojanHashes = [...new Set(trojanPasswords.filter(Boolean).map((pw) => sha224Hex(pw)))];
+    const ssPasswords = Array.isArray(baseOpts.ssPasswords) && baseOpts.ssPasswords.length ? baseOpts.ssPasswords : trojanPasswords;
+    const ssSpecs = buildShadowsocksKeySpecs(ssPasswords);
+    const opts = {
+      proxyIP: overrides.proxyIP || baseOpts.proxyIP || "",
+      upstreamProxy: overrides.upstreamProxy || baseOpts.upstreamProxy || "",
+      socks5Relay: overrides.socks5Relay ?? Boolean(baseOpts.socks5Relay),
+      nat64: overrides.nat64 || baseOpts.nat64 || "",
+      regionProxyIP: regionSpec.proxyIP,
+      regionUpstreamProxy: regionSpec.upstreamProxy,
+      regionNat64: regionSpec.nat64,
+      landingFirst: overrides.landingFirst ?? Boolean(baseOpts.landingFirst),
+      strictRegion: overrides.strictRegion ?? Boolean(baseOpts.strictRegion),
+      dohUrls: baseOpts.dohUrl ? [baseOpts.dohUrl, "https://1.1.1.1/dns-query", "https://dns.google/dns-query"] : void 0
+    };
+    const wsPair = typeof baseOpts.createWebSocketPair === "function" ? baseOpts.createWebSocketPair() : new WebSocketPair();
+    const [client, server] = Object.values(wsPair);
+    server.accept();
+    const earlyDataHeader = request.headers.get("sec-websocket-protocol") || "";
+    const earlyData = decodeEarlyData(earlyDataHeader);
+    let tcpBridge = null;
+    let ssCodec = null;
+    let protocolMode = "vless";
+    let isDnsQuery = false;
+    let udpHeaderSent = false;
+    let headerParsed = false;
+    let initialHeaderBuffer = new Uint8Array(0);
+    let vlessVersion = new Uint8Array([0, 0]);
+    const inboundStream = new ReadableStream({
+      start(controller) {
+        if (earlyData) {
+          controller.enqueue(earlyData);
+        }
+        server.addEventListener("message", (event) => {
+          controller.enqueue(event.data);
+        });
+        server.addEventListener("close", () => {
+          safeCloseWebSocket(server);
+          try {
+            controller.close();
+          } catch {
+          }
+        });
+        server.addEventListener("error", (err) => {
+          console.error("Server WS Error:", err);
+          try {
+            controller.error(err);
+          } catch {
+          }
+        });
+      },
+      cancel() {
+        safeCloseWebSocket(server);
+        if (tcpBridge) tcpBridge.close();
+      }
+    });
+    (async () => {
+      try {
+        const reader = inboundStream.getReader();
+        while (true) {
+          const { value, done } = await reader.read();
+          if (done) break;
+          if (!value) continue;
+          const chunk = toUint8Array(value);
+          if (!chunk.byteLength) continue;
+          if (!headerParsed) {
+            const combined = new Uint8Array(initialHeaderBuffer.length + chunk.length);
+            combined.set(initialHeaderBuffer, 0);
+            combined.set(chunk, initialHeaderBuffer.length);
+            initialHeaderBuffer = combined;
+            const parsed = await detectProxyProtocol(initialHeaderBuffer, {
+              expectedUUID,
+              expectedTrojanHashes,
+              ssSpecs
+            });
+            if (parsed.hasError) {
+              if (parsed.needMore && initialHeaderBuffer.byteLength < 4096) {
+                continue;
+              }
+              console.error("Proxy Header Error:", parsed.message);
+              safeCloseWebSocket(server);
+              return;
+            }
+            headerParsed = true;
+            protocolMode = parsed.protocol || "vless";
+            vlessVersion = parsed.version || new Uint8Array([0]);
+            ssCodec = parsed.ssCodec || null;
+            const initialPayload = protocolMode === "shadowsocks" ? parsed.initialPayload || new Uint8Array(0) : initialHeaderBuffer.subarray(parsed.payloadIndex);
+            initialHeaderBuffer = new Uint8Array(0);
+            if (parsed.isUDP) {
+              if (protocolMode === "trojan") {
+                isDnsQuery = true;
+                await handleTrojanUdpDns(server, initialPayload, opts.dohUrls);
+              } else if (parsed.remotePort === 53) {
+                isDnsQuery = true;
+                udpHeaderSent = await handleUdpDns(server, initialPayload, vlessVersion, opts.dohUrls, udpHeaderSent);
+              } else {
+                console.warn(`Non-DNS UDP requested: ${parsed.remoteAddress}:${parsed.remotePort}`);
+                safeCloseWebSocket(server);
+                return;
+              }
+              continue;
+            }
+            tcpBridge = await createResilientTcpBridge({
+              connectFn,
+              server,
+              targetHost: parsed.remoteAddress,
+              targetPort: parsed.remotePort,
+              initialPayload,
+              version: vlessVersion,
+              sendResponseHeader: protocolMode === "vless",
+              encodeDownstream: ssCodec ? (bytes) => ssCodec.encryptChunk(bytes) : null,
+              proxyIP: opts.proxyIP,
+              upstreamProxy: opts.upstreamProxy,
+              socks5Relay: opts.socks5Relay,
+              nat64: opts.nat64,
+              regionProxyIP: opts.regionProxyIP,
+              regionUpstreamProxy: opts.regionUpstreamProxy,
+              regionNat64: opts.regionNat64,
+              landingFirst: opts.landingFirst,
+              strictRegion: opts.strictRegion,
+              dohUrls: opts.dohUrls
+            });
+            if (!tcpBridge) {
+              safeCloseWebSocket(server);
+              return;
+            }
+          } else if (isDnsQuery) {
+            if (protocolMode === "trojan") {
+              await handleTrojanUdpDns(server, chunk, opts.dohUrls);
+            } else {
+              udpHeaderSent = await handleUdpDns(server, chunk, vlessVersion, opts.dohUrls, udpHeaderSent);
+            }
+          } else if (tcpBridge) {
+            if (ssCodec) {
+              const plain = await ssCodec.decryptChunk(chunk);
+              if (plain.byteLength) await tcpBridge.write(plain);
+            } else {
+              await tcpBridge.write(chunk);
+            }
+          }
+        }
+      } catch (err) {
+        console.error("Proxy loop exception:", err);
+      } finally {
+        safeCloseWebSocket(server);
+        if (tcpBridge) tcpBridge.close();
+      }
+    })();
+    const responseHeaders = new Headers();
+    if (earlyDataHeader) {
+      const firstProto = earlyDataHeader.split(",")[0].trim();
+      if (firstProto) responseHeaders.set("Sec-WebSocket-Protocol", firstProto);
+    }
+    if (typeof baseOpts.onServerReady === "function") {
+      baseOpts.onServerReady({ client, server, responseHeaders });
+      return { status: 101, client, server, headers: responseHeaders };
+    }
+    return new Response(null, {
+      status: 101,
+      webSocket: client,
+      headers: responseHeaders
+    });
+  }
+  return {
+    vlessOverWSHandler,
+    probeRegionEgress,
+    runConnectionDiagnostics
+  };
 }
 
 // src/nodes.js
-var DEFAULT_PREFERRED = [];
+var DEFAULT_PREFERRED = [
+  { addr: "104.16.132.229", port: 443, note: "\u4F18\u900901\xB7CF\u7535\u4FE1\u79FB\u52A8", tag: "best" },
+  { addr: "104.17.148.22", port: 443, note: "\u4F18\u900902\xB7CF\u901A\u7528", tag: "best" },
+  { addr: "104.18.21.81", port: 443, note: "\u4F18\u900903\xB7CF\u8054\u901A", tag: "best" },
+  { addr: "104.21.64.11", port: 443, note: "\u4F18\u900904\xB7CF\u8FB9\u7F18", tag: "stable" },
+  { addr: "104.24.22.15", port: 443, note: "\u4F18\u900905\xB7CF\u5747\u8861", tag: "stable" },
+  { addr: "172.64.155.12", port: 443, note: "\u4F18\u900906\xB7CF\u5317\u7F8E", tag: "stable" },
+  { addr: "172.67.180.33", port: 443, note: "\u4F18\u900907\xB7CF\u4E9A\u592A", tag: "best" },
+  { addr: "162.159.135.42", port: 443, note: "\u4F18\u900908\xB7CF\u9AD8\u901F", tag: "stable" },
+  { addr: "188.114.96.3", port: 443, note: "\u4F18\u900909\xB7CF\u6B27\u6D32", tag: "stable" },
+  { addr: "198.41.209.140", port: 443, note: "\u4F18\u900910\xB7CF\u5907\u7528", tag: "stable" }
+];
+var HTTP_PORTS = [80, 8080, 8880, 2052, 2082, 2086, 2095];
+var SS_METHOD = "aes-128-gcm";
 var DEFAULT_WS_PATH = "/?ed=2560";
+function buildRegionWsPath(baseWsPath, regionCode, strictRegion = false) {
+  let path = normalizeWsPath(baseWsPath);
+  if (regionCode) {
+    path += (path.includes("?") ? "&" : "?") + `region=${encodeURIComponent(regionCode)}`;
+  }
+  if (strictRegion) {
+    path += (path.includes("?") ? "&" : "?") + "strict=1";
+  }
+  return path;
+}
 function toBase64(str) {
   if (typeof btoa === "function") {
     return btoa(unescape(encodeURIComponent(str)));
@@ -311,6 +2391,9 @@ function toBase64(str) {
     return globalThis.Buffer.from(str).toString("base64");
   }
   return "";
+}
+function toBase64Url(str) {
+  return toBase64(str).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
 }
 function normalizeWsPath(p) {
   if (!p) return DEFAULT_WS_PATH;
@@ -322,61 +2405,328 @@ function normalizeWsPath(p) {
   }
   return path;
 }
+function splitAddrAndPort(rawAddr) {
+  const s = String(rawAddr || "").trim();
+  if (!s) return { addr: "", port: void 0 };
+  if (s.startsWith("[")) {
+    const end = s.indexOf("]");
+    if (end !== -1) {
+      const host = s.slice(1, end).trim();
+      const rest = s.slice(end + 1).trim();
+      if (rest.startsWith(":")) {
+        const p = Number(rest.slice(1));
+        if (Number.isInteger(p) && p >= 1 && p <= 65535) return { addr: host, port: p };
+      }
+      return { addr: host, port: void 0 };
+    }
+  }
+  const firstColon = s.indexOf(":");
+  const lastColon = s.lastIndexOf(":");
+  if (firstColon !== -1 && firstColon === lastColon) {
+    const host = s.slice(0, firstColon).trim();
+    const p = Number(s.slice(firstColon + 1).trim());
+    if (host && Number.isInteger(p) && p >= 1 && p <= 65535) {
+      return { addr: host, port: p };
+    }
+  }
+  return { addr: s, port: void 0 };
+}
+function formatUriHost(addr) {
+  if (!addr) return "";
+  if (addr.includes(":") && !addr.startsWith("[")) return `[${addr}]`;
+  return addr;
+}
 function parsePreferred(envValue) {
   if (!envValue) return [];
-  const items = String(envValue).split(/[\n,]+/).map((s) => s.trim()).filter(Boolean).map((s) => {
-    const [addr, note] = s.split("#");
-    return { addr: addr.trim(), note: (note || "\u81EA\u5B9A\u4E49").trim() };
-  });
-  return items.length ? items : DEFAULT_PREFERRED;
+  const raw = String(envValue).trim();
+  if (!raw || /^(?:direct|host)$/i.test(raw)) return [];
+  const items = raw.split(/[\n,]+/).map((s) => s.trim()).filter(Boolean).map((s) => {
+    const hashIndex = s.indexOf("#");
+    const rawAddr = hashIndex === -1 ? s : s.slice(0, hashIndex);
+    const rawNote = hashIndex === -1 ? "" : s.slice(hashIndex + 1);
+    const { addr, port } = splitAddrAndPort(rawAddr);
+    return { addr, port, note: (rawNote || "\u81EA\u5B9A\u4E49").trim() };
+  }).filter((item) => Boolean(item.addr));
+  return items;
 }
-function vlessLink({ uuid, address, port, host, name, wsPath }) {
+function vlessLink({ uuid, address, port, host, name, wsPath, enableFragment = false }) {
+  const useTls = !HTTP_PORTS.includes(Number(port));
   const params = new URLSearchParams({
     encryption: "none",
-    security: "tls",
-    sni: host,
-    fp: "randomized",
-    alpn: "h2,http/1.1",
+    security: useTls ? "tls" : "none",
+    ...useTls ? {
+      sni: host,
+      fp: "chrome",
+      alpn: "http/1.1",
+      ...enableFragment ? { fragment: "10-20,10-20,tlshello" } : {}
+    } : {},
     type: "ws",
     host,
     path: wsPath || DEFAULT_WS_PATH
   });
-  return `vless://${uuid}@${address}:${port}?${params.toString()}#${encodeURIComponent(name)}`;
+  return `vless://${uuid}@${formatUriHost(address)}:${port}?${params.toString()}#${encodeURIComponent(name)}`;
+}
+function trojanLink({ password, address, port, host, name, wsPath, enableFragment = false }) {
+  const useTls = !HTTP_PORTS.includes(Number(port));
+  const params = new URLSearchParams({
+    security: useTls ? "tls" : "none",
+    ...useTls ? {
+      sni: host,
+      fp: "chrome",
+      alpn: "http/1.1",
+      allowInsecure: "0",
+      ...enableFragment ? { fragment: "10-20,10-20,tlshello" } : {}
+    } : {},
+    type: "ws",
+    host,
+    path: wsPath || DEFAULT_WS_PATH
+  });
+  return `trojan://${encodeURIComponent(password)}@${formatUriHost(address)}:${port}?${params.toString()}#${encodeURIComponent(name)}`;
+}
+function shadowsocksLink({ method = SS_METHOD, password, address, port, host, name, wsPath }) {
+  const useTls = !HTTP_PORTS.includes(Number(port));
+  const userInfo = `${method}:${password}`;
+  const base64User = toBase64Url(userInfo);
+  const resolvedPath = wsPath || DEFAULT_WS_PATH;
+  const pluginOpts = useTls ? `v2ray-plugin;mode=websocket;tls;host=${host};path=${resolvedPath}` : `v2ray-plugin;mode=websocket;host=${host};path=${resolvedPath}`;
+  const pluginParam = encodeURIComponent(pluginOpts);
+  return `ss://${base64User}@${formatUriHost(address)}:${port}/?plugin=${pluginParam}#${encodeURIComponent(name)}`;
+}
+function escapeYaml(str) {
+  return String(str ?? "").replace(/\\/g, "\\\\").replace(/"/g, '\\"');
+}
+function resolveEndpoints(cfg) {
+  const rawPref = String(cfg.preferred || "").trim();
+  if (/^(?:direct|host)$/i.test(rawPref)) {
+    return [{ addr: cfg.host, port: 443, note: "\u76F4\u8FDE\u5165\u53E3", tag: "stable" }];
+  }
+  const preferred = parsePreferred(cfg.preferred);
+  if (preferred.length) return preferred;
+  return DEFAULT_PREFERRED;
 }
 function buildNodes(cfg) {
   const uuid = cfg.uuid;
   const host = cfg.host;
-  const preferred = parsePreferred(cfg.preferred);
-  const endpoints = preferred.length ? preferred : [{
-    addr: host,
-    note: "\u90E8\u7F72\u57DF\u540D\u9ED8\u8BA4\u5165\u53E3\uFF08\u8BF7\u4ECE\u5927\u9646\u7F51\u7EDC\u5B9E\u6D4B\uFF09",
-    tag: "stable",
-    port: 443
-  }];
-  const wsPath = normalizeWsPath(cfg.wsPath);
-  const requestedCount = Math.max(1, Math.min(Number(cfg.count) || endpoints.length, 50));
-  const count = preferred.length ? requestedCount : 1;
+  const baseEndpoints = resolveEndpoints(cfg);
+  const noTlsRequested = Boolean(cfg.includeNoTls) && !baseEndpoints.some((e) => HTTP_PORTS.includes(Number(e.port)));
+  const regionExits = cfg.regionExits || {};
+  const strictRegion = Boolean(cfg.strictRegion);
+  const enableFragment = Boolean(cfg.enableFragment);
+  const regionFilter = cfg.region ? String(cfg.region).split(/[\s,]+/).map((s) => s.trim().toUpperCase()).filter(Boolean) : null;
+  const activeRegions = regionFilter?.length ? POPULAR_REGIONS.filter((r) => regionFilter.includes(r.code)) : POPULAR_REGIONS;
+  const regionPool = activeRegions.length ? activeRegions : POPULAR_REGIONS;
+  const defaultCount = Math.max(regionPool.length, baseEndpoints.length, 10);
+  const count = Math.max(1, Math.min(Number(cfg.count) || defaultCount, 50));
   const vless = [];
   for (let i = 0; i < count; i++) {
-    const p = endpoints[i % endpoints.length];
-    const port = p.port || 443;
+    const p = baseEndpoints[i % baseEndpoints.length];
+    const region = regionPool[i % regionPool.length];
+    const exitRaw = regionExits[region.code] || "";
+    const exitSpec = parseRegionExitSpec(exitRaw);
+    const port = Number(p.port) || 443;
+    const tls = !HTTP_PORTS.includes(port);
     const indexStr = String(i + 1).padStart(2, "0");
-    const name = `\u5317\u6781\u72D0-VLESS-${indexStr}-${p.note}`;
+    const landingTag = exitRaw ? `\u72EC\u7ACB\u843D\u5730:${exitSpec.kind.toUpperCase()}` : p.note;
+    const name = `\u5317\u6781\u72D0-${indexStr}-${region.flag}${region.name}-${landingTag}`;
+    const nodeWsPath = buildRegionWsPath(cfg.wsPath, region.code, strictRegion && Boolean(exitRaw));
     vless.push({
       type: "vless",
       name,
+      region: region.code,
+      regionFlag: region.flag,
+      regionName: region.name,
+      landingConfigured: Boolean(exitRaw),
+      landingType: exitSpec.kind,
       address: p.addr,
       port,
-      isBest: p.tag === "best" || p.note.includes("\u6700\u4F73\u63A8\u8350"),
-      link: vlessLink({ uuid, address: p.addr, port, host, name, wsPath })
+      tls,
+      wsPath: nodeWsPath,
+      isBest: Boolean(exitRaw) || p.tag === "best" || p.note.includes("\u4F18\u9009"),
+      link: vlessLink({ uuid, address: p.addr, port, host, name, wsPath: nodeWsPath, enableFragment })
     });
+  }
+  if (noTlsRequested) {
+    for (let i = 0; i < count; i++) {
+      const p = baseEndpoints[i % baseEndpoints.length];
+      const region = regionPool[i % regionPool.length];
+      const exitRaw = regionExits[region.code] || "";
+      const exitSpec = parseRegionExitSpec(exitRaw);
+      const indexStr = String(count + i + 1).padStart(2, "0");
+      const landingTag = exitRaw ? `\u72EC\u7ACB\u843D\u5730:${exitSpec.kind.toUpperCase()}-80` : `${p.note}-\u514DTLS(80)`;
+      const name = `\u5317\u6781\u72D0-${indexStr}-${region.flag}${region.name}-${landingTag}`;
+      const nodeWsPath = buildRegionWsPath(cfg.wsPath, region.code, strictRegion && Boolean(exitRaw));
+      vless.push({
+        type: "vless",
+        name,
+        region: region.code,
+        regionFlag: region.flag,
+        regionName: region.name,
+        landingConfigured: Boolean(exitRaw),
+        landingType: exitSpec.kind,
+        address: p.addr,
+        port: 80,
+        tls: false,
+        wsPath: nodeWsPath,
+        isBest: false,
+        link: vlessLink({ uuid, address: p.addr, port: 80, host, name, wsPath: nodeWsPath, enableFragment: false })
+      });
+    }
+  }
+  const trojanPassword = String(cfg.password || cfg.trojanPassword || cfg.uuid || "");
+  const trojan = [];
+  for (let i = 0; i < count; i++) {
+    const p = baseEndpoints[i % baseEndpoints.length];
+    const region = regionPool[i % regionPool.length];
+    const exitRaw = regionExits[region.code] || "";
+    const exitSpec = parseRegionExitSpec(exitRaw);
+    const port = Number(p.port) || 443;
+    const tls = !HTTP_PORTS.includes(port);
+    const indexStr = String(i + 1).padStart(2, "0");
+    const landingTag = exitRaw ? `\u72EC\u7ACB\u843D\u5730:${exitSpec.kind.toUpperCase()}` : p.note;
+    const name = `\u5317\u6781\u72D0-Trojan-${indexStr}-${region.flag}${region.name}-${landingTag}`;
+    const nodeWsPath = buildRegionWsPath(cfg.wsPath, region.code, strictRegion && Boolean(exitRaw));
+    trojan.push({
+      type: "trojan",
+      name,
+      region: region.code,
+      regionFlag: region.flag,
+      regionName: region.name,
+      landingConfigured: Boolean(exitRaw),
+      landingType: exitSpec.kind,
+      address: p.addr,
+      port,
+      tls,
+      wsPath: nodeWsPath,
+      isBest: Boolean(exitRaw) || p.tag === "best" || p.note.includes("\u4F18\u9009"),
+      link: trojanLink({
+        password: trojanPassword,
+        address: p.addr,
+        port,
+        host,
+        name,
+        wsPath: nodeWsPath,
+        enableFragment
+      })
+    });
+  }
+  if (noTlsRequested) {
+    for (let i = 0; i < count; i++) {
+      const p = baseEndpoints[i % baseEndpoints.length];
+      const region = regionPool[i % regionPool.length];
+      const exitRaw = regionExits[region.code] || "";
+      const exitSpec = parseRegionExitSpec(exitRaw);
+      const indexStr = String(count + i + 1).padStart(2, "0");
+      const landingTag = exitRaw ? `\u72EC\u7ACB\u843D\u5730:${exitSpec.kind.toUpperCase()}-80` : `${p.note}-\u514DTLS(80)`;
+      const name = `\u5317\u6781\u72D0-Trojan-${indexStr}-${region.flag}${region.name}-${landingTag}`;
+      const nodeWsPath = buildRegionWsPath(cfg.wsPath, region.code, strictRegion && Boolean(exitRaw));
+      trojan.push({
+        type: "trojan",
+        name,
+        region: region.code,
+        regionFlag: region.flag,
+        regionName: region.name,
+        landingConfigured: Boolean(exitRaw),
+        landingType: exitSpec.kind,
+        address: p.addr,
+        port: 80,
+        tls: false,
+        wsPath: nodeWsPath,
+        isBest: false,
+        link: trojanLink({
+          password: trojanPassword,
+          address: p.addr,
+          port: 80,
+          host,
+          name,
+          wsPath: nodeWsPath,
+          enableFragment: false
+        })
+      });
+    }
+  }
+  const ssPassword = String(cfg.ssPassword || cfg.password || cfg.trojanPassword || cfg.uuid || "");
+  const ssMethod = String(cfg.ssMethod || SS_METHOD);
+  const shadowsocks = [];
+  for (let i = 0; i < count; i++) {
+    const p = baseEndpoints[i % baseEndpoints.length];
+    const region = regionPool[i % regionPool.length];
+    const exitRaw = regionExits[region.code] || "";
+    const exitSpec = parseRegionExitSpec(exitRaw);
+    const port = Number(p.port) || 443;
+    const tls = !HTTP_PORTS.includes(port);
+    const indexStr = String(i + 1).padStart(2, "0");
+    const landingTag = exitRaw ? `\u72EC\u7ACB\u843D\u5730:${exitSpec.kind.toUpperCase()}` : p.note;
+    const name = `\u5317\u6781\u72D0-SS-${indexStr}-${region.flag}${region.name}-${landingTag}`;
+    const nodeWsPath = buildRegionWsPath(cfg.wsPath, region.code, strictRegion && Boolean(exitRaw));
+    shadowsocks.push({
+      type: "ss",
+      method: ssMethod,
+      password: ssPassword,
+      name,
+      region: region.code,
+      regionFlag: region.flag,
+      regionName: region.name,
+      landingConfigured: Boolean(exitRaw),
+      landingType: exitSpec.kind,
+      address: p.addr,
+      port,
+      tls,
+      wsPath: nodeWsPath,
+      isBest: Boolean(exitRaw) || p.tag === "best" || p.note.includes("\u4F18\u9009"),
+      link: shadowsocksLink({
+        method: ssMethod,
+        password: ssPassword,
+        address: p.addr,
+        port,
+        host,
+        name,
+        wsPath: nodeWsPath
+      })
+    });
+  }
+  if (noTlsRequested) {
+    for (let i = 0; i < count; i++) {
+      const p = baseEndpoints[i % baseEndpoints.length];
+      const region = regionPool[i % regionPool.length];
+      const exitRaw = regionExits[region.code] || "";
+      const exitSpec = parseRegionExitSpec(exitRaw);
+      const indexStr = String(count + i + 1).padStart(2, "0");
+      const landingTag = exitRaw ? `\u72EC\u7ACB\u843D\u5730:${exitSpec.kind.toUpperCase()}-80` : `${p.note}-\u514DTLS(80)`;
+      const name = `\u5317\u6781\u72D0-SS-${indexStr}-${region.flag}${region.name}-${landingTag}`;
+      const nodeWsPath = buildRegionWsPath(cfg.wsPath, region.code, strictRegion && Boolean(exitRaw));
+      shadowsocks.push({
+        type: "ss",
+        method: ssMethod,
+        password: ssPassword,
+        name,
+        region: region.code,
+        regionFlag: region.flag,
+        regionName: region.name,
+        landingConfigured: Boolean(exitRaw),
+        landingType: exitSpec.kind,
+        address: p.addr,
+        port: 80,
+        tls: false,
+        wsPath: nodeWsPath,
+        isBest: false,
+        link: shadowsocksLink({
+          method: ssMethod,
+          password: ssPassword,
+          address: p.addr,
+          port: 80,
+          host,
+          name,
+          wsPath: nodeWsPath
+        })
+      });
+    }
   }
   const empty = [];
   return {
     vless,
     vmess: empty,
-    trojan: empty,
-    shadowsocks: empty,
+    trojan,
+    shadowsocks,
     socks: empty,
     http: empty,
     wireguard: empty,
@@ -385,111 +2735,174 @@ function buildNodes(cfg) {
     items: vless
   };
 }
+function buildShadowsocksNodes(cfg) {
+  return buildNodes(cfg).shadowsocks;
+}
 function buildSingboxOutbounds(cfg) {
   const nodes = buildNodes(cfg);
   const outbounds = [];
   for (const n of nodes.vless) {
-    outbounds.push({
+    const outbound = {
       type: "vless",
       tag: n.name,
       server: n.address,
       server_port: n.port,
       uuid: cfg.uuid,
       flow: "",
-      tls: {
-        enabled: true,
-        server_name: cfg.host,
-        utls: { enabled: true, fingerprint: "chrome" }
-      },
       transport: {
         type: "ws",
-        path: normalizeWsPath(cfg.wsPath),
+        path: n.wsPath || normalizeWsPath(cfg.wsPath),
         headers: { Host: cfg.host },
         max_early_data: 2560,
         early_data_header_name: "Sec-WebSocket-Protocol"
       }
-    });
-  }
-  for (const n of nodes.vmess) {
-    outbounds.push({
-      type: "vmess",
-      tag: n.name,
-      server: n.address,
-      server_port: n.port,
-      uuid: cfg.uuid,
-      security: "auto",
-      alter_id: 0,
-      tls: {
+    };
+    if (n.tls !== false) {
+      outbound.tls = {
         enabled: true,
-        server_name: cfg.host
-      },
-      transport: {
-        type: "ws",
-        path: normalizeWsPath(cfg.wsPath),
-        headers: { Host: cfg.host }
-      }
-    });
+        server_name: cfg.host,
+        alpn: ["http/1.1"],
+        utls: { enabled: true, fingerprint: "chrome" }
+      };
+    }
+    outbounds.push(outbound);
   }
   for (const n of nodes.trojan) {
-    outbounds.push({
+    const trojanOutbound = {
       type: "trojan",
       tag: n.name,
       server: n.address,
       server_port: n.port,
-      password: cfg.password || cfg.uuid,
-      tls: {
-        enabled: true,
-        server_name: cfg.host
-      },
+      password: cfg.password || cfg.trojanPassword || cfg.uuid,
       transport: {
         type: "ws",
-        path: normalizeWsPath(cfg.wsPath),
+        path: n.wsPath || normalizeWsPath(cfg.wsPath),
         headers: { Host: cfg.host }
       }
-    });
-  }
-  for (const n of nodes.wireguard) {
-    outbounds.push({
-      type: "wireguard",
-      tag: n.name,
-      server: n.address,
-      server_port: n.port,
-      system_interface: false,
-      interface_name: "wg0",
-      local_address: ["172.16.0.2/32", "2606:4700:110:8757:68b8:dfc4:405a:cb01/128"],
-      private_key: "<YOUR_WARP_PRIVATE_KEY>",
-      peer_public_key: "bmXOC+F1FxEMF9dyiK2H5/1SUtzH0JuVo51h2wMbgyo="
-    });
-  }
-  for (const n of nodes.hysteria2) {
-    outbounds.push({
-      type: "hysteria2",
-      tag: n.name,
-      server: n.address,
-      server_port: n.port,
-      password: cfg.password || cfg.uuid,
-      tls: {
+    };
+    if (n.tls !== false) {
+      trojanOutbound.tls = {
         enabled: true,
         server_name: cfg.host,
-        insecure: true
-      }
+        alpn: ["http/1.1"],
+        utls: { enabled: true, fingerprint: "chrome" }
+      };
+    }
+    outbounds.push(trojanOutbound);
+  }
+  for (const n of nodes.shadowsocks) {
+    const path = n.wsPath || normalizeWsPath(cfg.wsPath);
+    outbounds.push({
+      type: "shadowsocks",
+      tag: n.name,
+      server: n.address,
+      server_port: n.port,
+      method: n.method || SS_METHOD,
+      password: n.password,
+      plugin: "v2ray-plugin",
+      plugin_opts: n.tls !== false ? `tls;host=${cfg.host};path=${path}` : `host=${cfg.host};path=${path}`
     });
   }
   return JSON.stringify(outbounds, null, 2);
 }
-function buildSingboxLocalProxyConfig(cfg) {
+function buildSingboxShadowsocksOutbounds(cfg) {
+  const ssNodes = buildShadowsocksNodes(cfg);
+  const outbounds = ssNodes.map((n) => {
+    const path = n.wsPath || normalizeWsPath(cfg.wsPath);
+    return {
+      type: "shadowsocks",
+      tag: n.name,
+      server: n.address,
+      server_port: n.port,
+      method: n.method || SS_METHOD,
+      password: n.password,
+      plugin: "v2ray-plugin",
+      plugin_opts: n.tls !== false ? `tls;host=${cfg.host};path=${path}` : `host=${cfg.host};path=${path}`
+    };
+  });
+  return JSON.stringify(outbounds, null, 2);
+}
+function buildClashShadowsocksProxies(cfg) {
+  const ssNodes = buildShadowsocksNodes(cfg);
+  if (!ssNodes.length) return "proxies: []";
+  const lines = ["proxies:"];
+  for (const n of ssNodes) {
+    const useTls = n.tls !== false;
+    lines.push(`  - name: "${escapeYaml(n.name)}"`);
+    lines.push(`    type: ss`);
+    lines.push(`    server: ${n.address}`);
+    lines.push(`    port: ${n.port}`);
+    lines.push(`    cipher: ${n.method || SS_METHOD}`);
+    lines.push(`    password: "${escapeYaml(n.password)}"`);
+    lines.push(`    plugin: v2ray-plugin`);
+    lines.push(`    plugin-opts:`);
+    lines.push(`      mode: websocket`);
+    lines.push(`      tls: ${useTls ? "true" : "false"}`);
+    lines.push(`      host: ${cfg.host}`);
+    if (useTls) lines.push(`      servername: ${cfg.host}`);
+    lines.push(`      path: "${escapeYaml(n.wsPath || normalizeWsPath(cfg.wsPath))}"`);
+    lines.push(`    udp: false`);
+  }
+  lines.push("");
+  lines.push("proxy-groups:");
+  lines.push('  - name: "\u{1F510} \u5317\u6781\u72D0-Shadowsocks"');
+  lines.push("    type: select");
+  lines.push("    proxies:");
+  lines.push('      - "\u26A1 SS\u81EA\u52A8\u6D4B\u901F"');
+  for (const n of ssNodes) {
+    lines.push(`      - "${escapeYaml(n.name)}"`);
+  }
+  lines.push('  - name: "\u26A1 SS\u81EA\u52A8\u6D4B\u901F"');
+  lines.push("    type: url-test");
+  lines.push("    url: https://www.gstatic.com/generate_204");
+  lines.push("    interval: 300");
+  lines.push("    proxies:");
+  for (const n of ssNodes) {
+    lines.push(`      - "${escapeYaml(n.name)}"`);
+  }
+  return lines.join("\n");
+}
+function buildSingboxClientConfig(cfg) {
   const outbounds = JSON.parse(buildSingboxOutbounds(cfg));
-  if (!outbounds.length) throw new Error("\u6CA1\u6709\u53EF\u7528\u7684 VLESS \u51FA\u7AD9\u914D\u7F6E");
-  const vlessTag = outbounds[0].tag;
+  if (!outbounds.length) throw new Error("\u6CA1\u6709\u53EF\u7528\u7684\u51FA\u7AD9\u914D\u7F6E");
+  const tags = outbounds.map((o) => o.tag);
   return JSON.stringify(
     {
       log: { level: "warn" },
+      dns: {
+        servers: [
+          { tag: "remote-doh", address: "https://1.1.1.1/dns-query", detour: "\u{1F680} \u5317\u6781\u72D0-\u5168\u7403\u5207\u6362" }
+        ],
+        strategy: "prefer_ipv4"
+      },
       inbounds: [
         { type: "http", tag: "local-http", listen: "127.0.0.1", listen_port: 2080 },
-        { type: "socks", tag: "local-socks5", listen: "127.0.0.1", listen_port: 1080 }
+        { type: "socks", tag: "local-socks", listen: "127.0.0.1", listen_port: 1080 }
       ],
-      outbounds,
-      route: { final: vlessTag, auto_detect_interface: true }
+      outbounds: [
+        {
+          type: "selector",
+          tag: "\u{1F680} \u5317\u6781\u72D0-\u5168\u7403\u5207\u6362",
+          outbounds: ["\u26A1 \u81EA\u52A8\u4F18\u9009", ...tags],
+          default: "\u26A1 \u81EA\u52A8\u4F18\u9009"
+        },
+        {
+          type: "urltest",
+          tag: "\u26A1 \u81EA\u52A8\u4F18\u9009",
+          outbounds: tags,
+          url: "https://www.gstatic.com/generate_204",
+          interval: "5m",
+          tolerance: 50
+        },
+        ...outbounds,
+        { type: "direct", tag: "direct" },
+        { type: "dns", tag: "dns-out" }
+      ],
+      route: {
+        rules: [{ protocol: "dns", outbound: "dns-out" }],
+        final: "\u{1F680} \u5317\u6781\u72D0-\u5168\u7403\u5207\u6362",
+        auto_detect_interface: true
+      }
     },
     null,
     2
@@ -499,6 +2912,7 @@ function buildClashMetaProxies(cfg) {
   const nodes = buildNodes(cfg);
   const proxies = [];
   for (const n of nodes.vless) {
+    const useTls = n.tls !== false;
     proxies.push({
       name: n.name,
       type: "vless",
@@ -506,12 +2920,11 @@ function buildClashMetaProxies(cfg) {
       port: n.port,
       uuid: cfg.uuid,
       cipher: "auto",
-      tls: true,
-      "client-fingerprint": "chrome",
-      servername: cfg.host,
+      tls: useTls,
+      ...useTls ? { "client-fingerprint": "chrome", servername: cfg.host, alpn: ["http/1.1"] } : {},
       network: "ws",
       "ws-opts": {
-        path: normalizeWsPath(cfg.wsPath),
+        path: n.wsPath || normalizeWsPath(cfg.wsPath),
         headers: { Host: cfg.host },
         "max-early-data": 2560,
         "early-data-header-name": "Sec-WebSocket-Protocol"
@@ -519,76 +2932,104 @@ function buildClashMetaProxies(cfg) {
       udp: true
     });
   }
-  for (const n of nodes.vmess) {
-    proxies.push({
-      name: n.name,
-      type: "vmess",
-      server: n.address,
-      port: n.port,
-      uuid: cfg.uuid,
-      alterId: 0,
-      cipher: "auto",
-      tls: true,
-      servername: cfg.host,
-      network: "ws",
-      "ws-opts": {
-        path: normalizeWsPath(cfg.wsPath),
-        headers: { Host: cfg.host }
-      },
-      udp: true
-    });
-  }
   for (const n of nodes.trojan) {
+    const useTls = n.tls !== false;
     proxies.push({
       name: n.name,
       type: "trojan",
       server: n.address,
       port: n.port,
-      password: cfg.password || cfg.uuid,
-      sni: cfg.host,
+      password: cfg.password || cfg.trojanPassword || cfg.uuid,
+      ...useTls ? { sni: cfg.host, "client-fingerprint": "chrome", alpn: ["http/1.1"] } : {},
       network: "ws",
       "ws-opts": {
-        path: normalizeWsPath(cfg.wsPath),
+        path: n.wsPath || normalizeWsPath(cfg.wsPath),
         headers: { Host: cfg.host }
       },
       udp: true
     });
   }
-  for (const n of nodes.hysteria2) {
+  for (const n of nodes.shadowsocks) {
+    const useTls = n.tls !== false;
     proxies.push({
       name: n.name,
-      type: "hysteria2",
+      type: "ss",
       server: n.address,
       port: n.port,
-      password: cfg.password || cfg.uuid,
-      sni: cfg.host,
-      "skip-cert-verify": true,
-      alpn: ["h3"]
+      cipher: n.method || SS_METHOD,
+      password: n.password,
+      plugin: "v2ray-plugin",
+      "plugin-opts": {
+        mode: "websocket",
+        tls: useTls,
+        host: cfg.host,
+        ...useTls ? { servername: cfg.host } : {},
+        path: n.wsPath || normalizeWsPath(cfg.wsPath)
+      },
+      udp: false
     });
   }
   const yamlLines = ["proxies:"];
   for (const p of proxies) {
-    yamlLines.push(`  - name: "${p.name}"`);
+    yamlLines.push(`  - name: "${escapeYaml(p.name)}"`);
     yamlLines.push(`    type: ${p.type}`);
     yamlLines.push(`    server: ${p.server}`);
     yamlLines.push(`    port: ${p.port}`);
     if (p.uuid) yamlLines.push(`    uuid: ${p.uuid}`);
-    if (p.password) yamlLines.push(`    password: "${p.password}"`);
-    if (p.alterId !== void 0) yamlLines.push(`    alterId: ${p.alterId}`);
+    if (p.password) yamlLines.push(`    password: "${escapeYaml(p.password)}"`);
     if (p.cipher) yamlLines.push(`    cipher: ${p.cipher}`);
     if (p.tls) yamlLines.push(`    tls: true`);
     if (p.servername) yamlLines.push(`    servername: ${p.servername}`);
     if (p.sni) yamlLines.push(`    sni: ${p.sni}`);
+    if (Array.isArray(p.alpn) && p.alpn.length) {
+      yamlLines.push(`    alpn:`);
+      for (const a of p.alpn) yamlLines.push(`      - ${a}`);
+    }
     if (p["client-fingerprint"]) yamlLines.push(`    client-fingerprint: ${p["client-fingerprint"]}`);
     if (p.network) yamlLines.push(`    network: ${p.network}`);
-    if (p["skip-cert-verify"]) yamlLines.push(`    skip-cert-verify: true`);
     if (p["ws-opts"]) {
       yamlLines.push(`    ws-opts:`);
-      yamlLines.push(`      path: "${p["ws-opts"].path}"`);
+      yamlLines.push(`      path: "${escapeYaml(p["ws-opts"].path)}"`);
       yamlLines.push(`      headers:`);
       yamlLines.push(`        Host: ${p["ws-opts"].headers.Host}`);
+      if (p["ws-opts"]["max-early-data"]) {
+        yamlLines.push(`      max-early-data: ${p["ws-opts"]["max-early-data"]}`);
+      }
+      if (p["ws-opts"]["early-data-header-name"]) {
+        yamlLines.push(`      early-data-header-name: ${p["ws-opts"]["early-data-header-name"]}`);
+      }
+    }
+    if (p.plugin) {
+      yamlLines.push(`    plugin: ${p.plugin}`);
+      if (p["plugin-opts"]) {
+        yamlLines.push(`    plugin-opts:`);
+        yamlLines.push(`      mode: ${p["plugin-opts"].mode}`);
+        yamlLines.push(`      tls: ${p["plugin-opts"].tls ? "true" : "false"}`);
+        yamlLines.push(`      host: ${p["plugin-opts"].host}`);
+        if (p["plugin-opts"].servername) yamlLines.push(`      servername: ${p["plugin-opts"].servername}`);
+        yamlLines.push(`      path: "${escapeYaml(p["plugin-opts"].path)}"`);
+      }
     }
     if (p.udp) yamlLines.push(`    udp: true`);
+  }
+  if (proxies.length) {
+    yamlLines.push("");
+    yamlLines.push("proxy-groups:");
+    yamlLines.push('  - name: "\u{1F680} \u5317\u6781\u72D0\u5168\u7403\u8282\u70B9"');
+    yamlLines.push("    type: select");
+    yamlLines.push("    proxies:");
+    yamlLines.push('      - "\u26A1 \u81EA\u52A8\u6D4B\u901F"');
+    for (const p of proxies) {
+      yamlLines.push(`      - "${escapeYaml(p.name)}"`);
+    }
+    yamlLines.push('  - name: "\u26A1 \u81EA\u52A8\u6D4B\u901F"');
+    yamlLines.push("    type: url-test");
+    yamlLines.push("    url: https://www.gstatic.com/generate_204");
+    yamlLines.push("    interval: 300");
+    yamlLines.push("    proxies:");
+    for (const p of proxies) {
+      yamlLines.push(`      - "${escapeYaml(p.name)}"`);
+    }
   }
   return yamlLines.join("\n");
 }
@@ -611,6 +3052,7 @@ function buildSubscription(cfg, type = "all") {
       targetNodes = nodes.shadowsocks;
       break;
     case "socks":
+    case "socks5":
       targetNodes = nodes.socks;
       break;
     case "http":
@@ -630,11 +3072,39 @@ function buildSubscription(cfg, type = "all") {
       break;
     case "all":
     default:
-      targetNodes = nodes.vless;
+      targetNodes = [...nodes.vless, ...nodes.trojan, ...nodes.shadowsocks];
       break;
   }
   const plain = targetNodes.map((n) => n.link).join("\n");
   return toBase64(plain);
+}
+function buildXrayVisionTemplate({ uuid, domain = "your-vps-domain.example.com" }) {
+  return JSON.stringify(
+    {
+      inbounds: [{ listen: "127.0.0.1", port: 10808, protocol: "socks", settings: { udp: true } }],
+      outbounds: [
+        {
+          protocol: "vless",
+          settings: {
+            vnext: [
+              {
+                address: domain,
+                port: 443,
+                users: [{ id: uuid, encryption: "none", flow: "xtls-rprx-vision" }]
+              }
+            ]
+          },
+          streamSettings: {
+            network: "tcp",
+            security: "tls",
+            tlsSettings: { serverName: domain, fingerprint: "chrome", alpn: ["h2", "http/1.1"] }
+          }
+        }
+      ]
+    },
+    null,
+    2
+  );
 }
 
 // src/auth.js
@@ -715,16 +3185,55 @@ function timingSafeEqual(a, b) {
   }
   return result === 0;
 }
+var loginAttempts = /* @__PURE__ */ new Map();
+var MAX_LOGIN_FAILURES = 8;
+var LOGIN_WINDOW_MS = 10 * 60 * 1e3;
+function getClientIp(request) {
+  return request.headers.get("cf-connecting-ip") || (request.headers.get("x-forwarded-for") || "").split(",")[0].trim() || "unknown";
+}
+function isLoginRateLimited(clientIp) {
+  const rec = loginAttempts.get(clientIp);
+  if (!rec) return false;
+  if (Date.now() - rec.firstAt > LOGIN_WINDOW_MS) {
+    loginAttempts.delete(clientIp);
+    return false;
+  }
+  return rec.count >= MAX_LOGIN_FAILURES;
+}
+function recordLoginFailure(clientIp) {
+  const now = Date.now();
+  const rec = loginAttempts.get(clientIp);
+  if (!rec || now - rec.firstAt > LOGIN_WINDOW_MS) {
+    loginAttempts.set(clientIp, { count: 1, firstAt: now });
+    return;
+  }
+  rec.count += 1;
+}
+function clearLoginFailures(clientIp) {
+  loginAttempts.delete(clientIp);
+}
 function getCookie(request, name = COOKIE_NAME) {
   const cookie = request.headers.get("Cookie") || "";
   const match = cookie.match(new RegExp(`(?:^|; )${name}=([^;]+)`));
   return match ? decodeURIComponent(match[1]) : null;
 }
-function sessionCookie(token, maxAgeSec = 7 * 24 * 3600) {
-  return `${COOKIE_NAME}=${encodeURIComponent(token)}; HttpOnly; Secure; SameSite=Lax; Path=/; Max-Age=${maxAgeSec}`;
+function isHttpsRequest(request) {
+  if (!request) return true;
+  const proto = request.headers?.get("x-forwarded-proto");
+  if (proto) return proto.split(",")[0].trim().toLowerCase() === "https";
+  try {
+    return new URL(request.url).protocol === "https:";
+  } catch {
+    return true;
+  }
 }
-function clearCookie() {
-  return `${COOKIE_NAME}=; HttpOnly; Secure; SameSite=Lax; Path=/; Max-Age=0`;
+function sessionCookie(token, maxAgeSec = 7 * 24 * 3600, request = null) {
+  const attrs = isHttpsRequest(request) ? "HttpOnly; Secure; SameSite=None" : "HttpOnly; SameSite=Lax";
+  return `${COOKIE_NAME}=${encodeURIComponent(token)}; ${attrs}; Path=/; Max-Age=${maxAgeSec}`;
+}
+function clearCookie(request = null) {
+  const attrs = isHttpsRequest(request) ? "HttpOnly; Secure; SameSite=None" : "HttpOnly; SameSite=Lax";
+  return `${COOKIE_NAME}=; ${attrs}; Path=/; Max-Age=0`;
 }
 async function isAuthed(request, env) {
   const token = getCookie(request);
@@ -736,6 +3245,7 @@ var FOX_AVATAR = "data:image/jpeg;base64,/9j/4QOoRXhpZgAASUkqAAgAAAAIAA8BAgAFAAA
 
 // src/html.js
 var escapeHtml = (value) => String(value).replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;").replaceAll('"', "&quot;").replaceAll("'", "&#39;");
+var bytesToHex = (u8) => Array.from(u8, (b) => b.toString(16).padStart(2, "0")).join("");
 function loginPage(errorMessage = "", base = "") {
   return `<!doctype html>
 <html lang="zh-CN">
@@ -805,8 +3315,9 @@ body.theme-light .btn-sm,body.theme-light .card>.theme-toggle{background:#fff;co
   </div>
 </div>
 <script>
+function showToast(msg){let el=document.getElementById('bjh-toast');if(!el){el=document.createElement('div');el.id='bjh-toast';el.style.cssText='position:fixed;bottom:24px;left:50%;transform:translateX(-50%);background:#1e293b;color:#f8fafc;border:1px solid rgba(148,163,184,0.3);padding:10px 16px;border-radius:10px;font-size:13px;z-index:9999;box-shadow:0 10px 25px rgba(0,0,0,0.4);transition:opacity .2s';document.body.appendChild(el);}el.textContent=msg;el.style.opacity='1';clearTimeout(el._t);el._t=setTimeout(()=>{el.style.opacity='0';},2200);}
 function generateUuid(){document.getElementById('sampleUuid').value=crypto.randomUUID();}
-async function copyUuid(){const input=document.getElementById('sampleUuid');try{await navigator.clipboard.writeText(input.value);alert('UUID \u5DF2\u590D\u5236');}catch{input.select();document.execCommand('copy');alert('UUID \u5DF2\u590D\u5236');}}
+async function copyUuid(){const input=document.getElementById('sampleUuid');try{await navigator.clipboard.writeText(input.value);showToast('UUID \u5DF2\u590D\u5236');}catch{input.select();document.execCommand('copy');showToast('UUID \u5DF2\u590D\u5236');}}
 function toggleTheme(){const light=document.body.classList.toggle('theme-light');localStorage.setItem('bjh-theme',light?'light':'dark');}
 if(localStorage.getItem('bjh-theme')==='light')document.body.classList.add('theme-light');
 generateUuid();
@@ -814,7 +3325,12 @@ generateUuid();
 </body>
 </html>`;
 }
-function panelPage({ uuid, host, wsPath = "", passwordBackend, base = "" }) {
+function panelPage({ uuid, trojanPassword = "", ssPassword = "", host, reqHost = "", wsPath = "", passwordBackend, base = "", subPrefix = "", runtimeSettings = {}, antiDetection = {}, platform = "cloudflare" }) {
+  const effectiveHost = String(host || reqHost || "");
+  const isDefaultWorkersDomain = /\.(?:workers\.dev|pages\.dev)$/i.test(effectiveHost);
+  const isLocalHost = /^(?:localhost|127\.0\.0\.1|0\.0\.0\.0)$/i.test(effectiveHost);
+  const domainAdvice = isDefaultWorkersDomain ? "\u26A0\uFE0F \u5F53\u524D\u4F7F\u7528\u9ED8\u8BA4 *.workers.dev / *.pages.dev \u57DF\u540D\uFF0C\u5728\u4E2D\u56FD\u5927\u9646\u51E0\u4E4E\u5168\u7F51\u88AB DNS \u6C61\u67D3\u4E0E SNI \u963B\u65AD\uFF01\u5982\u9700\u5927\u9646\u53EF\u7528\uFF0C\u8BF7\u52A1\u5FC5\u7ED1\u5B9A\u81EA\u5B9A\u4E49\u57DF\u540D\u5E76\u914D\u5408\u4F18\u9009 IP\u3002" : isLocalHost ? "\u2139\uFE0F \u5F53\u524D\u4E3A\u672C\u5730\u8C03\u8BD5\u57DF\u540D\u3002\u6B63\u5F0F\u4E0A\u7EBF\u5230\u5927\u9646\u7F51\u7EDC\u4F7F\u7528\u524D\uFF0C\u8BF7\u7ED1\u5B9A\u81EA\u5B9A\u4E49\u57DF\u540D\u5E76\u914D\u7F6E\u4F18\u9009\u5165\u53E3\u3002" : "\u2705 \u5DF2\u7ED1\u5B9A\u81EA\u5B9A\u4E49\u57DF\u540D (" + effectiveHost + ")\uFF0C\u907F\u514D\u4E86 *.workers.dev \u9ED1\u540D\u5355 SNI\uFF1B\u642D\u914D\u4E0B\u65B9\u4F18\u9009\u5165\u53E3\u53EF\u8FDB\u4E00\u6B65\u63D0\u5347\u5927\u9646\u8FDE\u901A\u6027\u4E0E\u901F\u5EA6\u3002";
+  const defaultPreferredText = DEFAULT_PREFERRED.map((p) => `${p.addr}:${p.port}#${p.note}`).join("\n");
   return `<!doctype html>
 <html lang="zh-CN">
 <head>
@@ -888,7 +3404,7 @@ body.theme-light input,body.theme-light textarea,body.theme-light pre{background
 body.theme-light .tag-proto{background:#eef2ff;color:#4338ca;border-color:#c7d2fe}
 body.theme-light .tag-best{background:#fff7db;color:#92400e;border-color:#fde68a}
 body.theme-light .uuid-hint code{background:#eef2f7;color:#334155}
-body.theme-light .btn-sm,body.theme-light .card>.theme-toggle{background:#fff;color:#172033;border-color:#b8c5d8}body.theme-light .btn-sm:hover,body.theme-light .card>.theme-toggle:hover{background:#e9eff8;color:#111827}body.theme-light .btn-primary,body.theme-light .btn-primary:hover{background:linear-gradient(135deg,#4f46e5,#6d28d9);color:#fff;border-color:transparent}body.theme-light .err{background:#fff1f2;color:#9f1239;border-color:#fecdd3}.btn-sm:focus-visible,.tab-btn:focus-visible,.pill:focus-visible,.btn:focus-visible{outline:3px solid #a5b4fc;outline-offset:2px}.warp-result-grid{display:grid;grid-template-columns:minmax(0,1fr) 260px;gap:18px;align-items:start}.warp-qr-card{padding:14px;border:1px solid var(--border);border-radius:12px;background:rgba(15,23,42,.48);text-align:center}.warp-qr{display:block;width:min(100%,220px);aspect-ratio:1;margin:8px auto;padding:8px;border-radius:12px;background:#fff;image-rendering:pixelated}.local-proxy-grid{margin:14px 0}.proxy-explainer{font-size:13px;line-height:1.65;margin-bottom:14px}body.theme-light .warp-qr-card{background:#f5f7fb;border-color:#dbe3ef}@media(max-width:760px){.warp-result-grid{grid-template-columns:1fr}.warp-qr-card{max-width:320px;margin:0 auto;width:100%}}@media(max-width:640px){body{padding:14px}.card{padding:16px}.brand h1{font-size:17px}.node-card{align-items:flex-start;flex-direction:column}.node-actions{width:100%}.node-actions button{flex:1}.header-actions{gap:6px}}
+body.theme-light .btn-sm,body.theme-light .card>.theme-toggle{background:#fff;color:#172033;border-color:#b8c5d8}body.theme-light .btn-sm:hover,body.theme-light .card>.theme-toggle:hover{background:#e9eff8;color:#111827}body.theme-light .btn-primary,body.theme-light .btn-primary:hover{background:linear-gradient(135deg,#4f46e5,#6d28d9);color:#fff;border-color:transparent}body.theme-light .err{background:#fff1f2;color:#9f1239;border-color:#fecdd3}.btn-sm:focus-visible,.tab-btn:focus-visible,.pill:focus-visible,.btn:focus-visible{outline:3px solid #a5b4fc;outline-offset:2px}.warp-result-grid{display:grid;grid-template-columns:minmax(0,1fr) 260px;gap:18px;align-items:start}.warp-qr-card{padding:14px;border:1px solid var(--border);border-radius:12px;background:rgba(15,23,42,.48);text-align:center}.warp-qr{display:block;width:min(100%,220px);aspect-ratio:1;margin:8px auto;padding:8px;border-radius:12px;background:#fff;image-rendering:pixelated}.local-proxy-grid{margin:14px 0}.proxy-explainer{font-size:13px;line-height:1.65;margin-bottom:14px}body.theme-light .warp-qr-card{background:#f5f7fb;border-color:#dbe3ef}.region-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(300px,1fr));gap:12px}.region-card{background:#0f172a;border:1px solid var(--border);border-radius:10px;padding:12px}.region-head{display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;font-size:13px;font-weight:600}.region-input{width:100%;padding:8px 10px;border-radius:8px;border:1px solid var(--border);background:#090d16;color:var(--text);font:12px ui-monospace,monospace;margin-bottom:8px}.region-status{font-size:11px;color:var(--muted);line-height:1.5;min-height:18px}.sub-controls{display:flex;align-items:center;gap:8px;flex-wrap:wrap}select.btn-sm{appearance:auto}body.theme-light .region-card{background:#f5f7fb;border-color:#dbe3ef}@media(max-width:760px){.warp-result-grid{grid-template-columns:1fr}.warp-qr-card{max-width:320px;margin:0 auto;width:100%}}@media(max-width:640px){body{padding:14px}.card{padding:16px}.brand h1{font-size:17px}.node-card{align-items:flex-start;flex-direction:column}.node-actions{width:100%}.node-actions button{flex:1}.header-actions{gap:6px}}
 </style>
 </head>
 <body>
@@ -897,8 +3413,8 @@ body.theme-light .btn-sm,body.theme-light .card>.theme-toggle{background:#fff;co
     <div class="brand">
       <img class="brand-avatar" src="${FOX_AVATAR}" alt="\u5317\u6781\u72D0\u5934\u50CF">
       <div>
-        <h1>\u5317\u6781\u72D0 \xB7 VLESS \u8282\u70B9\u4E2D\u5FC3</h1>
-        <p>VLESS over WebSocket \xB7 \u5728\u5F53\u524D\u7F51\u7EDC\u5B9E\u6D4B\u96A7\u9053</p>
+        <h1>\u5317\u6781\u72D0 \xB7 VLESS / Trojan / Shadowsocks \u8282\u70B9\u4E2D\u5FC3</h1>
+        <p>VLESS \xB7 Trojan \xB7 Shadowsocks (WS + TLS 1.3) \xB7 \u591A\u5E73\u53F0\u90E8\u7F72</p>
       </div>
     </div>
     <div class="header-actions">
@@ -909,8 +3425,8 @@ body.theme-light .btn-sm,body.theme-light .card>.theme-toggle{background:#fff;co
 
   <div class="card">
     <div class="card-title">
-      <span>\u{1F511} \u5F53\u524D\u73AF\u5883\u4FE1\u606F</span>
-      <span style="font-size:12px;color:var(--muted);">\u5BC6\u7801\u540E\u7AEF: ${passwordBackend}</span>
+      <span>\u{1F511} \u5F53\u524D\u73AF\u5883\u4FE1\u606F (${escapeHtml(String(platform).toUpperCase())})</span>
+      <span style="font-size:12px;color:var(--muted);">\u5B58\u50A8\u540E\u7AEF: ${passwordBackend}</span>
     </div>
     <div class="meta-grid">
       <div class="meta-item">
@@ -922,9 +3438,15 @@ body.theme-light .btn-sm,body.theme-light .card>.theme-toggle{background:#fff;co
         <div class="meta-value">${escapeHtml(host)}</div>
       </div>
       <div class="meta-item">
-        <div class="meta-label">VLESS \u8BA2\u9605\u5730\u5740</div>
-        <div class="meta-value" style="display:flex;gap:8px;align-items:center;">
-          <input type="text" id="subUrl" readonly value="${base}/sub/${uuid}?type=all" style="flex:1;background:transparent;border:none;color:var(--text);font-size:12px;">
+        <div class="meta-label">\u591A\u534F\u8BAE\u8BA2\u9605\u5730\u5740 (VLESS / Trojan / SS)</div>
+        <div class="meta-value" style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
+          <select id="subTypeSelect" class="btn-sm" onchange="updateSubUrl()" aria-label="\u8BA2\u9605\u534F\u8BAE\u7C7B\u578B">
+            <option value="all" selected>\u7EFC\u5408 (VLESS + Trojan + SS)</option>
+            <option value="vless">\u4EC5 VLESS</option>
+            <option value="trojan">\u4EC5 Trojan</option>
+            <option value="ss">\u4EC5 Shadowsocks</option>
+          </select>
+          <input type="text" id="subUrl" readonly value="${subPrefix}/sub/${uuid}?type=all&count=12" style="flex:1;min-width:160px;background:transparent;border:none;color:var(--text);font-size:12px;">
           <button class="btn-sm btn-primary" onclick="copyFullSub()">\u590D\u5236\u8BA2\u9605</button>
         </div>
       </div>
@@ -932,11 +3454,13 @@ body.theme-light .btn-sm,body.theme-light .card>.theme-toggle{background:#fff;co
   </div>
 
   <div class="nav-tabs">
-    <button class="tab-btn active" onclick="switchTab('nodes',this)">\u{1F310} VLESS \u8282\u70B9</button>
+    <button class="tab-btn active" onclick="switchTab('nodes',this)">\u{1F310} \u5168\u90E8\u8282\u70B9 (<span id="nodeCountBadge">36</span>)</button>
+    <button class="tab-btn" onclick="switchTab('ss',this)">\u{1F510} Shadowsocks (<span id="ssCountBadge">12</span>)</button>
+    <button class="tab-btn" onclick="switchTab('china',this)">\u{1F1E8}\u{1F1F3} \u5927\u9646\u4F18\u9009\u4E0E PROXYIP</button>
+    <button class="tab-btn" onclick="switchTab('landing',this)">\u{1F30D} \u56FD\u5BB6\u843D\u5730 IP \u5207\u6362</button>
     <button class="tab-btn" onclick="switchTab('wireguard',this)">\u{1F6E1}\uFE0F WARP \u8D26\u6237</button>
     <button class="tab-btn" onclick="switchTab('clients',this)">\u{1F4D1} \u5BA2\u6237\u7AEF\u914D\u7F6E (sing-box / Clash)</button>
-    <button class="tab-btn" onclick="switchTab('localproxies',this)">\u{1F50C} HTTP / SOCKS \u672C\u673A\u4EE3\u7406</button>
-    <button class="tab-btn" onclick="switchTab('guide',this)">\u{1F4D6} \u534F\u8BAE\u8BF4\u660E\u4E0E\u6297\u63A2\u6D4B</button>
+    <button class="tab-btn" onclick="switchTab('guide',this)">\u{1F4D6} \u90E8\u7F72\u4E0E\u4F7F\u7528\u6307\u5357</button>
     <button class="tab-btn" onclick="switchTab('settings',this)">\u2699\uFE0F \u8BBE\u7F6E</button>
   </div>
 
@@ -944,18 +3468,164 @@ body.theme-light .btn-sm,body.theme-light .card>.theme-toggle{background:#fff;co
   <div id="tab-nodes" class="tab-content">
     <div class="card">
       <div class="card-title">
-        <span>VLESS over WebSocket \u8282\u70B9</span>
-        <div style="display:flex;gap:8px;">
+        <span>VLESS / Trojan / Shadowsocks over WebSocket + TLS \u591A\u533A\u57DF\u8282\u70B9</span>
+        <div class="sub-controls">
+          <select id="nodeCountSelect" class="btn-sm" onchange="onSubConfigChange()" aria-label="\u8BA2\u9605\u8282\u70B9\u6570\u91CF">
+            <option value="10">\u6BCF\u534F\u8BAE 10 \u8282\u70B9\uFF0810 \u4E2A\u4F18\u9009 IP\uFF09</option>
+            <option value="12" selected>\u6BCF\u534F\u8BAE 12 \u8282\u70B9\uFF0810 \u4F18\u9009 IP + 12 \u56FD\uFF09</option>
+            <option value="24">\u6BCF\u534F\u8BAE 24 \u8282\u70B9</option>
+            <option value="36">\u6BCF\u534F\u8BAE 36 \u8282\u70B9</option>
+            <option value="50">\u6BCF\u534F\u8BAE 50 \u8282\u70B9</option>
+          </select>
           <button class="btn-sm btn-primary" onclick="loadNodes()">\u{1F504} \u91CD\u65B0\u751F\u6210</button>
           <button class="btn-sm" onclick="testAllLatency()">\u26A1 \u4ECE\u672C\u673A\u6D4B\u8BD5\u96A7\u9053</button>
-          <button class="btn-sm" onclick="copyAllCurrent()">\u{1F4CB} \u590D\u5236\u5F53\u524D\u534F\u8BAE\u8282\u70B9</button>
+          <button class="btn-sm" onclick="copyAllCurrent()">\u{1F4CB} \u590D\u5236\u5F53\u524D\u8282\u70B9</button>
         </div>
       </div>
-      <div class="filter-bar">
-        <span style="font-size:12px;color:var(--muted);">\u5F53\u524D Worker \u5B9E\u73B0\u534F\u8BAE\uFF1AVLESS over WebSocket</span>
-        <span class="pill active" onclick="filterProto('vless',this)">[VLESS]</span>
+      <div id="protoFilterBar" class="filter-bar" style="margin-bottom:8px;">
+        <span style="font-size:12px;color:var(--muted);">\u6309\u534F\u8BAE\u7B5B\u9009\uFF1A</span>
+        <span class="pill active" onclick="filterProto('ALL',this)">\u5168\u90E8\u534F\u8BAE</span>
+        <span class="pill" onclick="filterProto('vless',this)">VLESS (WS+TLS)</span>
+        <span class="pill" onclick="filterProto('trojan',this)">Trojan (WS+TLS)</span>
+        <span class="pill" onclick="filterProto('ss',this)">Shadowsocks (WS+TLS)</span>
       </div>
-      <div id="nodeList" class="node-list">\u52A0\u8F7D\u4E2D\u2026</div><p class="help-note">\u6D4B\u8BD5\u4F1A\u4ECE\u5F53\u524D\u6D4F\u89C8\u5668\u5B9E\u9645\u5EFA\u7ACB VLESS \u96A7\u9053\u5E76\u8BF7\u6C42 example.com\uFF0C\u56E0\u6B64\u53EF\u53CD\u6620\u5F53\u524D\u7F51\u7EDC\u5230\u6B64 Worker \u7684\u94FE\u8DEF\uFF1B\u4ECD\u9700\u7528\u76EE\u6807\u5BA2\u6237\u7AEF\u548C\u5F53\u5730\u8FD0\u8425\u5546\u590D\u6D4B\u3002</p><p class="help-note">\u6CE8\u610F\uFF1A\u63A2\u6D4B\u4F7F\u7528\u6D4F\u89C8\u5668\u6240\u5728\u7F51\u7EDC\uFF0C\u7ECF\u5F53\u524D\u90E8\u7F72\u57DF\u540D\u5EFA\u7ACB\u771F\u5B9E VLESS \u96A7\u9053\u5E76\u8BF7\u6C42 example.com\uFF1B\u8FD9\u6BD4\u670D\u52A1\u5668\u4FA7 TCP \u63A2\u6D4B\u66F4\u80FD\u53CD\u6620\u4F60\u5F53\u524D\u8FD0\u8425\u5546\u7684\u8BBF\u95EE\u60C5\u51B5\u3002\u5927\u9646\u7F51\u7EDC\u8868\u73B0\u4ECD\u9700\u5728\u5B9E\u9645\u4F7F\u7528\u5730\u70B9\u6D4B\u8BD5\u3002</p>
+      <div id="regionFilterBar" class="filter-bar">
+        <span style="font-size:12px;color:var(--muted);">\u6309\u56FD\u5BB6/\u5730\u533A\u7B5B\u9009\uFF1A</span>
+        <span class="pill active" onclick="filterRegion('ALL',this)">\u5168\u90E8</span>
+      </div>
+      <div id="nodeList" class="node-list">\u52A0\u8F7D\u4E2D\u2026</div>
+      <p class="help-note">\u9ED8\u8BA4\u5DF2\u4E3A VLESS / Trojan / Shadowsocks \u5185\u7F6E <strong>10 \u4E2A Cloudflare \u4F18\u9009 IP</strong> \u5E76\u81EA\u52A8\u5206\u914D 12 \u4E2A\u70ED\u95E8\u56FD\u5BB6\u6807\u7B7E\u3002\u5982\u9700\u5207\u6362\u5355\u4E2A\u56FD\u5BB6\u7684\u771F\u5B9E\u51FA\u7AD9 IP\uFF0C\u8BF7\u524D\u5F80\u300C\u{1F30D} \u56FD\u5BB6\u843D\u5730 IP \u5207\u6362\u300D\u7ED1\u5B9A\u8BE5\u56FD\u51FA\u53E3\uFF0C\u6216\u5728\u4E0A\u65B9\u8DEF\u5F84\u52A0 <code>?region=JP&amp;strict=1</code>\u3002</p>
+    </div>
+  </div>
+
+  <!-- TAB 1.2: MAINLAND CHINA & TRUE CONNECTION DIAGNOSTICS -->
+  <div id="tab-china" class="tab-content" style="display:none;">
+    <div class="card">
+      <div class="card-title">
+        <span>\u{1F1E8}\u{1F1F3} \u4E2D\u56FD\u5927\u9646\u53EF\u7528\u6027\u4E0E\u300C\u771F\u8FDE\u63A5\u300D\u5168\u94FE\u8DEF\u8BCA\u65AD</span>
+        <div class="sub-controls">
+          <button class="btn-sm btn-primary" onclick="runTrueConnDiag()">\u{1FA7A} \u4E00\u952E\u6267\u884C\u771F\u8FDE\u63A5\u8BCA\u65AD</button>
+        </div>
+      </div>
+      <div class="meta-item" style="margin-bottom:14px;">
+        <div class="meta-label">\u662F\u5426\u9700\u8981\u914D\u7F6E\u81EA\u5B9A\u4E49\u57DF\u540D\uFF1F\uFF08\u5F53\u524D SNI / Host \u72B6\u6001\uFF09</div>
+        <div class="meta-value" style="font-family:inherit;line-height:1.6;">${escapeHtml(domainAdvice)}</div>
+      </div>
+      <div class="meta-grid" style="margin-bottom:14px;">
+        <div class="meta-item">
+          <div class="meta-label">\u9636\u6BB5 1\uFF1A\u5E38\u89C4\u7F51\u7EDC\u771F\u8FDE\u63A5 (gstatic 204)</div>
+          <div class="meta-value" id="diagGstatic">\u70B9\u51FB\u53F3\u4E0A\u89D2\u6309\u94AE\u5F00\u59CB\u5B9E\u6D4B\u2026</div>
+        </div>
+        <div class="meta-item">
+          <div class="meta-label">\u9636\u6BB5 2\uFF1ACloudflare CDN \u7A7F\u900F (cp.cloudflare.com)</div>
+          <div class="meta-value" id="diagCfCdn">\u70B9\u51FB\u53F3\u4E0A\u89D2\u6309\u94AE\u68C0\u6D4B PROXYIP/NAT64 \u662F\u5426\u751F\u6548\u2026</div>
+        </div>
+      </div>
+      <p class="help-note">\u8BF4\u660E\uFF1A\u5728 v2rayN / Clash \u4E2D\u51FA\u73B0\u300CTCP \u901A\u4F46\u771F\u8FDE\u63A5\u5931\u8D25(-1)\u300D\u5E38\u89C1\u539F\u56E0\u6709\u4E8C\uFF1A\u2460 <strong>\u5165\u53E3\u88AB\u5899</strong>\uFF08\u9700\u7ED1\u5B9A\u81EA\u5B9A\u4E49\u57DF\u540D + \u914D\u7F6E\u5927\u9646\u4F18\u9009 IP\uFF09\uFF1B\u2461 <strong>\u8BBF\u95EE\u4E86\u5957\u7528 Cloudflare CDN \u7684\u7F51\u7AD9</strong>\uFF08\u5982 ChatGPT / 1.1.1.1 / CF \u5B98\u7F51\uFF09\uFF0CWorkers \u76F4\u8FDE\u88AB CF \u62E6\u622A\uFF0C\u5FC5\u987B\u914D\u7F6E\u53EF\u7528\u7684 <code>PROXYIP</code> \u6216\u5F00\u542F <code>NAT64</code> \u515C\u5E95\u7A7F\u900F\u3002</p>
+    </div>
+
+    <div class="card">
+      <div class="card-title">
+        <span>\u2699\uFE0F \u5927\u9646\u4F18\u5316\u53C2\u6570\u4E0E PROXYIP \u5B9E\u6D4B\u4FDD\u5B58</span>
+        <button class="btn-sm btn-primary" onclick="saveChinaSettings()">\u{1F4BE} \u4FDD\u5B58\u5E76\u5237\u65B0\u8282\u70B9</button>
+      </div>
+      <div class="meta-grid" style="margin-bottom:12px;">
+        <div class="meta-item">
+          <div class="meta-label">\u81EA\u5B9A\u4E49\u57DF\u540D (DOMAIN\uFF0C\u4F5C\u4E3A\u5BA2\u6237\u7AEF Host / SNI)</div>
+          <input class="region-input" style="margin:0;" id="cfgDomain" type="text" placeholder="\u4F8B\u5982 edge.yourdomain.com\uFF08\u7559\u7A7A\u7528\u5F53\u524D\u57DF\u540D\uFF09" value="${escapeHtml(runtimeSettings.domain || "")}">
+        </div>
+        <div class="meta-item">
+          <div class="meta-label">\u5168\u5C40\u7A7F\u900F\u515C\u5E95 PROXYIP\uFF08\u89E3\u51B3 CF \u5957\u58F3\u7AD9\u65E0\u771F\u8FDE\u63A5\uFF09</div>
+          <div style="display:flex;gap:6px;">
+            <input class="region-input" style="margin:0;flex:1;" id="cfgProxyIP" type="text" placeholder="ip:port \u6216 \u57DF\u540D:443\uFF08\u591A\u4E2A\u7528\u9017\u53F7\u5206\u9694\uFF09" value="${escapeHtml(runtimeSettings.proxyIP || "")}">
+            <button class="btn-sm" type="button" onclick="testCandidateProxyIP()">\u5B9E\u6D4B</button>
+          </div>
+          <div id="proxyIpDiagMsg" class="help-note"></div>
+        </div>
+      </div>
+      <div class="meta-item" style="margin-bottom:12px;">
+        <div class="card-title" style="margin-bottom:8px;">
+          <span style="font-size:13px;">\u4E2D\u56FD\u5927\u9646\u4F18\u9009\u63A5\u5165\u5165\u53E3 (PREFERRED_IPS\uFF0C\u7559\u7A7A\u81EA\u52A8\u4F7F\u7528 10 \u4E2A\u5185\u7F6E Cloudflare \u4F18\u9009 IP)</span>
+          <div class="sub-controls">
+            <button class="btn-sm" type="button" onclick="fillDefaultPreferred()">\u2728 \u586B\u5165 10 \u4E2A\u9ED8\u8BA4\u4F18\u9009 IP</button>
+            <button class="btn-sm" type="button" onclick="setDirectPreferred()">\u{1F517} \u8BBE\u4E3A\u76F4\u8FDE\u539F\u57DF\u540D (direct)</button>
+          </div>
+        </div>
+        <textarea id="cfgPreferredIPs" rows="5" placeholder="\u7559\u7A7A\u9ED8\u8BA4\u81EA\u52A8\u751F\u6210 10 \u4E2A CF \u4F18\u9009 IP\uFF1B\u82E5\u4E3A Docker/VPS \u4E0D\u5957 Cloudflare CDN \u8BF7\u70B9\u51FB\u53F3\u4E0A\u89D2\u300C\u8BBE\u4E3A\u76F4\u8FDE\u539F\u57DF\u540D\u300D">${escapeHtml(runtimeSettings.preferredIPs || "")}</textarea>
+        <div class="help-note">\u8FDE\u63A5\u5730\u5740\u51B3\u5B9A\u5BA2\u6237\u7AEF\u7B2C\u4E00\u6B65\u8FDE\u5230\u54EA\u4E2A CDN \u5165\u53E3 IP\uFF1BTLS SNI \u4E0E HTTP Host \u81EA\u52A8\u4FDD\u6301\u4E3A\u4F60\u4E0A\u9762\u7ED1\u5B9A\u7684\u57DF\u540D\u3002</div>
+      </div>
+      <div class="meta-grid" style="margin-bottom:12px;">
+        <div class="meta-item">
+          <div class="meta-label">NAT64 IPv6 \u81EA\u52A8\u7A7F\u900F\u515C\u5E95\uFF08\u65E0 PROXYIP \u65F6\u63A8\u8350\u5F00\u542F\uFF09</div>
+          <input class="region-input" style="margin:0;" id="cfgNat64" type="text" placeholder="\u586B true \u542F\u7528\u9ED8\u8BA4\u524D\u7F00\uFF0C\u6216\u81EA\u5B9A\u4E49 IPv6 \u524D\u7F00" value="${escapeHtml(runtimeSettings.nat64 || "")}">
+        </div>
+        <div class="meta-item" style="display:flex;flex-direction:column;gap:8px;justify-content:center;">
+          <label style="display:flex;align-items:center;gap:8px;font-size:13px;cursor:pointer;margin:0;">
+            <input type="checkbox" id="cfgEnableFragment" ${runtimeSettings.enableFragment ? "checked" : ""} style="width:auto;">
+            <span>\u542F\u7528 TLS Fragment \u6297 SNI \u963B\u65AD\uFF08\u5199\u5165 vless:// \u53C2\u6570\uFF09</span>
+          </label>
+          <label style="display:flex;align-items:center;gap:8px;font-size:13px;cursor:pointer;margin:0;">
+            <input type="checkbox" id="cfgIncludeNoTls" ${runtimeSettings.includeNoTls ? "checked" : ""} style="width:auto;">
+            <span>\u989D\u5916\u751F\u6210 80 \u7AEF\u53E3\u514D TLS WS \u5907\u7528\u8282\u70B9\uFF08\u5E94\u5BF9\u6781\u7AEF SNI \u5E72\u6270\uFF09</span>
+          </label>
+        </div>
+      </div>
+      <div id="chinaSaveMsg" class="help-note"></div>
+    </div>
+
+    <div class="card">
+      <div class="card-title">
+        <span>\u{1F6E1}\uFE0F 10 \u4E2A\u5185\u7F6E\u53EF\u9009 PROXYIP \u6C60\uFF08\u4E00\u952E\u6D4B\u901F\u5E76\u89E3\u51B3 Cloudflare CDN \u7A7F\u900F\uFF09</span>
+        <div class="sub-controls">
+          <button class="btn-sm" type="button" onclick="selectAllBuiltinProxyIPs(true)">\u5168\u9009</button>
+          <button class="btn-sm" type="button" onclick="batchTestBuiltinProxyIPs()">\u26A1 \u4E00\u952E\u6279\u91CF\u5B9E\u6D4B</button>
+          <button class="btn-sm btn-primary" type="button" onclick="applySelectedProxyIPs()">\u2705 \u5E94\u7528\u9009\u4E2D\u5230 PROXYIP</button>
+        </div>
+      </div>
+      <p class="help-note" style="margin-top:0;margin-bottom:10px;">\u52FE\u9009\u4E0B\u65B9\u4EFB\u610F\u5185\u7F6E PROXYIP \u540E\u70B9\u51FB\u300C\u5E94\u7528\u9009\u4E2D\u5230 PROXYIP\u300D\u518D\u4FDD\u5B58\u5373\u53EF\uFF1B\u5EFA\u8BAE\u5148\u70B9\u51FB\u300C\u4E00\u952E\u6279\u91CF\u5B9E\u6D4B\u300D\u6311\u7EFF\u8272\u5EF6\u8FDF\u6700\u4F4E\u7684 2\u20133 \u4E2A\u4F7F\u7528\u3002</p>
+      <div id="builtinProxyIpGrid" class="region-grid"></div>
+    </div>
+
+    <div class="card">
+      <div class="card-title"><span>\u{1F4D8} \u8BE6\u7EC6\u6613\u61C2\u6559\u7A0B\uFF1A\u5982\u4F55\u83B7\u53D6\u81EA\u5DF1\u7684 PROXYIP\uFF1F</span></div>
+      <div style="font-size:13px;line-height:1.8;color:var(--text);">
+        <p><strong>1. \u4EC0\u4E48\u662F PROXYIP\uFF1F\u548C\u300C\u4F18\u9009 IP\u300D\u6709\u4EC0\u4E48\u533A\u522B\uFF1F</strong><br>
+        \u2022 <strong>\u4F18\u9009 IP\uFF08PREFERRED_IPS\uFF09</strong>\uFF1A\u51B3\u5B9A\u300C\u4F60\u7684\u624B\u673A/\u7535\u8111 \u2192 Cloudflare \u8FB9\u7F18\u300D\u8FD9\u6BB5\u8DEF\u66F4\u5FEB\u3001\u4E0D\u88AB\u5899\uFF0C\u51B3\u5B9A\u5BA2\u6237\u7AEF\u8FDE\u63A5\u5730\u5740\u3002<br>
+        \u2022 <strong>PROXYIP</strong>\uFF1A\u51B3\u5B9A\u300CCloudflare Workers \u2192 \u76EE\u6807\u7F51\u7AD9\uFF08\u5C24\u5176\u662F\u5957\u4E86 Cloudflare CDN \u7684\u7F51\u7AD9\u5982 ChatGPT\u30011.1.1.1\u3001\u90E8\u5206\u6D4B\u901F\u7AD9\uFF09\u300D\u8FD9\u540E\u534A\u6BB5\u8DEF\u600E\u4E48\u7ED5\u5F00 CF \u5185\u7F51\u9650\u5236\u3002\u6CA1\u6709 PROXYIP\uFF0C\u8BBF\u95EE CF CDN \u7AD9\u70B9\u5C31\u4F1A\u76F4\u63A5\u8FD4\u56DE 0 \u5B57\u8282\uFF08\u8868\u73B0\u4E3A\u201C\u6709\u5EF6\u8FDF\u65E0\u771F\u8FDE\u63A5\u201D\uFF09\u3002</p>
+        <p style="margin-top:8px;"><strong>2. \u56DB\u79CD\u6700\u7B80\u5355\u83B7\u53D6 PROXYIP \u7684\u9014\u5F84\uFF08\u7531\u7B80\u5230\u96BE\uFF09\uFF1A</strong><br>
+        \u2460 <strong>\u76F4\u63A5\u4F7F\u7528\u4E0A\u65B9 10 \u4E2A\u5185\u7F6E PROXYIP\uFF08\u96F6\u95E8\u69DB\u63A8\u8350\uFF09</strong>\uFF1A\u5DF2\u7ECF\u8986\u76D6\u901A\u7528\u3001\u7F8E/\u65B0/\u65E5/\u6E2F/\u97E9\u4E0E\u963F\u91CC\u4E91/\u7532\u9AA8\u6587/DO \u7EBF\u8DEF\uFF0C\u5B9E\u6D4B\u7EFF\u8272\u5373\u53EF\u76F4\u63A5\u7528\u3002<br>
+        \u2461 <strong>\u7F51\u7EDC\u7A7A\u95F4\u6D4B\u7ED8\u641C\u7D22\uFF08FOFA / Hunter / Quake\uFF09</strong>\uFF1A\u641C\u7D22\u5F00\u653E\u4E86 443/80 \u7AEF\u53E3\u7684 Cloudflare \u53CD\u4EE3\u8282\u70B9\uFF0C\u4F8B\u5982 FOFA \u641C\u7D22\u8BED\u53E5\uFF1A<br>
+        <code>server=="cloudflare" &amp;&amp; port=="443" &amp;&amp; header="Forbidden" &amp;&amp; country!="CN"</code> \u6216 <code>body="Direct IP access not allowed" &amp;&amp; port=="443" &amp;&amp; country!="CN"</code>\u3002\u628A\u641C\u5230\u7684 <code>IP:\u7AEF\u53E3</code> \u586B\u8FDB\u4E0A\u65B9\u8F93\u5165\u6846\u70B9\u300C\u5B9E\u6D4B\u300D\uFF0C\u663E\u793A \u2705 \u5373\u4E3A\u6709\u6548 PROXYIP\u3002<br>
+        \u2462 <strong>\u7528\u5F00\u6E90\u6D4B\u901F\u5DE5\u5177\u6279\u91CF\u7B5B\u9009</strong>\uFF1A\u5728\u7535\u8111\u6216\u6D77\u5916\u673A\u5668\u8FD0\u884C CloudflareST / CheckProxyIP \u7B49\u5DE5\u5177\uFF0C\u5BF9 AWS / Oracle / DigitalOcean / Hetzner IP \u6BB5\u505A\u6279\u91CF <code>cp.cloudflare.com</code> \u8FDE\u901A\u6027\u7B5B\u9009\u3002<br>
+        \u2463 <strong>1 \u5206\u949F\u81EA\u5EFA\u72EC\u4EAB\u6C38\u4E0D\u5931\u6548 PROXYIP\uFF08\u6700\u7A33\uFF09</strong>\uFF1A\u5982\u679C\u4F60\u6709\u4E00\u53F0\u4FBF\u5B9C\u7684\u6D77\u5916\u5C0F\u9E21 VPS\uFF0C\u5728 VPS \u4E0A\u88C5\u597D Nginx\uFF08\u542F\u7528 stream \u6A21\u5757\uFF09\u505A 443/80 SNI \u900F\u660E\u8F6C\u53D1\uFF0C\u628A\u8FD9\u53F0 VPS \u7684 IP \u586B\u5165 <code>PROXYIP</code>\uFF0C\u5168\u7F51\u53EA\u6709\u4F60\u4E00\u4E2A\u4EBA\u7528\uFF0C\u6C38\u8FDC\u4E0D\u4F1A\u88AB CF \u5C01\u9501\u6216\u9650\u901F\u3002</p>
+        <p style="margin-top:8px;"><strong>3. \u4E34\u65F6\u61D2\u4EBA\u4FDD\u5E95\u65B9\u6848\uFF1A</strong>\u5982\u679C\u4E00\u65F6\u6CA1\u6709\u597D\u7528\u7684 PROXYIP\uFF0C\u76F4\u63A5\u5728\u4E0A\u9762\u300CNAT64\u300D\u586B <code>true</code> \u5E76\u4FDD\u5B58\uFF0C\u53EF\u81EA\u52A8\u901A\u8FC7 IPv6 NAT64 \u7F51\u5173\u7A7F\u900F\u5927\u90E8\u5206\u4EC5\u652F\u6301 IPv4 \u7684\u76EE\u6807\u3002</p>
+      </div>
+    </div>
+  </div>
+
+  <!-- TAB 1.5: LANDING IP & ANTI-IP-CHECK -->
+  <div id="tab-landing" class="tab-content" style="display:none;">
+    <div class="card">
+      <div class="card-title">
+        <span>\u{1F30D} \u5168\u7403\u843D\u5730 IP \u4E0E\u9632 IP \u68C0\u6D4B\u4E2D\u5FC3</span>
+        <div class="sub-controls">
+          <button class="btn-sm" onclick="checkCoreRegions()">\u{1F50D} \u4E00\u952E\u68C0\u6D4B\u6838\u5FC3 6 \u56FD\u51FA\u53E3 IP</button>
+          <button class="btn-sm btn-primary" onclick="saveRegions()">\u{1F4BE} \u4FDD\u5B58\u843D\u5730\u914D\u7F6E</button>
+        </div>
+      </div>
+      <div class="meta-item" style="margin-bottom:14px;">
+        <div class="meta-label" style="color:var(--accent);">\u{1F504} VLESS / Trojan / SS \u8282\u70B9\u5982\u4F55\u66F4\u6362\u56FD\u5BB6\u843D\u5730 IP\uFF1F\uFF08\u8BE6\u7EC6\u64CD\u4F5C\u8BF4\u660E\uFF09</div>
+        <div style="font-size:12.5px;line-height:1.7;">
+          <strong>\u65B9\u6CD5 A \xB7 \u5BA2\u6237\u7AEF\u76F4\u63A5\u5207\u6362\u56FD\u5BB6\u8282\u70B9\uFF1A</strong>\u8BA2\u9605\u9ED8\u8BA4\u751F\u6210 12 \u4E2A\u56FD\u5BB6/\u5730\u533A\u8282\u70B9\uFF08\u8DEF\u5F84\u5206\u522B\u5E26\u6709 <code>?region=US</code>\u3001<code>region=JP</code>\u3001<code>region=EG</code> \u7B49\uFF09\uFF0C\u5728\u5BA2\u6237\u7AEF\u76F4\u63A5\u70B9\u9009\u5BF9\u5E94\u56FD\u5BB6\u540D\u5B57\u7684\u8282\u70B9\u5373\u53EF\u6309\u56FD\u5BB6\u6807\u7B7E\u8DEF\u7531\u3002<br>
+          <strong>\u65B9\u6CD5 B \xB7 \u771F\u6B63\u628A\u51FA\u53E3 IP \u6362\u6210\u6307\u5B9A\u56FD\u5BB6\u7684\u7EAF\u51C0\u4F4F\u5B85 IP\uFF08\u63A8\u8350\uFF09\uFF1A</strong>\u5728\u4E0B\u65B9\u5BF9\u5E94\u56FD\u5BB6\u5361\u7247\uFF08\u5982 \u{1F1FA}\u{1F1F8}\u7F8E\u56FD\u3001\u{1F1EF}\u{1F1F5}\u65E5\u672C\u3001\u{1F1F8}\u{1F1EC}\u65B0\u52A0\u5761\u3001\u{1F1ED}\u{1F1F0}\u9999\u6E2F\u3001\u{1F1EC}\u{1F1E7}\u82F1\u56FD\u3001\u{1F1EA}\u{1F1EC}\u57C3\u53CA\uFF09\u586B\u5165\u4F60\u51C6\u5907\u597D\u7684\u8BE5\u56FD\u51FA\u53E3\uFF1A<br>
+          \u2022 <code>socks5://\u7528\u6237\u540D:\u5BC6\u7801@IP:\u7AEF\u53E3</code>\uFF08\u63A8\u8350\u4F4F\u5B85/ISP SOCKS5\uFF0C\u89E3\u9501\u6D41\u5A92\u4F53\u4E0E\u9632\u98CE\u63A7\u6700\u4F73\uFF09<br>
+          \u2022 <code>http://\u7528\u6237\u540D:\u5BC6\u7801@IP:\u7AEF\u53E3</code> \u6216 <code>IP:\u7AEF\u53E3</code>\uFF08\u8BE5\u56FD\u53EF\u7528 ProxyIP\uFF09\u6216 <code>nat64:IPv6\u524D\u7F00</code><br>
+          \u586B\u5165\u540E\u70B9\u51FB\u53F3\u4E0A\u89D2 <strong>\u300C\u{1F4BE} \u4FDD\u5B58\u843D\u5730\u914D\u7F6E\u300D</strong>\uFF08\u5EFA\u8BAE\u5E73\u53F0\u7ED1\u5B9A <code>KV</code> \u4EE5\u6C38\u4E45\u4FDD\u5B58\uFF09\uFF0C\u518D\u70B9\u5361\u7247\u4E0A\u7684 <strong>\u300C\u68C0\u6D4B\u51FA\u53E3 IP\u300D</strong> \u9A8C\u8BC1\u5F52\u5C5E\u5730\u4E0E ASN\u3002\u5982\u9700\u5F3A\u5236\u53EA\u8D70\u8BE5\u56FD\u4E0D\u56DE\u9000\uFF0C\u8BF7\u8BBE\u7F6E\u73AF\u5883\u53D8\u91CF <code>LANDING_FIRST=true</code> \u4E0E <code>STRICT_REGION=true</code>\u3002<br>
+          <strong>\u65B9\u6CD5 C \xB7 \u5355\u6761\u8282\u70B9\u8DEF\u5F84\u4E34\u65F6\u8986\u76D6\uFF08\u514D\u6539\u540E\u53F0\uFF09\uFF1A</strong>\u5728\u5BA2\u6237\u7AEF\u7F16\u8F91\u4EFB\u610F\u8282\u70B9\u7684 WebSocket <code>path</code>\uFF0C\u6539\u4E3A <code>/?ed=2560&amp;region=JP&amp;strict=1</code>\uFF08\u5207\u6362\u9884\u8BBE\u56FD\u5BB6\uFF09\uFF0C\u6216\u76F4\u63A5\u5199 <code>/?ed=2560&amp;socks5=user:pass@1.2.3.4:1080</code> / <code>/?ed=2560&amp;proxyip=1.2.3.4:443</code> \u5373\u53EF\u5355\u8282\u70B9\u72EC\u7ACB\u51FA\u7AD9\uFF01
+        </div>
+      </div>
+      <div id="regionGrid" class="region-grid">\u52A0\u8F7D\u5730\u533A\u914D\u7F6E\u4E2D\u2026</div>
+      <div id="regionSaveMsg" class="help-note" style="margin-top:12px;"></div>
     </div>
   </div>
 
@@ -966,7 +3636,11 @@ body.theme-light .btn-sm,body.theme-light .card>.theme-toggle{background:#fff;co
         <span>\u{1F6E1}\uFE0F Cloudflare WARP (WireGuard) \u914D\u7F6E\u7533\u8BF7</span>
         <button class="btn-sm btn-primary" onclick="genWarp()">\u7ACB\u5373\u514D\u5BC6\u6CE8\u518C\u5E76\u751F\u6210</button>
       </div>
-      <p style="font-size:13px;color:var(--muted);margin-bottom:14px;">\u6B64\u64CD\u4F5C\u901A\u8FC7 Cloudflare WARP \u6CE8\u518C\u63A5\u53E3\u7533\u8BF7\u72EC\u7ACB WireGuard \u914D\u7F6E\u3002\u5B83\u4E0E\u672C\u9879\u76EE\u7684 VLESS Worker \u96A7\u9053\u72EC\u7ACB\u3002Cloudflare WARP \u4F7F\u7528 WireGuard reserved \u5B57\u8282\u8F85\u52A9\u8DEF\u7531\uFF1B\u6807\u51C6 .conf \u65E0\u6CD5\u643A\u5E26\u8FD9\u4E9B\u5B57\u8282\uFF0C\u9762\u677F\u53E6\u63D0\u4F9B\u65B0\u7248 sing-box endpoint \u914D\u7F6E\u4EE5\u4FDD\u7559\u5B83\u4EEC\u3002\u4E24\u79CD\u914D\u7F6E\u90FD\u4E0D\u80FD\u66FF\u4EE3\u771F\u5B9E\u7F51\u7EDC UDP \u63E1\u624B\u6D4B\u8BD5\u3002</p>
+      <div class="meta-item" style="margin-bottom:14px;border-color:rgba(245,158,11,0.35);">
+        <div class="meta-label" style="color:var(--yellow);">\u26A0\uFE0F \u5173\u4E8E\u539F\u751F WireGuard \u6613\u88AB\u5899\u95EE\u9898\u7684\u89E3\u51B3\u5EFA\u8BAE</div>
+        <div style="font-size:12.5px;line-height:1.65;">\u539F\u751F WireGuard \u4F7F\u7528\u56FA\u5B9A UDP \u7AEF\u70B9\uFF08\u5982 <code>162.159.192.1:2408</code>\uFF09\u4E0E\u7279\u5F81\u63E1\u624B\u5305\uFF0C\u5728\u4E25\u683C\u7F51\u7EDC\u73AF\u5883\u4E0B\u6781\u6613\u88AB UDP QoS \u9650\u901F\u6216\u963B\u65AD\u3002<strong>\u65E5\u5E38\u7FFB\u5899\u63A8\u8350\u76F4\u63A5\u4F7F\u7528\u300C\u{1F310} VLESS / Trojan + WebSocket + TLS 1.3\u300D\u8282\u70B9</strong>\uFF08\u4F2A\u88C5\u4E3A\u6807\u51C6 HTTPS \u6D4F\u89C8\u6D41\u91CF\uFF0C\u4E0D\u8D70\u539F\u751F UDP\uFF09\uFF1B\u4E0B\u65B9\u7533\u8BF7\u7684 WARP \u51ED\u8BC1\u4EC5\u9002\u5408\u4F5C\u4E3A\u53EF\u76F4\u8FDE\u5730\u533A\u7684\u5907\u7528\u6216\u843D\u5730\u8865\u5145\u3002</div>
+      </div>
+      <p style="font-size:13px;color:var(--muted);margin-bottom:14px;">\u6B64\u64CD\u4F5C\u901A\u8FC7 Cloudflare WARP \u6CE8\u518C\u63A5\u53E3\u7533\u8BF7\u72EC\u7ACB WireGuard \u914D\u7F6E\u3002\u5B83\u4E0E\u672C\u9879\u76EE\u7684 VLESS / Trojan WebSocket \u96A7\u9053\u72EC\u7ACB\u3002Cloudflare WARP \u4F7F\u7528 WireGuard reserved \u5B57\u8282\u8F85\u52A9\u8DEF\u7531\uFF1B\u6807\u51C6 .conf \u65E0\u6CD5\u643A\u5E26\u8FD9\u4E9B\u5B57\u8282\uFF0C\u9762\u677F\u53E6\u63D0\u4F9B\u65B0\u7248 sing-box endpoint \u914D\u7F6E\u4EE5\u4FDD\u7559\u5B83\u4EEC\u3002</p>
       <div id="warpResult" style="display:none;">
         <div class="warp-result-grid">
           <div>
@@ -996,46 +3670,95 @@ body.theme-light .btn-sm,body.theme-light .card>.theme-toggle{background:#fff;co
   <div id="tab-clients" class="tab-content" style="display:none;">
     <div class="card">
       <div class="card-title">
-        <span>sing-box VLESS Outbound \u914D\u7F6E (JSON)</span>
+        <span>sing-box \u5B8C\u6574\u591A\u534F\u8BAE\u914D\u7F6E (config.json\uFF0C\u542B\u672C\u5730 1080/2080 + \u8FDC\u7A0B DoH \u9632\u6CC4\u9732)</span>
+        <div class="sub-controls">
+          <button class="btn-sm" onclick="downloadClientConfig()">\u2B07\uFE0F \u4E0B\u8F7D config.json</button>
+          <button class="btn-sm btn-primary" onclick="copyText('singboxClientJson')">\u590D\u5236\u5B8C\u6574\u914D\u7F6E</button>
+        </div>
+      </div>
+      <textarea id="singboxClientJson" rows="12" readonly>\u70B9\u51FB\u751F\u6210\u540E\u83B7\u53D6\u2026</textarea>
+    </div>
+    <div class="card">
+      <div class="card-title">
+        <span>sing-box Outbounds \u8282\u70B9\u5217\u8868 (JSON)</span>
         <button class="btn-sm" onclick="copyText('singboxJson')">\u590D\u5236 JSON</button>
       </div>
       <textarea id="singboxJson" rows="8" readonly>\u70B9\u51FB\u751F\u6210\u540E\u83B7\u53D6\u2026</textarea>
     </div>
     <div class="card">
       <div class="card-title">
-        <span>Clash Meta (Mihomo) VLESS Proxy \u914D\u7F6E (YAML)</span>
+        <span>Clash Meta (Mihomo) \u591A\u534F\u8BAE Proxy \u914D\u7F6E (YAML)</span>
         <button class="btn-sm" onclick="copyText('clashYaml')">\u590D\u5236 YAML</button>
       </div>
       <textarea id="clashYaml" rows="8" readonly>\u70B9\u51FB\u751F\u6210\u540E\u83B7\u53D6\u2026</textarea>
     </div>
+    <div class="card">
+      <div class="card-title">
+        <span>\u26A1 \u53EF\u9009\u589E\u5F3A\uFF1A\u81EA\u5EFA\u72EC\u7ACB VPS VLESS + XTLS-Vision \u5BA2\u6237\u7AEF\u6A21\u677F (JSON)</span>
+        <button class="btn-sm" onclick="copyText('xrayVisionJson')">\u590D\u5236\u6A21\u677F</button>
+      </div>
+      <textarea id="xrayVisionJson" rows="12" readonly>${escapeHtml(buildXrayVisionTemplate({ uuid, domain: effectiveHost }))}</textarea>
+      <p class="help-note">\u8BF4\u660E\uFF1ACloudflare Pages / Workers CDN\uFF08<code>_worker.js</code>\uFF09\u7531 Cloudflare \u8FB9\u7F18\u7EC8\u6B62 TLS 1.3 \u540E\u4EE5 WebSocket \u8F6C\u53D1\uFF0C\u56E0\u6B64\u539F\u751F CDN \u8282\u70B9\u9ED8\u8BA4\u4F7F\u7528 <strong>VLESS / Trojan / Shadowsocks + WS + TLS 1.3</strong>\uFF1B\u82E5\u4F60\u53E6\u6709\u72EC\u7ACB\u6D77\u5916 VPS\uFF08\u76F4\u8FDE\u4E0D\u5957 Cloudflare CDN\uFF09\uFF0C\u53EF\u4F7F\u7528\u4E0A\u65B9 <code>flow: xtls-rprx-vision</code> \u6D88\u9664 TLS-in-TLS \u5D4C\u5957\u7279\u5F81\u3002</p>
+    </div>
   </div>
 
-  <!-- TAB 4: LOCAL HTTP/SOCKS -->
-  <div id="tab-localproxies" class="tab-content" style="display:none;">
+  <!-- TAB 4: SHADOWSOCKS NODES -->
+  <div id="tab-ss" class="tab-content" style="display:none;">
     <div class="card">
-      <div class="card-title"><span>\u{1F50C} HTTP / SOCKS5 \u672C\u673A\u4EE3\u7406</span><button class="btn-sm btn-primary" onclick="copyText('localProxyConfig')">\u590D\u5236 sing-box \u914D\u7F6E</button></div>
-      <p class="help-note proxy-explainer">\u6B64\u914D\u7F6E\u5728\u4F60\u81EA\u5DF1\u7684\u8BBE\u5907\u4E0A\u7531 sing-box \u542F\u52A8\u672C\u673A HTTP \u4E0E SOCKS5 \u76D1\u542C\uFF0C\u5E76\u901A\u8FC7\u672C\u9879\u76EE\u7684 VLESS \u8282\u70B9\u51FA\u7AD9\u3002\u76D1\u542C\u5730\u5740\u4EC5\u7ED1\u5B9A 127.0.0.1\uFF0C\u4E0D\u4F1A\u516C\u5F00\u5230\u4E92\u8054\u7F51\uFF0C\u4E5F\u4E0D\u662F\u989D\u5916\u7684\u8FDC\u7AEF\u8282\u70B9\u3002</p>
-      <div class="meta-grid local-proxy-grid">
-        <div class="meta-item"><div class="meta-label">HTTP \u4EE3\u7406</div><div class="meta-value">http://127.0.0.1:2080</div></div>
-        <div class="meta-item"><div class="meta-label">SOCKS5 \u4EE3\u7406</div><div class="meta-value">127.0.0.1:1080</div></div>
+      <div class="card-title">
+        <span>\u{1F510} Shadowsocks (AEAD aes-128-gcm + v2ray-plugin WS + TLS 1.3) \u8282\u70B9</span>
+        <div class="sub-controls">
+          <button class="btn-sm" onclick="copySsSub()">\u590D\u5236 Shadowsocks \u8BA2\u9605</button>
+          <button class="btn-sm btn-primary" onclick="copyAllSs()">\u{1F4CB} \u590D\u5236\u5168\u90E8 ss:// \u8282\u70B9</button>
+        </div>
       </div>
-      <textarea id="localProxyConfig" rows="18" readonly>\u6B63\u5728\u8BFB\u53D6\u914D\u7F6E\u2026</textarea>
-      <p class="help-note">\u5148\u5B89\u88C5\u517C\u5BB9\u7248\u672C\u7684 sing-box\uFF0C\u5C06\u4EE5\u4E0A\u5B8C\u6574 JSON \u4FDD\u5B58\u4E3A config.json \u5E76\u542F\u52A8 sing-box\u3002\u82E5\u9700\u8BA9\u5C40\u57DF\u7F51\u5176\u4ED6\u8BBE\u5907\u8BBF\u95EE\uFF0C\u8BF7\u81EA\u884C\u914D\u7F6E\u9632\u706B\u5899\u548C\u8BA4\u8BC1\uFF0C\u4E0D\u8981\u76F4\u63A5\u66B4\u9732\u65E0\u5BC6\u7801\u4EE3\u7406\u3002</p>
+      <p class="help-note proxy-explainer">\u5DF2\u7531\u65E7\u7248 SOCKS \u5168\u9762\u5347\u7EA7\u4E3A\u8FB9\u7F18\u76F4\u8FDE <strong>Shadowsocks (AEAD <code>aes-128-gcm</code> + <code>v2ray-plugin</code> WebSocket + TLS 1.3)</strong>\uFF01\u65E0\u9700\u672C\u5730\u8FD0\u884C\u6865\u63A5\u8FDB\u7A0B\uFF0C\u76F4\u63A5\u590D\u5236\u4E0B\u65B9 <code>ss://</code> \u94FE\u63A5\u6216\u8BA2\u9605\u5BFC\u5165 <strong>Clash Meta (Mihomo)\u3001Shadowrocket\u3001v2rayN\u3001NekoBox\u3001sing-box</strong> \u5373\u53EF\u76F4\u8FDE\u4F7F\u7528\uFF0C\u540C\u6837\u4EAB\u53D7 10 \u4E2A\u4F18\u9009 IP\u300110 \u4E2A\u5185\u7F6E PROXYIP \u7A7F\u900F\u4E0E\u5206\u56FD\u5BB6\u843D\u5730\u51FA\u7AD9\u3002</p>
+      <div class="meta-grid local-proxy-grid">
+        <div class="meta-item"><div class="meta-label">\u52A0\u5BC6\u534F\u8BAE (Cipher)</div><div class="meta-value">aes-128-gcm (AEAD)</div></div>
+        <div class="meta-item"><div class="meta-label">\u4F20\u8F93\u63D2\u4EF6 (SIP003 Plugin)</div><div class="meta-value">v2ray-plugin (WebSocket + TLS 1.3)</div></div>
+        <div class="meta-item"><div class="meta-label">\u8FDE\u63A5\u5BC6\u7801 (SS_PASSWORD)</div><div class="meta-value">${escapeHtml(ssPassword || uuid)}</div></div>
+      </div>
+      <div class="sub-bar" style="margin-bottom:14px;">
+        <input type="text" id="ssSubUrl" readonly value="${subPrefix}/sub/${uuid}?type=ss&count=12" style="flex:1;min-width:220px;padding:8px 10px;border-radius:8px;border:1px solid var(--border);background:#0f172a;color:var(--text);font:12px ui-monospace,monospace;">
+        <button class="btn-sm" onclick="testAllSs()">\u26A1 \u672C\u673A\u5B9E\u6D4B\u5168\u90E8 SS</button>
+      </div>
+      <div id="ssNodeList" class="node-list" style="margin-bottom:16px;">\u6B63\u5728\u751F\u6210 Shadowsocks \u8282\u70B9\u2026</div>
+    </div>
+
+    <div class="card">
+      <div class="card-title">
+        <span>Shadowsocks \u5BA2\u6237\u7AEF\u5BFC\u5165\u914D\u7F6E (Clash Meta YAML / sing-box Outbounds JSON)</span>
+        <div class="sub-controls">
+          <button class="btn-sm" onclick="copyText('ssClashYaml')">\u590D\u5236 Clash YAML</button>
+          <button class="btn-sm" onclick="copyText('ssSingboxJson')">\u590D\u5236 sing-box JSON</button>
+        </div>
+      </div>
+      <textarea id="ssClashYaml" rows="10" readonly style="margin-bottom:12px;">\u6B63\u5728\u751F\u6210 Clash Shadowsocks \u914D\u7F6E\u2026</textarea>
+      <textarea id="ssSingboxJson" rows="10" readonly>\u6B63\u5728\u751F\u6210 sing-box Shadowsocks \u51FA\u7AD9\u2026</textarea>
     </div>
   </div>
 
   <!-- TAB 5: GUIDE -->
   <div id="tab-guide" class="tab-content" style="display:none;">
     <div class="card">
-      <div class="card-title">\u{1F4D6} \u534F\u8BAE\u80FD\u529B\u4E0E\u7F51\u7EDC\u8BF4\u660E</div>
-      <div style="font-size:13px;line-height:1.8;color:var(--text);">
-        <p><strong>\u5F53\u524D\u5B9E\u9645\u5B9E\u73B0\uFF1A</strong>\u672C Worker \u7684\u4EE3\u7406\u6838\u5FC3\u4EC5\u5904\u7406 VLESS over WebSocket\u3002\u8282\u70B9\u5730\u5740\u9ED8\u8BA4\u4F7F\u7528\u4F60\u90E8\u7F72\u7684\u57DF\u540D\uFF1B\u4E0D\u4F1A\u518D\u5C06\u65E0\u5173\u7684\u516C\u5171 Anycast IP \u6216\u7B2C\u4E09\u65B9\u57DF\u540D\u4F2A\u88C5\u6210\u53EF\u7528\u8282\u70B9\u3002</p>
-        <p><strong>\u5927\u9646\u7F51\u7EDC\uFF1A</strong>Workers/Pages \u9ED8\u8BA4\u57DF\u540D\u548C\u5168\u7403\u8FB9\u7F18\u7EBF\u8DEF\u4E0D\u4FDD\u8BC1\u5728\u6240\u6709\u5927\u9646\u8FD0\u8425\u5546\u7F51\u7EDC\u53EF\u8FBE\u3002\u4F18\u5148\u7ED1\u5B9A\u4F60\u63A7\u5236\u7684\u81EA\u5B9A\u4E49\u57DF\u540D\uFF1B\u57DF\u540D\u63A5\u5165/\u5907\u6848\u53CA\u4E2D\u56FD\u5927\u9646\u52A0\u901F\u9700\u7B26\u5408\u5F53\u5730\u89C4\u5B9A\u3002\u5FC5\u987B\u4ECE\u5B9E\u9645\u4F7F\u7528\u7684\u7535\u4FE1\u3001\u8054\u901A\u3001\u79FB\u52A8\u7F51\u7EDC\u5206\u522B\u5BFC\u5165\u914D\u7F6E\u5E76\u6D4B\u8BD5\u3002\u5C06\u57DF\u540D\u6362\u6210\u4EFB\u610F Cloudflare IP \u4E0D\u4F1A\u81EA\u52A8\u89E3\u51B3\u963B\u65AD\u3002</p>
-        <p><strong>\u5019\u9009\u5730\u5740\uFF1A</strong><code>PREFERRED_IPS</code> \u53EA\u5E94\u586B\u5199\u4F60\u81EA\u5DF1\u6D4B\u5F97\u53EF\u8FBE\u3001\u4E14 TLS SNI/Host \u4ECD\u80FD\u8DEF\u7531\u5230\u6B64 Worker \u7684\u5730\u5740\u3002\u63A7\u5236\u53F0\u4E2D\u7684\u672C\u673A\u96A7\u9053\u6D4B\u8BD5\u6D4B\u5F53\u524D\u90E8\u7F72\u57DF\u540D\uFF0C\u4E0D\u4F1A\u8BC1\u660E\u5217\u8868\u91CC\u7684\u6BCF\u4E2A\u5019\u9009 IP \u90FD\u53EF\u7528\u3002</p>
-        <p><strong>HTTP / SOCKS\uFF1A</strong>\u672C\u9762\u677F\u53EF\u751F\u6210 sing-box \u672C\u673A HTTP \u548C SOCKS5 \u76D1\u542C\u914D\u7F6E\uFF0C\u7531\u672C\u673A sing-box \u8F6C\u53D1\u5230 VLESS\uFF1BCloudflare Worker \u4E0D\u4F1A\u56E0\u6B64\u53D8\u6210\u53EF\u8FDC\u7A0B\u76F4\u8FDE\u7684 HTTP/SOCKS \u670D\u52A1\u5668\u3002</p>
-        <p><strong>WireGuard\uFF1A</strong>\u672C\u9762\u677F\u7533\u8BF7\u7684\u662F\u72EC\u7ACB Cloudflare WARP WireGuard \u914D\u7F6E\uFF0C\u4E0D\u662F\u672C Worker \u7684\u5165\u7AD9 WireGuard \u670D\u52A1\u3002WARP \u8D70 UDP\uFF0C\u5B9E\u9645\u7F51\u7EDC\u53EF\u80FD\u5C4F\u853D UDP \u6216\u76F8\u5173\u7AEF\u53E3\uFF0C\u8BF7\u7528\u5BA2\u6237\u7AEF\u5BFC\u5165\u5E76\u68C0\u67E5\u63E1\u624B\u3002</p>
-        <p><strong>\u672A\u5B9E\u73B0\u534F\u8BAE\uFF1A</strong>\u672C Worker \u4E0D\u63D0\u4F9B\u72EC\u7ACB VMess\u3001Trojan\u3001Shadowsocks\u3001TUIC \u6216 Hysteria2 \u670D\u52A1\uFF1B\u4E0D\u4F1A\u751F\u6210\u8FD9\u4E9B\u534F\u8BAE\u7684\u4F2A\u8282\u70B9\u3002</p>
-        <p><strong>\u9690\u85CF\u7BA1\u7406\u5165\u53E3\uFF1A</strong>\u53EF\u901A\u8FC7 <code>ADMIN_PATH</code> \u914D\u7F6E\u5165\u53E3\u8DEF\u5F84\uFF1B\u5B83\u662F\u964D\u4F4E\u65E0\u610F\u66B4\u9732\u7684\u63AA\u65BD\uFF0C\u4E0D\u66FF\u4EE3\u5F3A\u5BC6\u7801\u4E0E\u8BBF\u95EE\u63A7\u5236\u3002</p>
+      <div class="card-title">\u{1F6E1}\uFE0F \u5F53\u524D\u90E8\u7F72\u6297\u4FA6\u6D4B\u4E0E\u591A\u5E73\u53F0\u652F\u6301\u72B6\u6001</div>
+      <div class="meta-grid" style="margin-bottom:16px;">
+        <div class="meta-item"><div class="meta-label">\u9690\u85CF\u7BA1\u7406\u8DEF\u5F84 (ADMIN_PATH)</div><div class="meta-value">${antiDetection.adminPathSet ? "\u2705 \u5DF2\u542F\u7528\uFF08\u6839\u8DEF\u5F84\u5BF9\u5916\u4F2A\u88C5\uFF09" : "\u26A0\uFE0F \u672A\u8BBE\u7F6E\uFF08\u5EFA\u8BAE\u914D\u7F6E ADMIN_PATH\uFF09"}</div></div>
+        <div class="meta-item"><div class="meta-label">\u4E3B\u52A8\u4F2A\u88C5\u6A21\u5F0F (FAKE_WEBSITE / CAMOUFLAGE)</div><div class="meta-value">${escapeHtml(antiDetection.camouflageMode || "blog")}</div></div>
+        <div class="meta-item"><div class="meta-label">\u9690\u8EAB WebSocket \u8DEF\u5F84 (WS_PATH)</div><div class="meta-value">${antiDetection.wsPathSet ? "\u2705 \u5DF2\u542F\u7528\u81EA\u5B9A\u4E49\u8DEF\u5F84\u6821\u9A8C" : "\u9ED8\u8BA4 /?ed=2560"}</div></div>
+        <div class="meta-item"><div class="meta-label">\u5DF2\u914D\u7F6E\u72EC\u7ACB\u843D\u5730\u56FD\u5BB6\u6570</div><div class="meta-value">${Number(antiDetection.configuredRegionCount || 0)} / 12 \u4E2A\u70ED\u95E8\u56FD\u5BB6</div></div>
+        <div class="meta-item"><div class="meta-label">\u5168\u5C40\u515C\u5E95 PROXYIP / \u4E0A\u6E38\u4EE3\u7406</div><div class="meta-value">${escapeHtml(antiDetection.globalProxyIP || "\u5185\u7F6E\u9ED8\u8BA4")} \xB7 ${escapeHtml(antiDetection.globalUpstream || "\u672A\u914D\u7F6E")}</div></div>
+        <div class="meta-item"><div class="meta-label">\u4E25\u683C\u9501\u533A\u9632\u6CC4\u9732 (STRICT_REGION)</div><div class="meta-value">${antiDetection.strictRegion ? "\u2705 \u5DF2\u5F00\u542F\uFF08\u7981\u6B62\u8DE8\u533A\u56DE\u9000\uFF09" : "\u81EA\u52A8\u6545\u969C\u8F6C\u79FB\uFF08\u672A\u901A\u65F6\u56DE\u9000\u515C\u5E95\uFF09"}</div></div>
+      </div>
+      <div style="font-size:13px;line-height:1.85;color:var(--text);">
+        <p><strong>\u{1F680} \u591A\u5E73\u53F0\u90E8\u7F72\u652F\u6301\u4E00\u89C8\uFF1A</strong><br>
+        \u2022 <strong>Cloudflare Workers</strong>\uFF08<code>wrangler.toml</code> + <code>npm run deploy</code>\uFF09\uFF1A\u539F\u751F\u652F\u6301 VLESS / Trojan / Shadowsocks \u4E09\u534F\u8BAE WS+TLS\u3001KV/D1 \u6301\u4E45\u5316\u4E0E <code>PROXYIP</code> \u7A7F\u900F\u3002<br>
+        \u2022 <strong>Cloudflare Pages</strong>\uFF08\u6784\u5EFA <code>npm run build</code> \u2192 \u8F93\u51FA\u76EE\u5F55 <code>public</code>\uFF0C\u542B <code>public/_worker.js</code>\uFF09\uFF1A\u4E0E Workers \u5B8C\u5168\u4E00\u81F4\u7684\u4E09\u534F\u8BAE\u80FD\u529B\uFF0C\u53EF\u5728 CDN TLS 1.3 \u4E4B\u4E0A\u76F4\u63A5\u901A\u8FC7 <code>_worker.js</code> \u8F6C\u53D1\u3002<br>
+        \u2022 <strong>Docker / Docker Compose (+ Caddy \u81EA\u52A8 HTTPS)</strong>\uFF1A\u91C7\u7528\u8F7B\u91CF\u7EA7\u539F\u751F <code>node server.mjs</code>\uFF08<code>Dockerfile</code>\u3001<code>docker-compose.yml</code>\u3001<code>docker-compose.caddy.yml</code>\uFF09\uFF0C\u5B8C\u6574\u652F\u6301 VLESS / Trojan / Shadowsocks over WebSocket\uFF0C\u6302\u8F7D <code>/data</code> \u5377\u6301\u4E45\u5316\u914D\u7F6E\uFF1B\u82E5\u4E0D\u7528 CF CDN \u76F4\u8FDE VPS\uFF0C\u53EF\u5C06 <code>PREFERRED_IPS=direct</code>\u3002<br>
+        \u2022 <strong>Vercel</strong>\uFF08<code>vercel.json</code> + <code>api/index.js</code>\uFF09\uFF1A\u53EF\u4E00\u952E\u90E8\u7F72\u63A7\u5236\u9762\u677F\u3001<code>/sub/&lt;UUID&gt;</code> \u8BA2\u9605\u4E2D\u5FC3\u3001WARP \u6CE8\u518C\u4E0E\u771F\u8FDE\u63A5/\u51FA\u53E3 IP \u68C0\u6D4B\u63A5\u53E3\uFF1B\u56E0 Vercel \u65E0\u670D\u52A1\u5668\u51FD\u6570\u5E73\u53F0\u4E0D\u5F00\u653E\u5165\u7AD9\u957F\u671F WebSocket \u5347\u7EA7\uFF0C\u5EFA\u8BAE\u5728\u9762\u677F <code>DOMAIN</code> \u586B\u5199\u4F60\u7ED1\u5B9A\u7684 Cloudflare Workers/Docker \u57DF\u540D\u5171\u540C\u4F7F\u7528\u3002<br>
+        \u2022 <strong>Render / Railway / Fly.io / Zeabur / Node VPS</strong>\uFF1A\u5DF2\u5185\u7F6E <code>render.yaml</code>\u3001<code>railway.json</code>\u3001<code>fly.toml</code>\uFF0C\u5747\u76F4\u63A5\u8FD0\u884C <code>node server.mjs</code>\uFF08\u7AEF\u53E3\u9ED8\u8BA4 <code>8787</code>\uFF09\u3002</p>
+        <p style="margin-top:8px;"><strong>\u{1F510} \u4E09\u534F\u8BAE + \u6297\u5C01\u9501\u67B6\u6784\uFF1A</strong>\u5165\u7AD9\u540C\u7AEF\u53E3\u81EA\u52A8\u8BC6\u522B <strong>VLESS</strong>\u3001<strong>Trojan</strong>\uFF08SHA-224\uFF09\u4E0E <strong>Shadowsocks</strong>\uFF08AEAD <code>aes-128-gcm</code> + <code>v2ray-plugin</code>\uFF09\uFF0C\u56FA\u5B9A <code>alpn=http/1.1</code>\uFF0C\u5168\u90E8\u6D41\u91CF\u8D70 HTTPS/TLS 1.3 + WebSocket \u96A7\u9053\uFF0C\u907F\u514D\u539F\u751F WireGuard UDP \u7AEF\u53E3\u88AB\u5C01\u9501\u7684\u95EE\u9898\u3002</p>
+        <p style="margin-top:8px;"><strong>\u5FC5\u914D\u4E0E\u5B58\u50A8\u8BF4\u660E\uFF1A</strong>\u90E8\u7F72\u65F6<strong>\u5FC5\u987B\u914D\u7F6E</strong> <code>UUID</code> \u4E0E <code>PASSWORD</code>\uFF08Secret\uFF09\uFF1BCloudflare \u73AF\u5883\u4E0D\u7ED1\u5B9A <code>KV</code> \u4E5F\u53EF\u8FD0\u884C\u5168\u90E8\u4EE3\u7406\u4E0E 10 \u4E2A\u4F18\u9009 IP \u8282\u70B9\uFF0C\u7ED1\u5B9A <code>KV</code>\uFF08\u6216 Docker \u6302\u8F7D <code>/data</code>\uFF09\u540E\u53EF\u5728\u7EBF\u4FEE\u6539\u5BC6\u7801\u4E0E\u6301\u4E45\u5316\u4FDD\u5B58\u5927\u9646\u4F18\u9009\u3001PROXYIP \u4E0E\u5404\u56FD\u843D\u5730 IP\u3002</p>
       </div>
     </div>
   </div>
@@ -1059,20 +3782,31 @@ body.theme-light .btn-sm,body.theme-light .card>.theme-toggle{background:#fff;co
   </div>
 
   <footer>
-    &copy; \u5317\u6781\u72D0 \xB7 \u5317\u6781\u6B22\u8FCE\u4F60 \xB7 VLESS over WebSocket
+    &copy; \u5317\u6781\u72D0 \xB7 \u5317\u6781\u6B22\u8FCE\u4F60 \xB7 VLESS / Trojan + WebSocket + TLS
   </footer>
 </div>
 
 <script>
 const TEST_UUID=${JSON.stringify(uuid)};
-const TEST_WS_PATH=${JSON.stringify(wsPath || "/?ed=2560")};
+const TROJAN_HASH=${JSON.stringify(sha224Hex(trojanPassword || uuid))};
+const SS_KEY_HEX=${JSON.stringify(bytesToHex(evpBytesToKey(ssPassword || trojanPassword || uuid, 16)))};
+const BUILTIN_PROXYIPS=${JSON.stringify(BUILTIN_PROXYIPS)};
+const DEFAULT_PREFERRED_TEXT=${JSON.stringify(defaultPreferredText)};
+const RAW_WS_PATH=${JSON.stringify(wsPath || "/?ed=2560")};
+const TEST_WS_PATH=RAW_WS_PATH.startsWith('/')?RAW_WS_PATH:('/'+RAW_WS_PATH);
+const SUB_PREFIX=${JSON.stringify(subPrefix)};
 let allNodes = [];
+let allSsNodes = [];
+let allRegions = [];
+let currentRegionFilter = 'ALL';
+let currentProtoFilter = 'ALL';
+
 function toggleTheme(){const light=document.body.classList.toggle('theme-light');localStorage.setItem('bjh-theme',light?'light':'dark');}
 if(localStorage.getItem('bjh-theme')==='light')document.body.classList.add('theme-light');
+function showToast(msg){let el=document.getElementById('bjh-toast');if(!el){el=document.createElement('div');el.id='bjh-toast';el.style.cssText='position:fixed;bottom:24px;left:50%;transform:translateX(-50%);background:#1e293b;color:#f8fafc;border:1px solid rgba(148,163,184,0.3);padding:10px 16px;border-radius:10px;font-size:13px;z-index:9999;box-shadow:0 10px 25px rgba(0,0,0,0.4);transition:opacity .2s';document.body.appendChild(el);}el.textContent=msg;el.style.opacity='1';clearTimeout(el._t);el._t=setTimeout(()=>{el.style.opacity='0';},2200);}
 function generatePanelUuid(){document.getElementById('newUuid').value=crypto.randomUUID();}
-async function copyPanelUuid(){const input=document.getElementById('newUuid');try{await navigator.clipboard.writeText(input.value);alert('UUID \u5DF2\u590D\u5236');}catch{input.select();document.execCommand('copy');alert('UUID \u5DF2\u590D\u5236');}}
+async function copyPanelUuid(){const input=document.getElementById('newUuid');try{await navigator.clipboard.writeText(input.value);showToast('UUID \u5DF2\u590D\u5236');}catch{input.select();document.execCommand('copy');showToast('UUID \u5DF2\u590D\u5236');}}
 generatePanelUuid();
-let currentProto = 'all';
 
 function switchTab(name,button){
   document.querySelectorAll('.tab-btn').forEach(b => b.classList.remove('active'));
@@ -1082,27 +3816,66 @@ function switchTab(name,button){
   if(target) target.style.display = 'block';
 }
 
+function updateSubUrl(){
+  const count = document.getElementById('nodeCountSelect')?.value || '12';
+  const subType = document.getElementById('subTypeSelect')?.value || 'all';
+  const regionParam = currentRegionFilter !== 'ALL' ? '&region=' + encodeURIComponent(currentRegionFilter) : '';
+  const el = document.getElementById('subUrl');
+  if(el) el.value = SUB_PREFIX + '/sub/' + TEST_UUID + '?type=' + encodeURIComponent(subType) + '&count=' + count + regionParam;
+
+  const ssUrlEl = document.getElementById('ssSubUrl');
+  if(ssUrlEl){
+    ssUrlEl.value = SUB_PREFIX + '/sub/' + TEST_UUID + '?type=ss&count=' + count + regionParam;
+  }
+}
+
+function onSubConfigChange(){
+  updateSubUrl();
+  loadNodes();
+}
+
 function filterProto(proto,button){
-  currentProto = proto;
-  document.querySelectorAll('.filter-bar .pill').forEach(p => {
-    p.classList.remove('active');
-  });
-  button.classList.add('active');
+  currentProtoFilter = proto;
+  document.querySelectorAll('#protoFilterBar .pill').forEach(p => p.classList.remove('active'));
+  if(button) button.classList.add('active');
   renderNodes();
 }
 
+function filterRegion(code,button){
+  currentRegionFilter = code;
+  document.querySelectorAll('#regionFilterBar .pill').forEach(p => p.classList.remove('active'));
+  if(button) button.classList.add('active');
+  updateSubUrl();
+  renderNodes();
+  renderSsNodes();
+}
 
 async function loadNodes(){
   const container = document.getElementById('nodeList');
-  container.innerHTML = '\u6B63\u5728\u62C9\u53D6\u6700\u65B0\u9AD8\u53EF\u7528\u8282\u70B9\u5217\u8868\u2026';
+  container.innerHTML = '\u6B63\u5728\u751F\u6210\u591A\u533A\u57DF VLESS / Trojan / Shadowsocks \u8282\u70B9\u5217\u8868\u2026';
+  const count = document.getElementById('nodeCountSelect')?.value || '12';
+  const qs = new URLSearchParams({ count });
+  updateSubUrl();
   try{
-    const res = await fetch('${base}/api/nodes');
+    const res = await fetch('${base}/api/nodes?' + qs.toString());
     const data = await res.json();
-    allNodes = data.items || [];
+    allNodes = [...(data.items || []), ...(data.trojan || []), ...(data.shadowsocks || [])];
+    allSsNodes = data.shadowsocks || [];
+    allRegions = data.regions || [];
+    const badge = document.getElementById('nodeCountBadge');
+    if(badge) badge.textContent = String(allNodes.length);
+    const ssBadge = document.getElementById('ssCountBadge');
+    if(ssBadge) ssBadge.textContent = String(allSsNodes.length);
     if(data.singbox) document.getElementById('singboxJson').value = data.singbox;
     if(data.clash) document.getElementById('clashYaml').value = data.clash;
-    if(data.localProxyConfig) document.getElementById('localProxyConfig').value = data.localProxyConfig;
+    if(data.singboxClientConfig) document.getElementById('singboxClientJson').value = data.singboxClientConfig;
+    if(data.ssSingbox) document.getElementById('ssSingboxJson').value = data.ssSingbox;
+    if(data.ssClash) document.getElementById('ssClashYaml').value = data.ssClash;
+    renderRegionFilters();
+    renderRegionGrid();
+    renderBuiltinProxyIPs();
     renderNodes();
+    renderSsNodes();
   }catch(e){
     container.innerHTML = '<div style="color:var(--red);">\u8282\u70B9\u62C9\u53D6\u5931\u8D25: ' + e.message + '</div>';
   }
@@ -1110,12 +3883,133 @@ async function loadNodes(){
 
 function escapeMarkup(value){return String(value).replaceAll('&','&amp;').replaceAll('<','&lt;').replaceAll('>','&gt;').replaceAll('"','&quot;').replaceAll("'",'&#39;');}
 
+function renderRegionFilters(){
+  const bar = document.getElementById('regionFilterBar');
+  if(!bar || !allRegions.length) return;
+  const pills = ['<span style="font-size:12px;color:var(--muted);">\u6309\u56FD\u5BB6/\u5730\u533A\u7B5B\u9009\uFF1A</span>',
+    \`<span class="pill \${currentRegionFilter==='ALL'?'active':''}" onclick="filterRegion('ALL',this)">\u5168\u90E8 (\${allNodes.length})</span>\`];
+  for(const r of allRegions){
+    const active = currentRegionFilter === r.code ? 'active' : '';
+    pills.push(\`<span class="pill \${active}" onclick="filterRegion('\${r.code}',this)">\${r.flag} \${escapeMarkup(r.name)}</span>\`);
+  }
+  bar.innerHTML = pills.join('');
+}
+
+function renderRegionGrid(){
+  const grid = document.getElementById('regionGrid');
+  if(!grid) return;
+  if(!allRegions.length){
+    grid.innerHTML = '<div style="color:var(--muted);">\u6682\u65E0\u5730\u533A\u6570\u636E</div>';
+    return;
+  }
+  grid.innerHTML = allRegions.map(r => \`
+    <div class="region-card">
+      <div class="region-head">
+        <span>\${r.flag} \${escapeMarkup(r.name)} (\${r.code})</span>
+        <span class="tag-badge \${r.configured?'tag-best':'tag-proto'}">\${r.configured?('\u5DF2\u7ED1\u5B9A '+escapeMarkup(r.exitType.toUpperCase())):'\u9ED8\u8BA4\u51FA\u53E3'}</span>
+      </div>
+      <input class="region-input" id="exit-\${r.code}" type="text" placeholder="socks5://user:pass@ip:port \u6216 proxyip:port" value="\${escapeMarkup(r.maskedExit && !r.maskedExit.includes('***') ? r.maskedExit : '')}" data-configured="\${r.configured?'1':'0'}">
+      <div style="display:flex;justify-content:space-between;align-items:center;gap:6px;flex-wrap:wrap;">
+        <div class="region-status" id="ipstat-\${r.code}">\${r.configured ? ('\u5F53\u524D: ' + escapeMarkup(r.maskedExit)) : '\u672A\u8BBE\u7F6E\u72EC\u7ACB\u843D\u5730 IP'}</div>
+        <div style="display:flex;gap:6px;">
+          \${r.configured ? \`<button class="btn-sm" type="button" onclick="clearRegionExit('\${r.code}')">\u6E05\u7A7A</button>\` : ''}
+          <button class="btn-sm" type="button" onclick="checkRegionIp('\${r.code}')">\u68C0\u6D4B\u51FA\u53E3 IP</button>
+        </div>
+      </div>
+    </div>
+  \`).join('');
+}
+
+function clearRegionExit(code){
+  const input = document.getElementById('exit-' + code);
+  if(input){
+    input.value = '';
+    input.dataset.touched = '1';
+  }
+  const stat = document.getElementById('ipstat-' + code);
+  if(stat){
+    stat.style.color = 'var(--yellow)';
+    stat.textContent = '\u5F85\u4FDD\u5B58\uFF1A\u5C06\u6E05\u9664\u8BE5\u56FD\u5BB6\u72EC\u7ACB\u843D\u5730\u914D\u7F6E';
+  }
+}
+
+async function saveRegions(){
+  const exits = {};
+  for(const r of allRegions){
+    const input = document.getElementById('exit-' + r.code);
+    if(!input) continue;
+    const val = input.value.trim();
+    if(val || input.dataset.configured === '0' || input.dataset.touched === '1'){
+      if(val || input.dataset.touched === '1') exits[r.code] = val;
+    }
+  }
+  const msg = document.getElementById('regionSaveMsg');
+  try{
+    const res = await fetch('${base}/api/regions', {
+      method: 'POST',
+      headers: {'content-type': 'application/json'},
+      body: JSON.stringify({ exits }),
+    });
+    const d = await res.json();
+    if(d.ok){
+      msg.style.color = 'var(--green)';
+      msg.textContent = '\u5DF2\u4FDD\u5B58\u5730\u533A\u843D\u5730\u914D\u7F6E (\u5B58\u50A8\u4E8E ' + d.backend + ')\uFF0C\u8282\u70B9\u4E0E\u8BA2\u9605\u5DF2\u66F4\u65B0\u3002';
+      showToast('\u843D\u5730\u914D\u7F6E\u5DF2\u4FDD\u5B58');
+      await loadNodes();
+    }else{
+      msg.style.color = 'var(--red)';
+      msg.textContent = d.error || '\u4FDD\u5B58\u5931\u8D25';
+    }
+  }catch(e){
+    msg.style.color = 'var(--red)';
+    msg.textContent = '\u4FDD\u5B58\u5931\u8D25: ' + e.message;
+  }
+}
+
+document.addEventListener('input', (ev) => {
+  if(ev.target && ev.target.id && ev.target.id.startsWith('exit-')){
+    ev.target.dataset.touched = '1';
+  }
+});
+
+async function checkRegionIp(code){
+  const el = document.getElementById('ipstat-' + code);
+  if(el){el.style.color='var(--muted)';el.textContent='\u6B63\u5728\u901A\u8FC7\u8BE5\u5730\u533A\u94FE\u8DEF\u68C0\u6D4B\u771F\u5B9E\u51FA\u53E3 IP\u2026';}
+  try{
+    const res = await fetch('${base}/api/ip-check?region=' + encodeURIComponent(code));
+    const d = await res.json();
+    if(d.ok){
+      const risk = d.hosting || d.proxy ? '\u673A\u623F/\u4EE3\u7406IP' : '\u7EAF\u51C0\u4F4F\u5B85/ISP';
+      const match = d.countryCode === code ? '\u2705 \u5730\u533A\u4E00\u81F4' : ('\u26A0\uFE0F \u5B9E\u9645\u5730\u533A ' + d.countryCode);
+      el.style.color = d.countryCode === code && !d.hosting ? 'var(--green)' : 'var(--yellow)';
+      el.textContent = d.ip + ' \xB7 ' + d.countryCode + ' (' + (d.isp || d.asn || '') + ') \xB7 ' + risk + ' \xB7 ' + match + ' \xB7 ' + d.latencyMs + 'ms';
+    }else{
+      el.style.color = 'var(--red)';
+      el.textContent = '\u68C0\u6D4B\u5931\u8D25: ' + (d.error || '\u672A\u77E5\u9519\u8BEF');
+    }
+  }catch(e){
+    if(el){el.style.color='var(--red)';el.textContent='\u68C0\u6D4B\u5F02\u5E38: ' + e.message;}
+  }
+}
+
+function checkCoreRegions(){
+  ['US','JP','SG','HK','GB','EG'].forEach(c => checkRegionIp(c));
+}
+
+function getFilteredNodes(){
+  let filtered = allNodes;
+  if(currentProtoFilter !== 'ALL'){
+    filtered = filtered.filter(n => n.type === currentProtoFilter);
+  }
+  if(currentRegionFilter !== 'ALL'){
+    filtered = filtered.filter(n => n.region === currentRegionFilter);
+  }
+  return filtered;
+}
+
 function renderNodes(){
   const container = document.getElementById('nodeList');
-  let filtered = allNodes;
-  if(currentProto !== 'all'){
-    filtered = filtered.filter(n => n.type === currentProto);
-  }
+  const filtered = getFilteredNodes();
 
   if(filtered.length === 0){
     container.innerHTML = '<div style="color:var(--muted);padding:20px;text-align:center;">\u6682\u65E0\u5339\u914D\u8282\u70B9</div>';
@@ -1123,15 +4017,16 @@ function renderNodes(){
   }
 
   container.innerHTML = filtered.map((n, i) => \`
-    <div class="node-card">
+    <div class="node-card" data-idx="\${i}" data-proto="\${escapeMarkup(n.type || 'vless')}" data-wspath="\${escapeMarkup(n.wsPath || TEST_WS_PATH)}">
       <div class="node-info">
         <div class="node-name">
           <span class="status-dot dot-idle" id="dot-\${i}"></span>
-          <span class="tag-badge tag-proto">\${escapeMarkup(n.type.toUpperCase())}</span>
-          \${n.isBest ? '<span class="tag-badge tag-best">\u2B50 \u6700\u4F73\u63A8\u8350</span>' : ''}
+          <span class="tag-badge tag-proto">\${escapeMarkup((n.type || 'vless').toUpperCase())}</span>
+          <span class="tag-badge tag-proto">\${escapeMarkup((n.regionFlag || '') + ' ' + (n.region || ''))}</span>
+          \${n.landingConfigured ? '<span class="tag-badge tag-best">\u{1F30D} ' + escapeMarkup((n.landingType || 'PROXY').toUpperCase()) + ' \u843D\u5730</span>' : ''}
           <span>\${escapeMarkup(n.name)}</span>
         </div>
-        <div class="node-detail">\u5730\u5740: \${escapeMarkup(n.address)}:\${n.port} <span id="lat-\${i}" style="margin-left:8px;color:var(--muted);"></span></div>
+        <div class="node-detail">\u5165\u53E3: \${escapeMarkup(n.address)}:\${n.port} \xB7 TLS: \${n.tls === false ? '\u65E0(80)' : 'TLS 1.3'} \xB7 \u8DEF\u5F84: \${escapeMarkup(n.wsPath || TEST_WS_PATH)} <span id="lat-\${i}" style="margin-left:8px;color:var(--muted);"></span></div>
       </div>
       <div class="node-actions">
         <button class="btn-sm" onclick="testTunnel(\${i})">\u672C\u673A\u6D4B\u8BD5</button>
@@ -1141,51 +4036,383 @@ function renderNodes(){
   \`).join('');
 }
 
-async function testTunnel(idx){
-  const dot=document.getElementById('dot-'+idx),lat=document.getElementById('lat-'+idx);
-  if(lat)lat.innerText='\u6B63\u5728\u4ECE\u672C\u673A\u5EFA\u7ACB\u96A7\u9053\u2026';
-  const wsUrl=new URL(TEST_WS_PATH,location.href);
+function hexToBytes(hex){const out=new Uint8Array(hex.length/2);for(let i=0;i<out.length;i++)out[i]=parseInt(hex.slice(i*2,i*2+2),16);return out;}
+function incNonceLE(n){for(let i=0;i<n.length;i++){n[i]=(n[i]+1)&0xff;if(n[i]!==0)break;}}
+async function ssDeriveKey(salt,usage){const ikm=await crypto.subtle.importKey('raw',hexToBytes(SS_KEY_HEX),'HKDF',false,['deriveKey']);return crypto.subtle.deriveKey({name:'HKDF',hash:'SHA-1',salt,info:new TextEncoder().encode('ss-subkey')},ikm,{name:'AES-GCM',length:128},false,[usage]);}
+
+async function runWsProbe({ nodePath, proto, onResult }){
+  const wsUrl=new URL(nodePath.startsWith('/')?nodePath:('/'+nodePath),location.href);
   wsUrl.protocol=location.protocol==='https:'?'wss:':'ws:';
+  const startedAt=performance.now();
   const ws=new WebSocket(wsUrl);ws.binaryType='arraybuffer';
-  const timer=setTimeout(()=>{ws.close();if(lat){lat.innerText='\u8D85\u65F6/\u5F53\u524D\u7F51\u7EDC\u4E0D\u53EF\u8FBE';lat.style.color='var(--red)';}if(dot)dot.className='status-dot dot-err';},10000);
-  ws.onopen=()=>{
-    const id=TEST_UUID.replaceAll('-','').match(/../g).map(x=>parseInt(x,16));
-    const target=new TextEncoder().encode('example.com');
-    const req=new TextEncoder().encode('GET / HTTP/1.1\\r\\nHost: example.com\\r\\nConnection: close\\r\\n\\r\\n');
-    const packet=new Uint8Array(1+16+1+1+2+1+1+target.length+req.length);let i=0;
-    packet[i++]=0;packet.set(id,i);i+=16;packet[i++]=0;packet[i++]=1;packet[i++]=0;packet[i++]=80;packet[i++]=2;packet[i++]=target.length;packet.set(target,i);i+=target.length;packet.set(req,i);ws.send(packet);
+  let settled=false;let rx=new Uint8Array(0);
+  let ssRxKey=null;let ssRxNonce=new Uint8Array(12);let ssRxStage=0;let ssRxTargetLen=0;let ssPlain='';
+  const finish=(ok,msg)=>{if(settled)return;settled=true;clearTimeout(timer);try{ws.close();}catch{}onResult(ok,msg);};
+  const timer=setTimeout(()=>finish(false,'\u771F\u8FDE\u63A5\u8D85\u65F6/\u5F53\u524D\u7F51\u7EDC\u4E0D\u53EF\u8FBE'),10000);
+  ws.onopen=async()=>{
+    const enc=new TextEncoder();
+    const target=enc.encode('www.gstatic.com');
+    const req=enc.encode('GET /generate_204 HTTP/1.1\\r\\nHost: www.gstatic.com\\r\\nConnection: close\\r\\n\\r\\n');
+    if(proto==='trojan'){
+      const hash=enc.encode(TROJAN_HASH);
+      const packet=new Uint8Array(hash.length+2+1+1+1+target.length+2+2+req.length);let i=0;
+      packet.set(hash,i);i+=hash.length;
+      packet[i++]=13;packet[i++]=10;
+      packet[i++]=1;packet[i++]=3;packet[i++]=target.length;
+      packet.set(target,i);i+=target.length;
+      packet[i++]=0;packet[i++]=80;
+      packet[i++]=13;packet[i++]=10;
+      packet.set(req,i);
+      ws.send(packet);
+    }else if(proto==='ss'){
+      try{
+        const salt=crypto.getRandomValues(new Uint8Array(16));
+        const txKey=await ssDeriveKey(salt,'encrypt');
+        const txNonce=new Uint8Array(12);
+        const plain=new Uint8Array(1+1+target.length+2+req.length);let i=0;
+        plain[i++]=3;plain[i++]=target.length;plain.set(target,i);i+=target.length;plain[i++]=0;plain[i++]=80;plain.set(req,i);
+        const lenBuf=new Uint8Array([(plain.length>>8)&0xff,plain.length&0xff]);
+        const encLen=new Uint8Array(await crypto.subtle.encrypt({name:'AES-GCM',iv:txNonce},txKey,lenBuf));incNonceLE(txNonce);
+        const encPay=new Uint8Array(await crypto.subtle.encrypt({name:'AES-GCM',iv:txNonce},txKey,plain));
+        const out=new Uint8Array(16+encLen.length+encPay.length);
+        out.set(salt,0);out.set(encLen,16);out.set(encPay,16+encLen.length);
+        ws.send(out);
+      }catch(err){finish(false,'SS \u52A0\u5BC6\u5931\u8D25: '+err.message);}
+    }else{
+      const id=TEST_UUID.replaceAll('-','').match(/../g).map(x=>parseInt(x,16));
+      const packet=new Uint8Array(1+16+1+1+2+1+1+target.length+req.length);let i=0;
+      packet[i++]=0;packet.set(id,i);i+=16;packet[i++]=0;packet[i++]=1;packet[i++]=0;packet[i++]=80;packet[i++]=2;packet[i++]=target.length;packet.set(target,i);i+=target.length;packet.set(req,i);
+      ws.send(packet);
+    }
   };
-  ws.onmessage=(event)=>{clearTimeout(timer);const text=new TextDecoder().decode(new Uint8Array(event.data).slice(2));const ok=text.includes('HTTP/1.0 ')||text.includes('HTTP/1.1 ');if(dot)dot.className='status-dot '+(ok?'dot-ok':'dot-err');if(lat){lat.innerText=ok?'\u96A7\u9053\u4E0E\u76EE\u6807\u7AD9\u54CD\u5E94\u6B63\u5E38':'\u96A7\u9053\u672A\u8FD4\u56DE\u6709\u6548\u54CD\u5E94';lat.style.color=ok?'var(--green)':'var(--red)';}ws.close();};
-  ws.onerror=()=>{clearTimeout(timer);if(dot)dot.className='status-dot dot-err';if(lat){lat.innerText='WebSocket \u5EFA\u8FDE\u5931\u8D25';lat.style.color='var(--red)';}};
+  ws.onmessage=async(event)=>{
+    const chunk=new Uint8Array(event.data);
+    const merged=new Uint8Array(rx.length+chunk.length);merged.set(rx,0);merged.set(chunk,rx.length);rx=merged;
+    if(proto==='ss'){
+      try{
+        while(true){
+          if(ssRxStage===0){
+            if(rx.length<16)return;
+            ssRxKey=await ssDeriveKey(rx.subarray(0,16),'decrypt');
+            rx=rx.subarray(16);ssRxStage=1;
+          }else if(ssRxStage===1){
+            if(rx.length<18)return;
+            const lb=new Uint8Array(await crypto.subtle.decrypt({name:'AES-GCM',iv:ssRxNonce},ssRxKey,rx.subarray(0,18)));
+            incNonceLE(ssRxNonce);
+            ssRxTargetLen=((lb[0]<<8)|lb[1])&0x3fff;
+            rx=rx.subarray(18);ssRxStage=2;
+          }else{
+            if(rx.length<ssRxTargetLen+16)return;
+            const pb=new Uint8Array(await crypto.subtle.decrypt({name:'AES-GCM',iv:ssRxNonce},ssRxKey,rx.subarray(0,ssRxTargetLen+16)));
+            incNonceLE(ssRxNonce);
+            rx=rx.subarray(ssRxTargetLen+16);ssRxStage=1;
+            ssPlain+=new TextDecoder().decode(pb);
+            if(ssPlain.includes('HTTP/1.1 204')||ssPlain.includes('HTTP/1.1 ')){
+              finish(true,'SS \u771F\u8FDE\u63A5 204 \u6B63\u5E38 ('+Math.round(performance.now()-startedAt)+'ms)');
+              return;
+            }
+          }
+        }
+      }catch{finish(false,'SS \u54CD\u5E94\u89E3\u5BC6\u5931\u8D25');}
+      return;
+    }
+    const minLen=proto==='trojan'?12:14;
+    if(rx.length<minLen)return;
+    const text=new TextDecoder().decode(proto==='trojan'?rx:rx.slice(2));
+    if(text.includes('HTTP/1.1 204')||text.includes('HTTP/1.0 ')||text.includes('HTTP/1.1 ')){
+      const ms=Math.round(performance.now()-startedAt);
+      finish(true,proto.toUpperCase()+' \u771F\u8FDE\u63A5 204 \u6B63\u5E38 ('+ms+'ms)');
+    }else if(rx.length>256){
+      finish(false,'\u96A7\u9053\u672A\u8FD4\u56DE\u6709\u6548 HTTP \u54CD\u5E94');
+    }
+  };
+  ws.onclose=()=>{if(!settled)finish(false,'\u96A7\u9053\u8FDE\u63A5\u5DF2\u5173\u95ED\uFF08\u5EFA\u8BAE\u914D\u7F6E PROXYIP \u6216\u5F00\u542F NAT64\uFF09');};
+  ws.onerror=()=>finish(false,'WebSocket \u5EFA\u8FDE\u5931\u8D25');
 }
-function testAllLatency(){document.querySelectorAll('.node-card').forEach((_,i)=>testTunnel(i));}
+
+async function testTunnel(idx){
+  const card = document.querySelector('.node-card[data-idx="' + idx + '"]');
+  const nodePath = (card && card.dataset.wspath) ? card.dataset.wspath : TEST_WS_PATH;
+  const proto = (card && card.dataset.proto) ? card.dataset.proto : 'vless';
+  const dot=document.getElementById('dot-'+idx),lat=document.getElementById('lat-'+idx);
+  if(lat){lat.innerText='\u6B63\u5728\u53D1\u8D77 ' + proto.toUpperCase() + ' HTTP 204 \u771F\u8FDE\u63A5\u5B9E\u6D4B\u2026';lat.style.color='var(--muted)';}
+  runWsProbe({
+    nodePath,
+    proto,
+    onResult:(ok,msg)=>{
+      if(dot)dot.className='status-dot '+(ok?'dot-ok':'dot-err');
+      if(lat){lat.innerText=msg;lat.style.color=ok?'var(--green)':'var(--red)';}
+    }
+  });
+}
+function testAllLatency(){document.querySelectorAll('#nodeList .node-card').forEach((el)=>{const idx=el.dataset.idx;if(idx!==undefined)testTunnel(Number(idx));});}
+
+async function runTrueConnDiag(){
+  const gEl = document.getElementById('diagGstatic');
+  const cEl = document.getElementById('diagCfCdn');
+  if(gEl){ gEl.style.color='var(--muted)'; gEl.textContent='\u5B9E\u6D4B\u4E2D\u2026'; }
+  if(cEl){ cEl.style.color='var(--muted)'; cEl.textContent='\u5B9E\u6D4B\u4E2D\u2026'; }
+  try{
+    const res = await fetch('${base}/api/diag');
+    const d = await res.json();
+    const g = d.directGstatic || {};
+    const c = d.cfCdnCheck || {};
+    if(gEl){
+      gEl.style.color = g.ok ? 'var(--green)' : 'var(--red)';
+      gEl.textContent = g.ok ? ('\u2705 HTTP ' + g.statusCode + ' via ' + g.via + ' (' + g.latencyMs + 'ms)') : ('\u274C ' + (g.error || '\u5931\u8D25'));
+    }
+    if(cEl){
+      cEl.style.color = c.ok ? 'var(--green)' : 'var(--yellow)';
+      cEl.textContent = c.ok
+        ? ('\u2705 \u5DF2\u7A7F\u900F CF CDN (HTTP ' + c.statusCode + ' via ' + c.via + ' ' + (c.viaTarget || '') + ', ' + c.latencyMs + 'ms)')
+        : ('\u26A0\uFE0F \u672A\u7A7F\u900F CF CDN\uFF08\u9700\u914D\u7F6E PROXYIP \u6216\u5F00\u542F NAT64\uFF09: ' + (c.error || ''));
+    }
+  }catch(e){
+    if(gEl){ gEl.style.color='var(--red)'; gEl.textContent='\u8BCA\u65AD\u5F02\u5E38: ' + e.message; }
+  }
+}
+
+async function testCandidateProxyIP(){
+  const val = (document.getElementById('cfgProxyIP')?.value || '').trim();
+  const msg = document.getElementById('proxyIpDiagMsg');
+  if(!val){ showToast('\u8BF7\u5148\u8F93\u5165\u5F85\u6D4B\u7684 PROXYIP'); return; }
+  if(msg){ msg.style.color='var(--muted)'; msg.textContent='\u6B63\u5728\u901A\u8FC7\u8BE5 PROXYIP \u6D4B\u8BD5\u7A7F\u900F cp.cloudflare.com\u2026'; }
+  try{
+    const res = await fetch('${base}/api/diag', {
+      method: 'POST',
+      headers: {'content-type': 'application/json'},
+      body: JSON.stringify({ testProxyIP: val }),
+    });
+    const d = await res.json();
+    if(msg){
+      msg.style.color = d.ok ? 'var(--green)' : 'var(--red)';
+      msg.textContent = (d.ok ? '\u2705 ' : '\u274C ') + (d.note || d.error || '\u6D4B\u8BD5\u5B8C\u6210');
+    }
+  }catch(e){
+    if(msg){ msg.style.color='var(--red)'; msg.textContent='\u6D4B\u8BD5\u5931\u8D25: ' + e.message; }
+  }
+}
+
+async function saveChinaSettings(){
+  const msg = document.getElementById('chinaSaveMsg');
+  const payload = {
+    domain: (document.getElementById('cfgDomain')?.value || '').trim(),
+    preferredIPs: (document.getElementById('cfgPreferredIPs')?.value || '').trim(),
+    proxyIP: (document.getElementById('cfgProxyIP')?.value || '').trim(),
+    nat64: (document.getElementById('cfgNat64')?.value || '').trim(),
+    enableFragment: Boolean(document.getElementById('cfgEnableFragment')?.checked),
+    includeNoTls: Boolean(document.getElementById('cfgIncludeNoTls')?.checked),
+  };
+  try{
+    const res = await fetch('${base}/api/settings', {
+      method: 'POST',
+      headers: {'content-type': 'application/json'},
+      body: JSON.stringify(payload),
+    });
+    const d = await res.json();
+    if(d.ok){
+      msg.style.color = 'var(--green)';
+      msg.textContent = '\u5DF2\u4FDD\u5B58\u5927\u9646\u4F18\u5316\u914D\u7F6E (\u5B58\u50A8\u4E8E ' + d.backend + ')\uFF0C\u8282\u70B9\u4E0E\u8BA2\u9605\u5DF2\u5373\u65F6\u5237\u65B0\uFF01';
+      showToast('\u914D\u7F6E\u5DF2\u4FDD\u5B58\u5E76\u5237\u65B0\u8282\u70B9');
+      await loadNodes();
+    }else{
+      msg.style.color = 'var(--red)';
+      msg.textContent = d.error || '\u4FDD\u5B58\u5931\u8D25';
+    }
+  }catch(e){
+    msg.style.color = 'var(--red)';
+    msg.textContent = '\u4FDD\u5B58\u5F02\u5E38: ' + e.message;
+  }
+}
+
+async function copyRawText(text, successMsg){
+  try{
+    await navigator.clipboard.writeText(text);
+    showToast(successMsg);
+    return true;
+  }catch{
+    const ta=document.createElement('textarea');
+    ta.value=text;
+    ta.style.cssText='position:fixed;left:-9999px;top:0';
+    document.body.appendChild(ta);
+    ta.focus();ta.select();
+    const ok=document.execCommand('copy');
+    document.body.removeChild(ta);
+    showToast(ok?successMsg:'\u590D\u5236\u5931\u8D25\uFF0C\u8BF7\u957F\u6309\u6216\u624B\u52A8\u9009\u62E9\u6587\u672C');
+    return ok;
+  }
+}
+
+function renderBuiltinProxyIPs(){
+  const grid = document.getElementById('builtinProxyIpGrid');
+  if(!grid) return;
+  const current = (document.getElementById('cfgProxyIP')?.value || '').split(/[\\n,;]+/).map(s=>s.trim()).filter(Boolean);
+  grid.innerHTML = BUILTIN_PROXYIPS.map((item) => {
+    const checked = current.includes(item.value) ? 'checked' : '';
+    return \`
+      <div class="region-card">
+        <div class="region-head">
+          <label style="display:flex;align-items:center;gap:8px;cursor:pointer;margin:0;color:var(--text);font-size:13px;">
+            <input type="checkbox" class="builtin-proxyip-cb" value="\${escapeMarkup(item.value)}" \${checked} style="width:auto;">
+            <span>\${escapeMarkup(item.label)}</span>
+          </label>
+          <button class="btn-sm" type="button" onclick="testSingleBuiltinProxyIP('\${escapeMarkup(item.id)}','\${escapeMarkup(item.value)}')">\u5B9E\u6D4B</button>
+        </div>
+        <div class="node-detail" style="margin-bottom:4px;">\${escapeMarkup(item.value)}</div>
+        <div class="region-status" id="pipstat-\${escapeMarkup(item.id)}">\${escapeMarkup(item.note)}</div>
+      </div>
+    \`;
+  }).join('');
+}
+
+function selectAllBuiltinProxyIPs(flag){
+  document.querySelectorAll('.builtin-proxyip-cb').forEach((cb) => { cb.checked = flag; });
+}
+
+function applySelectedProxyIPs(){
+  const selected = [...document.querySelectorAll('.builtin-proxyip-cb:checked')].map((cb) => cb.value);
+  const input = document.getElementById('cfgProxyIP');
+  if(input) input.value = selected.join(',');
+  showToast('\u5DF2\u586B\u5165 ' + selected.length + ' \u4E2A\u5185\u7F6E PROXYIP\uFF0C\u8BF7\u70B9\u51FB\u300C\u4FDD\u5B58\u5E76\u5237\u65B0\u8282\u70B9\u300D');
+}
+
+async function testSingleBuiltinProxyIP(id, value){
+  const el = document.getElementById('pipstat-' + id);
+  if(el){ el.style.color = 'var(--muted)'; el.textContent = '\u7A7F\u900F\u5B9E\u6D4B\u4E2D\u2026'; }
+  try{
+    const res = await fetch('${base}/api/diag', {
+      method: 'POST',
+      headers: {'content-type': 'application/json'},
+      body: JSON.stringify({ testProxyIP: value }),
+    });
+    const d = await res.json();
+    if(el){
+      el.style.color = d.ok ? 'var(--green)' : 'var(--red)';
+      el.textContent = d.ok ? ('\u2705 \u53EF\u7528 \xB7 HTTP ' + d.statusCode + ' (' + d.latencyMs + 'ms)') : ('\u274C \u4E0D\u53EF\u7528: ' + (d.error || '\u8D85\u65F6'));
+    }
+    return d.ok;
+  }catch(e){
+    if(el){ el.style.color = 'var(--red)'; el.textContent = '\u274C \u8BF7\u6C42\u5F02\u5E38: ' + e.message; }
+    return false;
+  }
+}
+
+async function batchTestBuiltinProxyIPs(){
+  showToast('\u6B63\u5728\u5E76\u884C\u5B9E\u6D4B 10 \u4E2A\u5185\u7F6E PROXYIP\u2026');
+  await Promise.all(BUILTIN_PROXYIPS.map((item) => testSingleBuiltinProxyIP(item.id, item.value)));
+  showToast('10 \u4E2A\u5185\u7F6E PROXYIP \u5B9E\u6D4B\u5B8C\u6210');
+}
+
+function fillDefaultPreferred(){
+  const ta = document.getElementById('cfgPreferredIPs');
+  if(ta) ta.value = DEFAULT_PREFERRED_TEXT;
+  showToast('\u5DF2\u586B\u5165 10 \u4E2A\u9ED8\u8BA4 Cloudflare \u4F18\u9009 IP');
+}
+
+function setDirectPreferred(){
+  const ta = document.getElementById('cfgPreferredIPs');
+  if(ta) ta.value = 'direct';
+  showToast('\u5DF2\u8BBE\u4E3A direct\uFF08\u76F4\u8FDE\u5F53\u524D\u57DF\u540D\uFF0C\u9002\u7528\u4E8E Docker/\u65E0 CF VPS\uFF09');
+}
+
+function renderSsNodes(){
+  const container = document.getElementById('ssNodeList');
+  if(!container) return;
+  let filtered = allSsNodes;
+  if(currentRegionFilter !== 'ALL'){
+    filtered = filtered.filter(n => n.region === currentRegionFilter);
+  }
+  if(!filtered.length){
+    container.innerHTML = '<div style="color:var(--muted);padding:16px;text-align:center;">\u6682\u65E0\u5339\u914D Shadowsocks \u8282\u70B9</div>';
+    return;
+  }
+  container.innerHTML = filtered.map((n, i) => \`
+    <div class="node-card" data-ss-idx="\${i}" data-wspath="\${escapeMarkup(n.wsPath || TEST_WS_PATH)}">
+      <div class="node-info">
+        <div class="node-name">
+          <span class="status-dot dot-idle" id="ss-dot-\${i}"></span>
+          <span class="tag-badge tag-proto">SS \xB7 \${escapeMarkup((n.method || 'aes-128-gcm').toUpperCase())}</span>
+          <span class="tag-badge tag-proto">\${escapeMarkup((n.regionFlag || '') + ' ' + (n.region || ''))}</span>
+          \${n.landingConfigured ? '<span class="tag-badge tag-best">\u{1F30D} ' + escapeMarkup((n.landingType || 'PROXY').toUpperCase()) + ' \u843D\u5730</span>' : ''}
+          <span>\${escapeMarkup(n.name)}</span>
+        </div>
+        <div class="node-detail">\u5165\u53E3: \${escapeMarkup(n.address)}:\${n.port} \xB7 \u63D2\u4EF6: v2ray-plugin (\${n.tls === false ? 'WS \u660E\u6587 80' : 'WSS TLS 1.3'}) <span id="ss-lat-\${i}" style="margin-left:8px;color:var(--muted);"></span></div>
+      </div>
+      <div class="node-actions">
+        <button class="btn-sm" onclick="testSsNode(\${i})">\u672C\u673A\u6D4B\u8BD5</button>
+        <button class="btn-sm btn-primary" onclick="copyLink('\${encodeURIComponent(n.link)}')">\u590D\u5236 ss://</button>
+      </div>
+    </div>
+  \`).join('');
+}
+
+function testSsNode(idx){
+  const card = document.querySelector('.node-card[data-ss-idx="' + idx + '"]');
+  const nodePath = (card && card.dataset.wspath) ? card.dataset.wspath : TEST_WS_PATH;
+  const dot = document.getElementById('ss-dot-' + idx);
+  const lat = document.getElementById('ss-lat-' + idx);
+  if(lat){ lat.innerText = '\u6B63\u5728\u53D1\u8D77 Shadowsocks AEAD \u771F\u8FDE\u63A5 204 \u5B9E\u6D4B\u2026'; lat.style.color = 'var(--muted)'; }
+  runWsProbe({
+    nodePath,
+    proto: 'ss',
+    onResult: (ok, msg) => {
+      if(dot) dot.className = 'status-dot ' + (ok ? 'dot-ok' : 'dot-err');
+      if(lat){ lat.innerText = msg; lat.style.color = ok ? 'var(--green)' : 'var(--red)'; }
+    },
+  });
+}
+
+function testAllSs(){
+  document.querySelectorAll('#ssNodeList .node-card').forEach((el) => {
+    const idx = el.dataset.ssIdx;
+    if(idx !== undefined) testSsNode(Number(idx));
+  });
+}
 
 function copyLink(encLink){
-  navigator.clipboard.writeText(decodeURIComponent(encLink)).then(() => alert('\u8282\u70B9\u94FE\u63A5\u5DF2\u590D\u5236\u5230\u526A\u8D34\u677F\uFF01'));
+  copyRawText(decodeURIComponent(encLink), '\u8282\u70B9\u94FE\u63A5\u5DF2\u590D\u5236\u5230\u526A\u8D34\u677F\uFF01');
 }
 
 function copyAllCurrent(){
-  let filtered = allNodes;
-  if(currentProto !== 'all') filtered = filtered.filter(n => n.type === currentProto);
+  const filtered = getFilteredNodes();
   const links = filtered.map(n => n.link).join('\\n');
-  navigator.clipboard.writeText(links).then(() => alert('\u5DF2\u590D\u5236\u5F53\u524D\u7B5B\u9009\u7684 ' + filtered.length + ' \u4E2A\u8282\u70B9\uFF01'));
+  copyRawText(links, '\u5DF2\u590D\u5236\u5F53\u524D\u7B5B\u9009\u7684 ' + filtered.length + ' \u4E2A\u8282\u70B9\uFF01');
+}
+
+function copyAllSs(){
+  let filtered = allSsNodes;
+  if(currentRegionFilter !== 'ALL') filtered = filtered.filter(n => n.region === currentRegionFilter);
+  const links = filtered.map(n => n.link).join('\\n');
+  copyRawText(links, '\u5DF2\u590D\u5236 ' + filtered.length + ' \u4E2A Shadowsocks \u8282\u70B9\u94FE\u63A5\uFF01');
+}
+
+function copySsSub(){
+  const subUrl = window.location.origin + document.getElementById('ssSubUrl').value;
+  copyRawText(subUrl, 'Shadowsocks \u8BA2\u9605\u5730\u5740\u5DF2\u590D\u5236\uFF1A' + subUrl);
+}
+
+function downloadClientConfig(){
+  const text = document.getElementById('singboxClientJson')?.value || '';
+  if(!text || text.startsWith('\u70B9\u51FB')){ showToast('\u914D\u7F6E\u5C1A\u672A\u52A0\u8F7D\u5B8C\u6210'); return; }
+  const blob = new Blob([text], { type: 'application/json;charset=utf-8' });
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(blob);
+  a.download = 'beijihu-singbox-config.json';
+  document.body.appendChild(a);
+  a.click();
+  document.body.removeChild(a);
+  URL.revokeObjectURL(a.href);
+  showToast('\u5DF2\u5F00\u59CB\u4E0B\u8F7D config.json');
 }
 
 function copyFullSub(){
   const subUrl = window.location.origin + document.getElementById('subUrl').value;
-  navigator.clipboard.writeText(subUrl).then(() => alert('VLESS \u8BA2\u9605\u5730\u5740\u5DF2\u590D\u5236\uFF1A' + subUrl));
+  copyRawText(subUrl, '\u8BA2\u9605\u5730\u5740\u5DF2\u590D\u5236\uFF1A' + subUrl);
 }
 
 async function copyText(elemId){
   const field = document.getElementById(elemId);
-  const text = field.value;
-  try{
-    await navigator.clipboard.writeText(text);
-  }catch{
-    field.focus();field.select();
-    if(!document.execCommand('copy')){alert('\u590D\u5236\u5931\u8D25\uFF0C\u8BF7\u957F\u6309\u6216\u624B\u52A8\u9009\u62E9\u6587\u672C');return;}
-  }
-  alert('\u914D\u7F6E\u5DF2\u590D\u5236\uFF01');
+  await copyRawText(field.value, '\u914D\u7F6E\u5DF2\u590D\u5236\uFF01');
 }
 
 let warpLinkCache = '';
@@ -1229,22 +4456,22 @@ async function genWarp(){
 }
 
 function copyWarpConf(){
-  if(!warpLinkCache){alert('\u8BF7\u5148\u6210\u529F\u751F\u6210 WireGuard \u914D\u7F6E');return;}
+  if(!warpLinkCache){showToast('\u8BF7\u5148\u6210\u529F\u751F\u6210 WireGuard \u914D\u7F6E');return;}
   copyText('warpConf');
 }
 
 function copyWarpLink(){
   if(warpLinkCache){
-    navigator.clipboard.writeText(warpLinkCache).then(() => alert('wireguard:// \u94FE\u63A5\u5DF2\u590D\u5236\uFF01'));
+    copyRawText(warpLinkCache, 'wireguard:// \u94FE\u63A5\u5DF2\u590D\u5236\uFF01');
   }else{
-    alert('\u8BF7\u5148\u751F\u6210\u8282\u70B9');
+    showToast('\u8BF7\u5148\u751F\u6210\u8282\u70B9');
   }
 }
 
 async function updatePassword(){
   const pass = document.getElementById('newPass').value;
   const msg = document.getElementById('passMsg');
-  if(!pass){ alert('\u8BF7\u8F93\u5165\u5BC6\u7801'); return; }
+  if(!pass){ showToast('\u8BF7\u8F93\u5165\u5BC6\u7801'); return; }
   try{
     const res = await fetch('${base}/api/password', {
       method: 'POST',
@@ -3070,42 +6297,80 @@ async function generateWarpNode(options = {}) {
 }
 
 // src/camouflage.js
-var DEFAULT_CAMOUFLAGE_TEMPLATES = [
-  {
-    title: "Minimalist Blog - Tech Notes & Articles",
-    body: `<!doctype html><html lang="en"><head><meta charset="utf-8">
+var SCANNER_UA_RE = /sqlmap|nikto|wappalyzer|censys|shodan|masscan|zgrab|nmap|acunetix|nuclei|httpx|gobuster|dirsearch|ffuf|feroxbuster|nessus|openvas|whatweb/i;
+var PROBE_PATH_RE = /^\/(?:\.env|\.git|\.htaccess|\.svn|wp-login\.php|wp-admin|xmlrpc\.php|phpmyadmin|adminer|actuator|v2\/_catalog|telescope|debug\/vars)/i;
+var BLOG_INDEX = `<!doctype html><html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Tech Notes & Explorations</title>
+<title>Northstar Engineering Notes</title>
 <style>
-body{max-width:720px;margin:50px auto;padding:0 20px;font-family:-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif;line-height:1.6;color:#24292e}
-h1{font-size:2rem;margin-bottom:.5rem}
+body{max-width:740px;margin:52px auto;padding:0 20px;font-family:-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif;line-height:1.65;color:#24292e}
+nav{display:flex;gap:18px;font-size:0.9rem;margin-top:8px}
+h1{font-size:1.9rem;margin-bottom:.4rem}
 .date{color:#6a737d;font-size:0.9rem}
 hr{border:0;border-top:1px solid #e1e4e8;margin:2rem 0}
 a{color:#0366d6;text-decoration:none}
+article{margin-bottom:2rem}
 footer{margin-top:3rem;font-size:0.85rem;color:#586069}
 </style></head><body>
-<header><h1>Tech Notes & Explorations</h1><div class="date">Personal engineering journal and open source notes.</div></header>
+<header>
+<h1>Northstar Engineering Notes</h1>
+<div class="date">Personal engineering journal on distributed caches and open web standards.</div>
+<nav><a href="/">Articles</a><a href="/about">About</a><a href="/posts/edge-caching">Archive</a></nav>
+</header>
 <hr>
 <article>
-<h2>Understanding Modern Distributed Systems & Edge Runtimes</h2>
-<div class="date">Published on November 2024 \xB7 5 min read</div>
-<p>Modern serverless and edge computing architectures have fundamentally shifted the way web services are delivered. By moving compute closer to end-users across global points of presence, latency is minimized and resilience is naturally maximized.</p>
-<p>This space documents experiments in network routing, cache-control primitives, and minimal zero-dependency web applications.</p>
+<h2><a href="/posts/edge-caching">Designing Resilient HTTP Cache Primitives at the Edge</a></h2>
+<div class="date">Published on November 2025 \xB7 6 min read</div>
+<p>Modern edge runtimes minimize tail latency by keeping read-heavy state close to end users while isolating origin writes behind idempotent queues.</p>
 </article>
-<footer><p>\xA9 2024 Tech Notes. Powered by open web standards.</p></footer>
-</body></html>`
-  },
-  {
-    title: "404 Not Found - Standard Nginx",
-    body: `<!doctype html><html><head><meta charset="utf-8"><title>404 Not Found</title></head>
-<body bgcolor="white"><center><h1>404 Not Found</h1></center><hr><center>nginx/1.24.0 (Ubuntu)</center></body></html>`
-  }
-];
+<article>
+<h2><a href="/posts/tls-session-resumption">Measuring TLS 1.3 Handshake Overhead Across Regions</a></h2>
+<div class="date">Published on October 2025 \xB7 4 min read</div>
+<p>Empirical notes from comparing 0-RTT resumption hit rates and TCP congestion windows across transatlantic and APAC POPs.</p>
+</article>
+<footer><p>&copy; 2025 Northstar Notes. Built with static HTML.</p></footer>
+</body></html>`;
+var BLOG_ABOUT = `<!doctype html><html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>About \xB7 Northstar Engineering Notes</title>
+<style>body{max-width:740px;margin:52px auto;padding:0 20px;font-family:-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif;line-height:1.65;color:#24292e}a{color:#0366d6;text-decoration:none}</style>
+</head><body>
+<h1>About</h1>
+<p>Independent systems engineering notebook covering HTTP caching, DNS observability, and reproducible builds.</p>
+<p><a href="/">&larr; Back to Articles</a></p>
+</body></html>`;
+var BLOG_POST = `<!doctype html><html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Designing Resilient HTTP Cache Primitives \xB7 Northstar Notes</title>
+<style>body{max-width:740px;margin:52px auto;padding:0 20px;font-family:-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif;line-height:1.65;color:#24292e}a{color:#0366d6;text-decoration:none}</style>
+</head><body>
+<h1>Designing Resilient HTTP Cache Primitives at the Edge</h1>
+<p>Using stale-while-revalidate directives alongside deterministic cache keys allows static documentation sites to absorb traffic spikes without overloading upstream origins.</p>
+<p><a href="/">&larr; Back to Articles</a></p>
+</body></html>`;
+var DOCS_INDEX = `<!doctype html><html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Cloud Telemetry SDK Documentation</title>
+<style>body{max-width:760px;margin:52px auto;padding:0 20px;font-family:system-ui,-apple-system,sans-serif;line-height:1.6;color:#1f2937}code{background:#f3f4f6;padding:2px 6px;border-radius:4px}</style>
+</head><body>
+<h1>Cloud Telemetry SDK v2.4</h1>
+<p>Lightweight browser and worker instrumentation library for structured metrics ingestion.</p>
+<h2>Quick Start</h2>
+<pre><code>npm install @northstar/telemetry-sdk</code></pre>
+<p>Configure your collection endpoint via standard environment variables and verify connectivity with <code>GET /health</code>.</p>
+</body></html>`;
+var NGINX_404 = `<!doctype html><html><head><meta charset="utf-8"><title>404 Not Found</title></head>
+<body bgcolor="white"><center><h1>404 Not Found</h1></center><hr><center>nginx/1.24.0 (Ubuntu)</center></body></html>`;
 async function camouflage(request, env, url) {
-  const userAgent = (request.headers.get("user-agent") || "").toLowerCase();
-  const isScanner = /sqlmap|nikto|wappalyzer|censys|shodan|masscan|zgrab|nmap|acunetix/i.test(userAgent);
-  if (isScanner) {
-    return new Response(null, { status: 403 });
+  const userAgent = request.headers.get("user-agent") || "";
+  if (SCANNER_UA_RE.test(userAgent) || PROBE_PATH_RE.test(url.pathname)) {
+    return new Response(NGINX_404, {
+      status: 404,
+      headers: {
+        "content-type": "text/html;charset=utf-8",
+        server: "nginx/1.24.0"
+      }
+    });
   }
   const target = env.FAKE_WEBSITE;
   if (target) {
@@ -3117,21 +6382,68 @@ async function camouflage(request, env, url) {
         method: request.method,
         headers: filterHeaders(request.headers, upstream.host),
         body: ["GET", "HEAD"].includes(request.method) ? void 0 : request.body,
-        redirect: "follow"
+        redirect: "manual"
       });
       const headers = new Headers(res.headers);
       headers.delete("content-security-policy");
       headers.delete("content-security-policy-report-only");
       headers.delete("content-encoding");
       headers.delete("content-length");
+      headers.delete("x-powered-by");
+      const loc = headers.get("location");
+      if (loc) {
+        try {
+          const parsedLoc = new URL(loc, upstream.origin);
+          if (parsedLoc.origin === upstream.origin) {
+            headers.set("location", parsedLoc.pathname + parsedLoc.search + parsedLoc.hash);
+          }
+        } catch {
+        }
+      }
       headers.set("server", "nginx/1.24.0");
       return new Response(res.body, { status: res.status, headers });
     } catch {
     }
   }
-  const tpl = url.pathname === "/" ? DEFAULT_CAMOUFLAGE_TEMPLATES[0] : DEFAULT_CAMOUFLAGE_TEMPLATES[1];
-  const status = url.pathname === "/" ? 200 : 404;
-  return new Response(tpl.body, {
+  if (url.pathname === "/robots.txt") {
+    return new Response("User-agent: *\nAllow: /\n", {
+      status: 200,
+      headers: { "content-type": "text/plain;charset=utf-8", server: "nginx/1.24.0" }
+    });
+  }
+  if (url.pathname === "/favicon.ico") {
+    return new Response(null, { status: 204, headers: { server: "nginx/1.24.0" } });
+  }
+  const mode = String(env.CAMOUFLAGE_MODE || "blog").toLowerCase();
+  if (mode === "nginx") {
+    return new Response(NGINX_404, {
+      status: 404,
+      headers: { "content-type": "text/html;charset=utf-8", server: "nginx/1.24.0" }
+    });
+  }
+  if (mode === "docs" && (url.pathname === "/" || url.pathname === "/index.html")) {
+    return new Response(DOCS_INDEX, {
+      status: 200,
+      headers: {
+        "content-type": "text/html;charset=utf-8",
+        server: "nginx/1.24.0",
+        "cache-control": "public, max-age=3600"
+      }
+    });
+  }
+  let body = NGINX_404;
+  let status = 404;
+  if (url.pathname === "/" || url.pathname === "/index.html") {
+    body = BLOG_INDEX;
+    status = 200;
+  } else if (url.pathname === "/about") {
+    body = BLOG_ABOUT;
+    status = 200;
+  } else if (url.pathname.startsWith("/posts/")) {
+    body = BLOG_POST;
+    status = 200;
+  }
+  return new Response(body, {
     status,
     headers: {
       "content-type": "text/html;charset=utf-8",
@@ -3153,157 +6465,382 @@ function filterHeaders(headers, host) {
   return out;
 }
 
-// src/index.js
+// src/app.js
 function json(data, init = {}) {
   return new Response(JSON.stringify(data), {
-    headers: { "content-type": "application/json;charset=utf-8" },
+    headers: {
+      "content-type": "application/json;charset=utf-8",
+      "x-robots-tag": "noindex, nofollow"
+    },
     ...init
   });
 }
 function html(body, init = {}) {
-  return new Response(body, {
-    headers: { "content-type": "text/html;charset=utf-8" },
-    ...init
+  const { headers: extraHeaders, ...rest } = init;
+  const headers = new Headers({
+    "content-type": "text/html;charset=utf-8",
+    "x-robots-tag": "noindex, nofollow"
   });
+  if (extraHeaders) {
+    for (const [k, v] of new Headers(extraHeaders)) headers.set(k, v);
+  }
+  return new Response(body, { headers, ...rest });
 }
 function passwordBackendLabel(env) {
   if (env.DB) return "D1 \u6570\u636E\u5E93";
-  if (env.KV) return "KV \u547D\u540D\u7A7A\u95F4";
+  if (env.KV) return "KV \u5B58\u50A8";
   return "\u73AF\u5883\u53D8\u91CF (PASSWORD)";
 }
-async function handleFetch(request, env) {
-  const userID = env.UUID && isValidUUID(env.UUID) ? env.UUID.toLowerCase() : "";
-  if (!userID) return new Response("\u914D\u7F6E\u9519\u8BEF\uFF1A\u8BF7\u5728\u90E8\u7F72\u5E73\u53F0\u8BBE\u7F6E UUID\uFF08\u6807\u51C6 UUIDv4\uFF09\u548C PASSWORD\u3002", { status: 503 });
-  if (!env.PASSWORD && !env.DB && !env.KV) return new Response("\u914D\u7F6E\u9519\u8BEF\uFF1A\u8BF7\u5728\u90E8\u7F72\u5E73\u53F0\u8BBE\u7F6E PASSWORD\u3002", { status: 503 });
-  const proxyIP = env.PROXYIP || "";
-  const wsPath = env.WS_PATH || "";
-  const adminBase = (env.ADMIN_PATH || "").replace(/\/+$/, "");
-  const url = new URL(request.url);
-  const host = env.DOMAIN || url.hostname;
-  const path = url.pathname;
-  if (request.headers.get("Upgrade") === "websocket") {
-    if (wsPath && !path.startsWith(wsPath.split("?")[0])) {
-      return camouflage(request, env, url);
-    }
-    return vlessOverWSHandler(request, userID, proxyIP);
+function hasValidOrigin(request) {
+  const origin = request.headers.get("origin");
+  if (!origin) return true;
+  const expectedHost = (request.headers.get("x-forwarded-host") || "").split(",")[0].trim() || request.headers.get("host") || new URL(request.url).host;
+  try {
+    return new URL(origin).host === expectedHost;
+  } catch {
+    return false;
   }
-  if (path.startsWith("/sub/")) {
-    const subUuid = path.slice("/sub/".length).split("/")[0];
-    if (!isValidUUID(subUuid)) return new Response("invalid uuid", { status: 400 });
-    const type = url.searchParams.get("type") || "all";
-    const count = Math.min(Number(url.searchParams.get("count")) || 10, 50);
-    const body = buildSubscription(
-      {
-        uuid: subUuid,
-        host,
-        password: env.TUIC_PASSWORD || subUuid,
-        preferred: env.PREFERRED_IPS,
-        wsPath,
-        count
-      },
-      type
-    );
-    return new Response(body, {
-      headers: {
-        "content-type": "text/plain;charset=utf-8",
-        "profile-update-interval": "6",
-        "subscription-userinfo": "upload=0; download=0; total=0"
-      }
-    });
-  }
-  if (adminBase && path.startsWith(adminBase)) {
-    return handleAdmin(request, env, url, path.slice(adminBase.length) || "/", adminBase, {
-      userID,
-      host,
-      wsPath
-    });
-  }
-  if (!adminBase) {
-    const adminResp = await handleAdmin(request, env, url, path, "", { userID, host, wsPath });
-    if (adminResp) return adminResp;
-  }
-  return camouflage(request, env, url);
 }
-async function handleAdmin(request, env, url, route, base, ctx) {
-  const { userID, host, wsPath } = ctx;
-  if (route === "/login" && request.method === "POST") {
-    const form = await request.formData();
-    const password = String(form.get("password") || "");
-    const real = await resolvePassword(env);
-    if (!real) return html(loginPage("\u8BF7\u5148\u5728\u5E73\u53F0\u914D\u7F6E\u6709\u6548\u7684 PASSWORD Secret\u3002", base), { status: 503 });
-    if (password && password === real) {
-      const token = await createToken(env, real);
-      return html(redirectTo(base + "/"), {
-        status: 302,
-        headers: { Location: base + "/", "Set-Cookie": sessionCookie(token) }
-      });
+function createApp({ connect: connect2, platform = "cloudflare" } = {}) {
+  const runtime = createProxyRuntime(connect2);
+  async function handleFetch2(request, env = {}, wsExtras = null) {
+    const userID = env.UUID && isValidUUID(env.UUID) ? env.UUID.toLowerCase() : "";
+    if (!userID) {
+      return new Response("\u914D\u7F6E\u9519\u8BEF\uFF1A\u8BF7\u5728\u90E8\u7F72\u5E73\u53F0\u8BBE\u7F6E UUID\uFF08\u6807\u51C6 UUIDv4\uFF09\u548C PASSWORD\u3002", { status: 503 });
     }
-    return html(loginPage("\u5BC6\u7801\u9519\u8BEF\uFF0C\u8BF7\u91CD\u8BD5", base), { status: 401 });
-  }
-  if (route === "/logout") {
-    return new Response(null, {
-      status: 302,
-      headers: { Location: base + "/", "Set-Cookie": clearCookie() }
-    });
-  }
-  if (route.startsWith("/api/")) {
-    if (!await isAuthed(request, env)) return json({ error: "unauthorized" }, { status: 401 });
-    if (route === "/api/nodes") {
-      const uuid = url.searchParams.get("uuid") || userID;
-      if (!isValidUUID(uuid)) return json({ error: "invalid uuid" }, { status: 400 });
-      const count = Math.min(Number(url.searchParams.get("count")) || 10, 50);
-      const cfg = {
-        uuid,
-        host,
-        password: env.TUIC_PASSWORD || uuid,
-        preferred: env.PREFERRED_IPS,
-        wsPath,
-        count
-      };
-      const nodesData = buildNodes(cfg);
-      return json({
-        ...nodesData,
-        singbox: buildSingboxOutbounds(cfg),
-        localProxyConfig: buildSingboxLocalProxyConfig(cfg),
-        clash: buildClashMetaProxies(cfg)
-      });
+    if (!env.PASSWORD && !env.DB && !env.KV) {
+      return new Response("\u914D\u7F6E\u9519\u8BEF\uFF1A\u8BF7\u5728\u90E8\u7F72\u5E73\u53F0\u8BBE\u7F6E PASSWORD\u3002", { status: 503 });
     }
-    if (route === "/api/warp") {
+    const runtimeSettings = await loadRuntimeSettings(env);
+    const proxyIP = runtimeSettings.proxyIP || "";
+    const upstreamProxy = env.SOCKS5 || env.UPSTREAM_PROXY || "";
+    const socks5Relay = env.SOCKS5_RELAY === "true" || env.SOCKS5_RELAY === "1";
+    const landingFirst = env.LANDING_FIRST === "true" || env.LANDING_FIRST === "1";
+    const strictRegion = env.STRICT_REGION === "true" || env.STRICT_REGION === "1";
+    const nat64 = runtimeSettings.nat64 || "";
+    const dohUrl = env.DOH_URL || "";
+    const rawWsPath = env.WS_PATH || "";
+    const wsPath = rawWsPath ? rawWsPath.startsWith("/") ? rawWsPath : `/${rawWsPath}` : "";
+    const adminBase = (env.ADMIN_PATH || "").replace(/\/+$/, "");
+    const url = new URL(request.url);
+    const forwardedHost = request.headers.get("x-forwarded-host");
+    let reqHost = url.hostname;
+    if (forwardedHost) {
       try {
-        const endpoint = url.searchParams.get("endpoint") || WARP_ENDPOINTS[0];
-        const node = await generateWarpNode({ endpoint });
-        return json({
-          ok: true,
-          ...node,
-          wireguardConf: node.wireguardConf || node.conf,
-          wireguardLink: node.wireguardLink || node.link
+        reqHost = new URL(`https://${forwardedHost.split(",")[0].trim()}`).hostname;
+      } catch {
+        reqHost = url.hostname;
+      }
+    }
+    const host = runtimeSettings.domain || reqHost;
+    const path = url.pathname;
+    const trojanPassword = env.TROJAN_PASSWORD || env.TUIC_PASSWORD || userID;
+    const trojanPasswords = [...new Set([env.TROJAN_PASSWORD, env.TUIC_PASSWORD, userID].filter(Boolean))];
+    const ssPassword = env.SS_PASSWORD || env.TROJAN_PASSWORD || env.TUIC_PASSWORD || userID;
+    const ssPasswords = [...new Set([env.SS_PASSWORD, env.TROJAN_PASSWORD, env.TUIC_PASSWORD, userID].filter(Boolean))];
+    if ((request.headers.get("Upgrade") || "").toLowerCase() === "websocket") {
+      if (wsPath && !path.startsWith(wsPath.split("?")[0])) {
+        return camouflage(request, env, url);
+      }
+      const regionExits = await loadRegionExits(env);
+      return runtime.vlessOverWSHandler(request, userID, {
+        trojanPasswords,
+        ssPasswords,
+        proxyIP,
+        upstreamProxy,
+        socks5Relay,
+        landingFirst,
+        strictRegion,
+        nat64,
+        dohUrl,
+        regionExits,
+        ...wsExtras || {}
+      });
+    }
+    const hideSub = env.HIDE_SUB === "true" || env.HIDE_SUB === "1";
+    const subPath = hideSub && adminBase ? `${adminBase}/sub/` : "/sub/";
+    if (path.startsWith(subPath)) {
+      const subUuid = path.slice(subPath.length).split("/")[0];
+      if (!isValidUUID(subUuid) || !timingSafeEqual(subUuid.toLowerCase(), userID)) {
+        return camouflage(request, env, url);
+      }
+      const regionExits = await loadRegionExits(env);
+      const type = url.searchParams.get("type") || "all";
+      const count = Math.max(10, Math.min(Number(url.searchParams.get("count")) || 12, 50));
+      const regionFilter = url.searchParams.get("region") || "";
+      const subStrict = url.searchParams.get("strict") === "1" || strictRegion;
+      const body = buildSubscription(
+        {
+          uuid: subUuid,
+          host,
+          password: trojanPassword || subUuid,
+          ssPassword: ssPassword || subUuid,
+          preferred: runtimeSettings.preferredIPs,
+          wsPath: wsPath ? normalizeWsPath(wsPath) : "",
+          count,
+          region: regionFilter,
+          regionExits,
+          strictRegion: subStrict,
+          enableFragment: runtimeSettings.enableFragment,
+          includeNoTls: runtimeSettings.includeNoTls,
+          upstreamProxy
+        },
+        type
+      );
+      return new Response(body, {
+        headers: {
+          "content-type": "text/plain;charset=utf-8",
+          "profile-update-interval": "6",
+          "subscription-userinfo": "upload=0; download=0; total=0",
+          "x-robots-tag": "noindex, nofollow"
+        }
+      });
+    }
+    const ctx = {
+      userID,
+      trojanPassword,
+      ssPassword,
+      host,
+      reqHost,
+      wsPath,
+      proxyIP,
+      upstreamProxy,
+      socks5Relay,
+      landingFirst,
+      strictRegion,
+      nat64,
+      dohUrl,
+      hideSub,
+      adminBase,
+      runtimeSettings,
+      platform: env.DEPLOY_PLATFORM || platform
+    };
+    if (adminBase && path.startsWith(adminBase)) {
+      return handleAdmin(request, env, url, path.slice(adminBase.length) || "/", adminBase, ctx);
+    }
+    if (!adminBase) {
+      const adminResp = await handleAdmin(request, env, url, path, "", ctx);
+      if (adminResp) return adminResp;
+    }
+    return camouflage(request, env, url);
+  }
+  async function handleAdmin(request, env, url, route, base, ctx) {
+    const {
+      userID,
+      trojanPassword,
+      ssPassword,
+      host,
+      reqHost,
+      wsPath,
+      proxyIP,
+      upstreamProxy,
+      socks5Relay,
+      landingFirst,
+      strictRegion,
+      nat64,
+      dohUrl,
+      hideSub,
+      runtimeSettings,
+      platform: activePlatform
+    } = ctx;
+    if (route === "/login" && request.method === "POST") {
+      const clientIp = getClientIp(request);
+      if (isLoginRateLimited(clientIp)) {
+        return html(loginPage("\u5C1D\u8BD5\u6B21\u6570\u8FC7\u591A\uFF0C\u8BF7 10 \u5206\u949F\u540E\u518D\u8BD5\u3002", base), { status: 429 });
+      }
+      const form = await request.formData();
+      const password = String(form.get("password") || "");
+      const real = await resolvePassword(env);
+      if (!real) return html(loginPage("\u8BF7\u5148\u5728\u5E73\u53F0\u914D\u7F6E\u6709\u6548\u7684 PASSWORD Secret\u3002", base), { status: 503 });
+      if (password && timingSafeEqual(password, real)) {
+        clearLoginFailures(clientIp);
+        const token = await createToken(env, real);
+        return html(redirectTo(base + "/"), {
+          status: 302,
+          headers: { Location: base + "/", "Set-Cookie": sessionCookie(token, 7 * 24 * 3600, request) }
         });
-      } catch (e) {
-        return json({ ok: false, error: String(e && e.message ? e.message : e) }, { status: 502 });
       }
+      recordLoginFailure(clientIp);
+      return html(loginPage("\u5BC6\u7801\u9519\u8BEF\uFF0C\u8BF7\u91CD\u8BD5", base), { status: 401 });
     }
-    if (route === "/api/password" && request.method === "POST") {
-      const { password } = await request.json().catch(() => ({}));
-      if (!password) return json({ error: "\u5BC6\u7801\u4E0D\u80FD\u4E3A\u7A7A" }, { status: 400 });
-      const backend = await savePassword(env, password);
-      if (!backend) {
-        return json({ error: "\u5F53\u524D\u672A\u7ED1\u5B9A D1/KV\uFF0C\u65E0\u6CD5\u5728\u7EBF\u4FEE\u6539\uFF1B\u8BF7\u6539\u7528 PASSWORD \u73AF\u5883\u53D8\u91CF" }, { status: 400 });
+    if (route === "/logout") {
+      return new Response(null, {
+        status: 302,
+        headers: { Location: base + "/", "Set-Cookie": clearCookie(request) }
+      });
+    }
+    if (route.startsWith("/api/")) {
+      if (!await isAuthed(request, env)) return json({ error: "unauthorized" }, { status: 401 });
+      if (request.method !== "GET" && request.method !== "HEAD" && !hasValidOrigin(request)) {
+        return json({ error: "invalid origin" }, { status: 403 });
       }
-      return json({ ok: true, backend });
+      if (route === "/api/nodes") {
+        const uuid = url.searchParams.get("uuid") || userID;
+        if (!isValidUUID(uuid)) return json({ error: "invalid uuid" }, { status: 400 });
+        const regionExits = await loadRegionExits(env);
+        const count = Math.max(10, Math.min(Number(url.searchParams.get("count")) || 12, 50));
+        const regionFilter = url.searchParams.get("region") || "";
+        const cfg = {
+          uuid,
+          host,
+          password: trojanPassword || uuid,
+          ssPassword: ssPassword || uuid,
+          preferred: runtimeSettings.preferredIPs,
+          wsPath: wsPath ? normalizeWsPath(wsPath) : "",
+          count,
+          region: regionFilter,
+          regionExits,
+          strictRegion,
+          enableFragment: runtimeSettings.enableFragment,
+          includeNoTls: runtimeSettings.includeNoTls,
+          upstreamProxy
+        };
+        const nodesData = buildNodes(cfg);
+        return json({
+          ...nodesData,
+          platform: activePlatform,
+          host,
+          runtimeSettings,
+          builtinProxyIPs: BUILTIN_PROXYIPS,
+          defaultPreferredIPs: DEFAULT_PREFERRED.map((p) => `${p.addr}:${p.port}#${p.note}`),
+          regions: summarizeRegions(regionExits),
+          singbox: buildSingboxOutbounds(cfg),
+          singboxClientConfig: buildSingboxClientConfig(cfg),
+          ssSingbox: buildSingboxShadowsocksOutbounds(cfg),
+          ssClash: buildClashShadowsocksProxies(cfg),
+          clash: buildClashMetaProxies(cfg)
+        });
+      }
+      if (route === "/api/settings") {
+        if (request.method === "POST") {
+          const body = await request.json().catch(() => ({}));
+          const saved = await saveRuntimeSettings(env, body || {});
+          return json({ ok: true, backend: saved.backend, settings: saved.settings });
+        }
+        return json({ ok: true, settings: runtimeSettings });
+      }
+      if (route === "/api/diag") {
+        let testProxyIP = url.searchParams.get("testProxyIP") || "";
+        if (request.method === "POST") {
+          const body = await request.json().catch(() => ({}));
+          if (body && typeof body.testProxyIP === "string") testProxyIP = body.testProxyIP.trim();
+        }
+        const diag = await runtime.runConnectionDiagnostics({
+          proxyIP,
+          upstreamProxy,
+          socks5Relay,
+          nat64,
+          landingFirst,
+          dohUrl,
+          testProxyIP
+        });
+        return json(diag);
+      }
+      if (route === "/api/regions") {
+        if (request.method === "POST") {
+          const body = await request.json().catch(() => ({}));
+          const exits = body && typeof body.exits === "object" ? body.exits : {};
+          const saved = await saveRegionExits(env, exits);
+          return json({
+            ok: true,
+            backend: saved.backend,
+            regions: summarizeRegions(saved.exits)
+          });
+        }
+        const regionExits = await loadRegionExits(env);
+        return json({ ok: true, regions: summarizeRegions(regionExits) });
+      }
+      if (route === "/api/ip-check") {
+        const region = normalizeRegionCode(url.searchParams.get("region") || "");
+        const regionExits = await loadRegionExits(env);
+        const result = await runtime.probeRegionEgress({
+          region,
+          regionExits,
+          proxyIP,
+          upstreamProxy,
+          socks5Relay,
+          nat64,
+          landingFirst,
+          strictRegion: url.searchParams.get("strict") === "1" || strictRegion,
+          dohUrl
+        });
+        return json({
+          ...result,
+          requestedRegion: region || "GLOBAL",
+          hasDedicatedExit: Boolean(region && regionExits[region])
+        });
+      }
+      if (route === "/api/warp") {
+        try {
+          const endpoint = url.searchParams.get("endpoint") || WARP_ENDPOINTS[0];
+          const node = await generateWarpNode({ endpoint });
+          return json({
+            ok: true,
+            ...node,
+            wireguardConf: node.wireguardConf || node.conf,
+            wireguardLink: node.wireguardLink || node.link
+          });
+        } catch (e) {
+          return json({ ok: false, error: String(e && e.message ? e.message : e) }, { status: 502 });
+        }
+      }
+      if (route === "/api/password" && request.method === "POST") {
+        const { password } = await request.json().catch(() => ({}));
+        if (!password) return json({ error: "\u5BC6\u7801\u4E0D\u80FD\u4E3A\u7A7A" }, { status: 400 });
+        const backend = await savePassword(env, password);
+        if (!backend) {
+          return json({ error: "\u5F53\u524D\u672A\u7ED1\u5B9A D1/KV\uFF0C\u65E0\u6CD5\u5728\u7EBF\u4FEE\u6539\uFF1B\u8BF7\u6539\u7528 PASSWORD \u73AF\u5883\u53D8\u91CF" }, { status: 400 });
+        }
+        return json({ ok: true, backend });
+      }
+      return json({ error: "not found" }, { status: 404 });
     }
-    return json({ error: "not found" }, { status: 404 });
-  }
-  if (route === "/" || route === "") {
-    if (await isAuthed(request, env)) {
-      return html(panelPage({ uuid: userID, host, wsPath, passwordBackend: passwordBackendLabel(env), base }));
+    if (route === "/" || route === "") {
+      if (await isAuthed(request, env)) {
+        const regionExits = await loadRegionExits(env);
+        return html(
+          panelPage({
+            uuid: userID,
+            trojanPassword,
+            ssPassword,
+            host,
+            reqHost,
+            wsPath,
+            passwordBackend: passwordBackendLabel(env),
+            base,
+            subPrefix: hideSub && base ? base : "",
+            runtimeSettings,
+            platform: activePlatform,
+            antiDetection: {
+              adminPathSet: Boolean(base),
+              wsPathSet: Boolean(wsPath),
+              fakeWebsite: Boolean(env.FAKE_WEBSITE),
+              camouflageMode: env.FAKE_WEBSITE ? "\u53CD\u5411\u4EE3\u7406\u771F\u7AD9" : String(env.CAMOUFLAGE_MODE || "blog"),
+              hideSub,
+              strictRegion,
+              globalProxyIP: proxyIP ? "\u5DF2\u914D\u7F6E" : "\u672A\u914D\u7F6E",
+              globalUpstream: upstreamProxy ? maskUpstreamProxy(upstreamProxy) : "\u672A\u914D\u7F6E",
+              configuredRegionCount: Object.keys(regionExits).length
+            }
+          })
+        );
+      }
+      const effectivePass = await resolvePassword(env);
+      if (!effectivePass) {
+        return new Response("\u914D\u7F6E\u9519\u8BEF\uFF1A\u8BF7\u5148\u5728\u90E8\u7F72\u5E73\u53F0\u8BBE\u7F6E PASSWORD Secret\uFF08\u9996\u6B21\u767B\u5F55\u5FC5\u987B\u914D\u7F6E\uFF09\u3002", { status: 503 });
+      }
+      return html(loginPage("", base));
     }
-    return html(loginPage("", base));
+    return base ? camouflage(request, env, url) : null;
   }
-  return base ? camouflage(request, env, url) : null;
+  return { handleFetch: handleFetch2 };
 }
 function redirectTo(loc) {
   return `<!doctype html><meta http-equiv="refresh" content="0;url=${loc}">\u8DF3\u8F6C\u4E2D\u2026`;
 }
+
+// src/index.js
+var { handleFetch } = createApp({ connect, platform: "cloudflare" });
 var index_default = {
   async fetch(request, env) {
     try {

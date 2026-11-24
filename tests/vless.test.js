@@ -7,9 +7,18 @@ import {
   ipv4ToNat64,
   decodeEarlyData,
   processVlessHeader,
+  processTrojanHeader,
+  detectAndProcessProxyHeader,
+  detectProxyProtocol,
+  probeShadowsocksHeader,
+  buildShadowsocksKeySpecs,
+  md5Bytes,
+  evpBytesToKey,
+  sha224Hex,
   buildDialPlan,
   createResilientTcpBridge,
   handleUdpDns,
+  handleTrojanUdpDns,
   probeTrueConnection,
 } from '../src/vless-core.js';
 
@@ -359,5 +368,227 @@ test('probeTrueConnection tests both gstatic/Cloudflare 2-stage health and candi
   });
   assert.equal(testUnreachableWhenDirectOpen.ok, false);
 });
+
+test('sha224Hex matches NIST FIPS 180-4 test vectors', () => {
+  assert.equal(sha224Hex(''), 'd14a028c2a3a2bc9476102bb288234c415a2b01f828ea62ac5b3e42f');
+  assert.equal(sha224Hex('abc'), '23097d223405d8228642a477bda255b32aadbce4bda0b3f7e36c9da7');
+});
+
+test('processTrojanHeader and detectAndProcessProxyHeader parse Trojan TCP/UDP and handle split headers', () => {
+  const hash = sha224Hex('secret-trojan-pass');
+  const host = 'www.gstatic.com';
+  const req = 'GET /generate_204 HTTP/1.1\r\nHost: www.gstatic.com\r\n\r\n';
+  const enc = new TextEncoder();
+  const hostBytes = enc.encode(host);
+  const reqBytes = enc.encode(req);
+  const hashBytes = enc.encode(hash);
+
+  const pkt = new Uint8Array(hashBytes.length + 2 + 1 + 1 + 1 + hostBytes.length + 2 + 2 + reqBytes.length);
+  let i = 0;
+  pkt.set(hashBytes, i); i += hashBytes.length;
+  pkt[i++] = 0x0d; pkt[i++] = 0x0a;
+  pkt[i++] = 1; // TCP
+  pkt[i++] = 3; // Domain
+  pkt[i++] = hostBytes.length;
+  pkt.set(hostBytes, i); i += hostBytes.length;
+  pkt[i++] = 0x00; pkt[i++] = 80;
+  pkt[i++] = 0x0d; pkt[i++] = 0x0a;
+  pkt.set(reqBytes, i);
+
+  // Truncated frame returns needMore: true cleanly instead of hard error
+  const truncated = detectAndProcessProxyHeader(pkt.subarray(0, 30), {
+    expectedUUID: UUID,
+    expectedTrojanHashes: [hash],
+  });
+  assert.equal(truncated.hasError, true);
+  assert.equal(truncated.needMore, true);
+
+  // Full Trojan frame succeeds
+  const parsed = detectAndProcessProxyHeader(pkt, {
+    expectedUUID: UUID,
+    expectedTrojanHashes: [hash],
+  });
+  assert.equal(parsed.hasError, false);
+  assert.equal(parsed.protocol, 'trojan');
+  assert.equal(parsed.isUDP, false);
+  assert.equal(parsed.remoteAddress, host);
+  assert.equal(parsed.remotePort, 80);
+  assert.equal(new TextDecoder().decode(pkt.subarray(parsed.payloadIndex)), req);
+
+  // Wrong password is rejected cleanly
+  const badHash = pkt.slice();
+  badHash[0] = badHash[0] === 0x30 ? 0x31 : 0x30;
+  const rejected = processTrojanHeader(badHash, [hash]);
+  assert.equal(rejected.hasError, true);
+  assert.notEqual(rejected.needMore, true);
+});
+
+test('createResilientTcpBridge with sendResponseHeader=false sends raw Trojan downstream bytes', async () => {
+  const sentToWs = [];
+  const mockServer = {
+    readyState: 1,
+    send(data) {
+      sentToWs.push(new Uint8Array(data));
+    },
+    close() {},
+  };
+  const mockSocket = {
+    opened: Promise.resolve(),
+    writable: new WritableStream({ write() {} }),
+    readable: new ReadableStream({
+      start(controller) {
+        controller.enqueue(new TextEncoder().encode('HTTP/1.1 204 No Content\r\n\r\n'));
+        controller.close();
+      },
+    }),
+    close() {},
+  };
+
+  await createResilientTcpBridge({
+    connectFn: () => mockSocket,
+    server: mockServer,
+    targetHost: 'www.gstatic.com',
+    targetPort: 80,
+    initialPayload: new TextEncoder().encode('GET /generate_204 HTTP/1.1\r\n\r\n'),
+    version: new Uint8Array([0]),
+    sendResponseHeader: false,
+    dialTimeoutMs: 1000,
+  });
+
+  await new Promise((r) => setTimeout(r, 30));
+  assert.ok(sentToWs.length >= 1);
+  // Raw HTTP response starts directly with 'HTTP/1.1 204' (no [0, 0] VLESS prefix)
+  assert.match(new TextDecoder().decode(sentToWs[0]), /^HTTP\/1\.1 204 No Content/);
+});
+
+test('handleTrojanUdpDns parses Trojan UDP DNS frames and replies in Trojan UDP format', async () => {
+  const sent = [];
+  const mockServer = {
+    readyState: 1,
+    send(buf) {
+      sent.push(new Uint8Array(buf));
+    },
+  };
+  // Build Trojan UDP packet: ATYP=1 (IPv4 1.1.1.1), PORT=53, LEN=4, CRLF, 4-byte query
+  const dnsQuery = Uint8Array.from([0xaa, 0xbb, 0x01, 0x00]);
+  const udpPkt = new Uint8Array([
+    1, 1, 1, 1, 1, // ATYP 1 + 1.1.1.1
+    0x00, 53, // Port 53
+    0x00, dnsQuery.length, // Length
+    0x0d, 0x0a, // CRLF
+    ...dnsQuery,
+  ]);
+
+  const origFetch = globalThis.fetch;
+  globalThis.fetch = async () => ({
+    ok: true,
+    async arrayBuffer() {
+      return Uint8Array.from([0xaa, 0xbb, 0x81, 0x80, 0x00, 0x00]).buffer;
+    },
+  });
+
+  try {
+    await handleTrojanUdpDns(mockServer, udpPkt, ['https://1.1.1.1/dns-query']);
+    assert.equal(sent.length, 1);
+    // Response: [1, 1,1,1,1, 0,53, 0,6, 13,10, <6-byte answer>]
+    assert.deepEqual([...sent[0].slice(0, 11)], [1, 1, 1, 1, 1, 0, 53, 0, 6, 0x0d, 0x0a]);
+    assert.equal(sent[0].length, 17);
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+});
+
+test('md5Bytes and evpBytesToKey match RFC 1321 and OpenSSL EVP_BytesToKey', () => {
+  const toHex = (arr) => Array.from(arr, (b) => b.toString(16).padStart(2, '0')).join('');
+  assert.equal(toHex(md5Bytes(new Uint8Array(0))), 'd41d8cd98f00b204e9800998ecf8427e');
+  assert.equal(toHex(md5Bytes(new TextEncoder().encode('abc'))), '900150983cd24fb0d6963f7d28e17f72');
+  assert.equal(toHex(md5Bytes(new TextEncoder().encode('message digest'))), 'f96b697d7cb7938d525a2f31aaf161d0');
+
+  const key16 = evpBytesToKey('foobar', 16);
+  assert.equal(key16.length, 16);
+  assert.equal(toHex(key16), '3858f62230ac3c915f300c664312c63f');
+  assert.equal(evpBytesToKey('foobar', 32).length, 32);
+});
+
+test('probeShadowsocksHeader, detectProxyProtocol, and ShadowsocksAeadCodec roundtrip aes-128-gcm TCP frames', async () => {
+  const password = 'ss-unit-test-password';
+  const ssSpecs = buildShadowsocksKeySpecs([password]);
+  const masterKey = evpBytesToKey(password, 16);
+
+  // Build client AEAD packet: [16-byte salt][enc len (18)][enc (ATYP=3 Domain + port 80 + HTTP payload)]
+  const clientSalt = crypto.getRandomValues(new Uint8Array(16));
+  const ikm = await crypto.subtle.importKey('raw', masterKey, 'HKDF', false, ['deriveKey']);
+  const txKey = await crypto.subtle.deriveKey(
+    { name: 'HKDF', hash: 'SHA-1', salt: clientSalt, info: new TextEncoder().encode('ss-subkey') },
+    ikm,
+    { name: 'AES-GCM', length: 128 },
+    false,
+    ['encrypt'],
+  );
+
+  const hostBytes = new TextEncoder().encode('www.gstatic.com');
+  const httpReq = new TextEncoder().encode('GET /generate_204 HTTP/1.1\r\nHost: www.gstatic.com\r\n\r\n');
+  const firstPlain = new Uint8Array(1 + 1 + hostBytes.length + 2 + httpReq.length);
+  let k = 0;
+  firstPlain[k++] = 3;
+  firstPlain[k++] = hostBytes.length;
+  firstPlain.set(hostBytes, k);
+  k += hostBytes.length;
+  firstPlain[k++] = 0x00;
+  firstPlain[k++] = 80;
+  firstPlain.set(httpReq, k);
+
+  const nonce0 = new Uint8Array(12);
+  const nonce1 = new Uint8Array(12);
+  nonce1[0] = 1;
+  const lenBytes = new Uint8Array([(firstPlain.length >> 8) & 0xff, firstPlain.length & 0xff]);
+  const encLen = new Uint8Array(await crypto.subtle.encrypt({ name: 'AES-GCM', iv: nonce0 }, txKey, lenBytes));
+  const encPayload = new Uint8Array(await crypto.subtle.encrypt({ name: 'AES-GCM', iv: nonce1 }, txKey, firstPlain));
+
+  const packet = new Uint8Array(clientSalt.length + encLen.length + encPayload.length);
+  packet.set(clientSalt, 0);
+  packet.set(encLen, clientSalt.length);
+  packet.set(encPayload, clientSalt.length + encLen.length);
+
+  // Wrong password rejects
+  const wrongRes = await probeShadowsocksHeader(packet, buildShadowsocksKeySpecs(['wrong-password']));
+  assert.equal(wrongRes.hasError, true);
+
+  // Correct password auto-detects via detectProxyProtocol
+  const parsed = await detectProxyProtocol(packet, {
+    expectedUUID: UUID,
+    expectedTrojanHashes: [sha224Hex('other-pass')],
+    ssSpecs,
+  });
+  assert.equal(parsed.hasError, false);
+  assert.equal(parsed.protocol, 'shadowsocks');
+  assert.equal(parsed.method, 'aes-128-gcm');
+  assert.equal(parsed.remoteAddress, 'www.gstatic.com');
+  assert.equal(parsed.remotePort, 80);
+  assert.equal(new TextDecoder().decode(parsed.initialPayload), 'GET /generate_204 HTTP/1.1\r\nHost: www.gstatic.com\r\n\r\n');
+
+  // Encrypt downstream server response and decrypt it back like a real Shadowsocks client
+  const serverReplyPlain = new TextEncoder().encode('HTTP/1.1 204 No Content\r\n\r\n');
+  const wireReply = await parsed.ssCodec.encryptChunk(serverReplyPlain);
+  const serverSalt = wireReply.subarray(0, 16);
+  const rxKey = await crypto.subtle.deriveKey(
+    { name: 'HKDF', hash: 'SHA-1', salt: serverSalt, info: new TextEncoder().encode('ss-subkey') },
+    ikm,
+    { name: 'AES-GCM', length: 128 },
+    false,
+    ['decrypt'],
+  );
+  const decLen = new Uint8Array(
+    await crypto.subtle.decrypt({ name: 'AES-GCM', iv: new Uint8Array(12) }, rxKey, wireReply.subarray(16, 34)),
+  );
+  const rLen = ((decLen[0] << 8) | decLen[1]) & 0x3fff;
+  const rxNonce1 = new Uint8Array(12);
+  rxNonce1[0] = 1;
+  const decBody = new Uint8Array(
+    await crypto.subtle.decrypt({ name: 'AES-GCM', iv: rxNonce1 }, rxKey, wireReply.subarray(34, 34 + rLen + 16)),
+  );
+  assert.equal(new TextDecoder().decode(decBody), 'HTTP/1.1 204 No Content\r\n\r\n');
+});
+
 
 

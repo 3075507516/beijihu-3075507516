@@ -22,7 +22,7 @@ test('login and panel render the supplied avatar and accessible light-theme cont
   }
 });
 
-test('panel exposes WireGuard QR import and accurate local proxy labels', () => {
+test('panel exposes Shadowsocks tab, sing-box client config, and removes legacy SOCKS list', () => {
   const panel = panelPage({
     uuid: '86c50e3a-5b87-49dd-bd20-03c7f2735e40',
     host: 'panel.example.com',
@@ -30,15 +30,15 @@ test('panel exposes WireGuard QR import and accurate local proxy labels', () => 
   });
   assert.match(panel, /id="warpQr"/);
   assert.match(panel, /一键复制 \.conf/);
-  assert.match(panel, /id="localProxyConfig"/);
-  assert.match(panel, /id="socksNodeList"/);
-  assert.match(panel, /id="socksHostInput"/);
-  assert.match(panel, /127\.0\.0\.1:2080/);
-  assert.match(panel, /127\.0\.0\.1:1080/);
+  assert.match(panel, /id="tab-ss"/);
+  assert.match(panel, /id="ssNodeList"/);
+  assert.match(panel, /id="singboxClientJson"/);
+  assert.match(panel, /const SS_KEY_HEX=/);
+  assert.doesNotMatch(panel, /socksNodeList/);
   assert.doesNotMatch(panel, /onlyBest/);
 });
 
-test('panel includes China connectivity, True Connection diagnostics, and custom domain guidance', () => {
+test('panel includes 10 built-in PROXYIPs, PROXYIP guide, VLESS landing switching guide, and multi-platform deploy docs', () => {
   const workersPanel = panelPage({
     uuid: '86c50e3a-5b87-49dd-bd20-03c7f2735e40',
     host: 'demo.workers.dev',
@@ -54,10 +54,21 @@ test('panel includes China connectivity, True Connection diagnostics, and custom
     },
   });
   assert.match(workersPanel, /id="tab-china"/);
+  assert.match(workersPanel, /id="builtinProxyIpGrid"/);
+  assert.match(workersPanel, /const BUILTIN_PROXYIPS=/);
+  assert.match(workersPanel, /const DEFAULT_PREFERRED_TEXT=/);
+  assert.match(workersPanel, /如何获取自己的 PROXYIP/);
+  assert.match(workersPanel, /更换国家落地 IP/);
+  assert.match(workersPanel, /Docker \/ Docker Compose/);
+  assert.match(workersPanel, /Vercel/);
   assert.match(workersPanel, /runTrueConnDiag/);
   assert.match(workersPanel, /testCandidateProxyIP/);
   assert.match(workersPanel, /saveChinaSettings/);
   assert.match(workersPanel, /请务必绑定自定义域名/);
   assert.match(workersPanel, /203\.0\.113\.10:443#clean/);
+  assert.match(workersPanel, /const TROJAN_HASH=/);
+  assert.match(workersPanel, /id="protoFilterBar"/);
+  assert.match(workersPanel, /id="subTypeSelect"/);
+  assert.match(workersPanel, /id="xrayVisionJson"/);
   for (const script of scriptsFrom(workersPanel)) assert.doesNotThrow(() => new Function(script));
 });

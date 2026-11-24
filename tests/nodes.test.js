@@ -1,16 +1,17 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  DEFAULT_PREFERRED,
   buildNodes,
-  buildSocksNodes,
+  buildShadowsocksNodes,
   buildSubscription,
   buildSingboxOutbounds,
-  buildSingboxLocalProxyConfig,
-  buildSingboxSocksOutbounds,
+  buildSingboxClientConfig,
+  buildSingboxShadowsocksOutbounds,
   buildClashMetaProxies,
-  buildClashSocksProxies,
-  socksLink,
-  telegramSocksLink,
+  buildClashShadowsocksProxies,
+  buildXrayVisionTemplate,
+  shadowsocksLink,
   parsePreferred,
 } from '../src/nodes.js';
 import { resolvePassword } from '../src/auth.js';
@@ -21,15 +22,27 @@ function decodeSubscription(encoded) {
   return Buffer.from(encoded, 'base64').toString('utf8');
 }
 
-test('default subscription generates at least 10 multi-region VLESS nodes on the real deployment host', () => {
+test('default subscription uses 10 preferred Cloudflare IPs across >= 10 multi-region VLESS, Trojan, and Shadowsocks nodes', () => {
+  assert.equal(DEFAULT_PREFERRED.length, 10);
   const result = buildNodes({ uuid: UUID, host: 'my-worker.example.workers.dev' });
-  assert.ok(result.items.length >= 10, `expected >= 10 nodes, got ${result.items.length}`);
+  assert.ok(result.items.length >= 10, `expected >= 10 VLESS nodes, got ${result.items.length}`);
   assert.equal(result.items.length, 12);
-  for (const item of result.items) {
-    assert.equal(item.type, 'vless');
-    assert.equal(item.address, 'my-worker.example.workers.dev');
+  assert.equal(result.trojan.length, 12);
+  assert.equal(result.shadowsocks.length, 12);
+
+  const uniqueAddresses = new Set(result.items.map((n) => n.address));
+  assert.equal(uniqueAddresses.size, 10);
+
+  for (const item of [...result.items, ...result.trojan]) {
     assert.equal(item.port, 443);
     assert.match(item.link, /sni=my-worker\.example\.workers\.dev/);
+    assert.match(item.link, /alpn=http%2F1\.1/);
+  }
+  for (const ssItem of result.shadowsocks) {
+    assert.equal(ssItem.port, 443);
+    assert.match(ssItem.link, /^ss:\/\//);
+    assert.match(ssItem.link, /v2ray-plugin/);
+    assert.match(ssItem.link, /host%3Dmy-worker\.example\.workers\.dev/);
   }
   const codes = result.items.map((n) => n.region);
   for (const required of ['US', 'JP', 'SG', 'HK', 'GB', 'EG']) {
@@ -37,18 +50,23 @@ test('default subscription generates at least 10 multi-region VLESS nodes on the
   }
 });
 
-test('only working protocols (VLESS + real SOCKS5 bridge/remote) are advertised', () => {
+test('only working protocols (VLESS + Trojan + Shadowsocks WS+TLS) are advertised and SOCKS is removed', () => {
   const nodes = buildNodes({ uuid: UUID, host: 'panel.example.com' });
-  assert.ok(nodes.items.length >= 10);
-  assert.ok(nodes.items.every((node) => node.type === 'vless'));
-  assert.ok(nodes.socks.length >= 13);
-  assert.ok(nodes.socks.every((node) => node.type === 'socks'));
-  for (const key of ['vmess', 'trojan', 'shadowsocks', 'http', 'wireguard', 'hysteria2', 'tuic']) {
+  assert.ok(nodes.vless.length >= 10);
+  assert.ok(nodes.trojan.length >= 10);
+  assert.ok(nodes.shadowsocks.length >= 10);
+  assert.ok(nodes.vless.every((node) => node.type === 'vless'));
+  assert.ok(nodes.trojan.every((node) => node.type === 'trojan'));
+  assert.ok(nodes.shadowsocks.every((node) => node.type === 'ss'));
+  for (const key of ['vmess', 'socks', 'http', 'wireguard', 'hysteria2', 'tuic']) {
     assert.equal(nodes[key].length, 0, `${key} must not be advertised as a working endpoint`);
   }
 });
 
-test('custom preferred endpoints are parsed, emitted with deployment SNI, and keep region secrets server-side', () => {
+test('preferred=direct routes directly through deployment host and custom preferred endpoints keep region secrets server-side', () => {
+  const directRes = buildNodes({ uuid: UUID, host: 'vps.example.com', preferred: 'direct', count: 12 });
+  assert.ok(directRes.items.every((n) => n.address === 'vps.example.com'));
+
   const result = buildNodes({
     uuid: UUID,
     host: 'panel.example.com',
@@ -69,97 +87,106 @@ test('custom preferred endpoints are parsed, emitted with deployment SNI, and ke
   assert.doesNotMatch(egyptNode.link, /supersecret|198\.51\.100\.77/);
 });
 
-test('empty preferred list falls back safely and count is bounded between 1 and 50', () => {
+test('empty preferred list falls back to 10 default preferred IPs and count is bounded between 1 and 50', () => {
   assert.deepEqual(parsePreferred(' ,\n '), []);
+  assert.deepEqual(parsePreferred('direct'), []);
   const result = buildNodes({ uuid: UUID, host: 'panel.example.com', count: 99 });
   assert.equal(result.items.length, 50);
-  assert.ok(result.items.every((n) => n.address === 'panel.example.com'));
+  const allowed = new Set(DEFAULT_PREFERRED.map((d) => d.addr));
+  assert.ok(result.items.every((n) => allowed.has(n.address)));
 });
 
-test('all subscription contains >=10 VLESS links and rejects unsupported formats', () => {
-  const content = decodeSubscription(buildSubscription({ uuid: UUID, host: 'panel.example.com' }, 'all'));
-  const lines = content.trim().split('\n');
-  assert.ok(lines.length >= 10);
-  assert.ok(lines.every((l) => l.startsWith('vless://')));
-  assert.doesNotMatch(content, /^(vmess|trojan|ss|socks|hysteria2|tuic):/m);
+test('subscriptions support all (VLESS+Trojan+SS), vless, trojan, ss, and return empty for removed/unsupported formats', () => {
+  const allContent = decodeSubscription(buildSubscription({ uuid: UUID, host: 'panel.example.com' }, 'all'));
+  const lines = allContent.trim().split('\n');
+  assert.ok(lines.length >= 30);
+  assert.ok(lines.some((l) => l.startsWith('vless://')));
+  assert.ok(lines.some((l) => l.startsWith('trojan://')));
+  assert.ok(lines.some((l) => l.startsWith('ss://')));
+  assert.doesNotMatch(allContent, /^(vmess|socks|socks5|hysteria2|tuic):/m);
+
+  const vlessOnly = decodeSubscription(buildSubscription({ uuid: UUID, host: 'panel.example.com' }, 'vless')).trim().split('\n');
+  assert.ok(vlessOnly.length >= 10 && vlessOnly.every((l) => l.startsWith('vless://')));
+
+  const trojanOnly = decodeSubscription(buildSubscription({ uuid: UUID, host: 'panel.example.com' }, 'trojan')).trim().split('\n');
+  assert.ok(trojanOnly.length >= 10 && trojanOnly.every((l) => l.startsWith('trojan://')));
+
+  const ssOnly = decodeSubscription(buildSubscription({ uuid: UUID, host: 'panel.example.com' }, 'ss')).trim().split('\n');
+  assert.ok(ssOnly.length >= 10 && ssOnly.every((l) => l.startsWith('ss://')));
+
+  assert.equal(decodeSubscription(buildSubscription({ uuid: UUID, host: 'panel.example.com' }, 'socks')), '');
   assert.equal(decodeSubscription(buildSubscription({ uuid: UUID, host: 'panel.example.com' }, 'vmess')), '');
 });
 
-test('sing-box and Mihomo exports contain >=10 real VLESS endpoints and proxy groups', () => {
-  const cfg = { uuid: UUID, host: 'panel.example.com' };
+test('sing-box and Mihomo exports contain VLESS + Trojan + Shadowsocks WS endpoints and XTLS-Vision VPS template works', () => {
+  const cfg = { uuid: UUID, host: 'panel.example.com', ssPassword: 'ss-custom-password' };
   const singbox = JSON.parse(buildSingboxOutbounds(cfg));
-  assert.ok(singbox.length >= 10);
-  assert.ok(singbox.every((outbound) => outbound.type === 'vless'));
+  assert.ok(singbox.filter((o) => o.type === 'vless').length >= 10);
+  assert.ok(singbox.filter((o) => o.type === 'trojan').length >= 10);
+  const ssOutbounds = singbox.filter((o) => o.type === 'shadowsocks');
+  assert.ok(ssOutbounds.length >= 10);
+  assert.equal(ssOutbounds[0].method, 'aes-128-gcm');
+  assert.equal(ssOutbounds[0].password, 'ss-custom-password');
+  assert.equal(ssOutbounds[0].plugin, 'v2ray-plugin');
+
   const clash = buildClashMetaProxies(cfg);
   assert.match(clash, /type: vless/);
+  assert.match(clash, /type: trojan/);
+  assert.match(clash, /type: ss/);
+  assert.match(clash, /plugin: v2ray-plugin/);
   assert.match(clash, /proxy-groups:/);
-  assert.doesNotMatch(clash, /type: (vmess|trojan|hysteria2)/);
+  assert.doesNotMatch(clash, /type: (vmess|socks|hysteria2)/);
+
+  const vision = JSON.parse(buildXrayVisionTemplate({ uuid: UUID, domain: 'vps.example.com' }));
+  assert.equal(vision.outbounds[0].settings.vnext[0].users[0].flow, 'xtls-rprx-vision');
 });
 
-test('HTTP and multi-region SOCKS5 listeners are generated in sing-box with remote DoH anti-DNS-leak', () => {
+test('sing-box complete client config includes local HTTP/SOCKS listeners, remote DoH, and VLESS+Trojan+SS outbounds', () => {
   const config = JSON.parse(
-    buildSingboxLocalProxyConfig({
+    buildSingboxClientConfig({
       uuid: UUID,
       host: 'panel.example.com',
-      socksUser: 'alice',
-      socksPass: 'secret99',
+      ssPassword: 'ss-password-99',
     }),
   );
   assert.deepEqual(
-    config.inbounds.map((inbound) => [inbound.type, inbound.listen, inbound.listen_port]).slice(0, 3),
+    config.inbounds.map((inbound) => [inbound.type, inbound.listen, inbound.listen_port]),
     [
       ['http', '127.0.0.1', 2080],
       ['socks', '127.0.0.1', 1080],
-      ['socks', '127.0.0.1', 1081],
     ],
   );
-  assert.equal(config.inbounds.length, 14);
-  assert.deepEqual(config.inbounds[1].users, [{ username: 'alice', password: 'secret99' }]);
-  assert.ok(config.route.rules.some((r) => r.inbound?.[0] === 'local-socks5-US' && r.outbound.includes('美国')));
-  assert.ok(config.route.rules.some((r) => r.inbound?.[0] === 'local-socks5-EG' && r.outbound.includes('埃及')));
   assert.equal(config.dns.servers[0].tag, 'remote-doh');
   assert.equal(config.outbounds[0].type, 'selector');
   assert.equal(config.outbounds[1].type, 'urltest');
-  const vlessOutbounds = config.outbounds.filter((o) => o.type === 'vless');
-  assert.ok(vlessOutbounds.length >= 10);
+  assert.ok(config.outbounds.filter((o) => o.type === 'vless').length >= 10);
+  assert.ok(config.outbounds.filter((o) => o.type === 'trojan').length >= 10);
+  assert.ok(config.outbounds.filter((o) => o.type === 'shadowsocks').length >= 10);
   assert.equal(config.route.final, config.outbounds[0].tag);
-  assert.match(vlessOutbounds[0].transport.path, /^\//);
 });
 
-test('SOCKS5 node generator builds bridge, Telegram, Clash, sing-box, subscription, and remote exit nodes', () => {
-  assert.equal(socksLink({ address: '127.0.0.1', port: 1080, name: 'auto' }), 'socks5://127.0.0.1:1080#auto');
-  assert.equal(socksLink({ address: '2001:db8::1', port: 1080, username: 'u', password: 'p' }), 'socks5://u:p@[2001:db8::1]:1080');
-  assert.equal(telegramSocksLink({ address: '127.0.0.1', port: 1081, username: 'u', password: 'p' }), 'tg://socks?server=127.0.0.1&port=1081&user=u&pass=p');
-
-  const cfg = {
-    uuid: UUID,
+test('Shadowsocks helpers emit SIP002 v2ray-plugin URIs, sing-box JSON, and Clash YAML cleanly', () => {
+  const link = shadowsocksLink({
+    method: 'aes-128-gcm',
+    password: 'pw',
+    address: '104.16.132.229',
+    port: 443,
     host: 'panel.example.com',
-    socksHost: '192.168.1.5',
-    socksPort: 20800,
-    socksUser: 'fox',
-    socksPass: 'pass123',
-    regionExits: { EG: 'socks5://eguser:egpass@198.51.100.88:1080' },
-    includeRemoteSocks: true,
-  };
-  const list = buildSocksNodes(cfg);
-  assert.equal(list.length, 14);
-  const autoNode = list.find((n) => n.region === 'AUTO');
-  assert.equal(autoNode.port, 20800);
-  assert.match(autoNode.link, /^socks5:\/\/fox:pass123@192\.168\.1\.5:20800#/);
-  const egRemote = list.find((n) => n.mode === 'remote' && n.region === 'EG');
-  assert.ok(egRemote);
-  assert.match(egRemote.link, /^socks5:\/\/eguser:egpass@198\.51\.100\.88:1080#/);
+    name: 'test-ss',
+    wsPath: '/?ed=2560&region=JP',
+  });
+  assert.match(link, /^ss:\/\/[A-Za-z0-9_-]+@104\.16\.132\.229:443\/\?plugin=v2ray-plugin/);
 
-  const subText = decodeSubscription(buildSubscription(cfg, 'socks'));
-  assert.match(subText, /^socks5:\/\/fox:pass123@192\.168\.1\.5:20800#/m);
+  const cfg = { uuid: UUID, host: 'panel.example.com', ssPassword: 'pw' };
+  assert.equal(buildShadowsocksNodes(cfg).length, 12);
+  const sb = JSON.parse(buildSingboxShadowsocksOutbounds(cfg));
+  assert.equal(sb.length, 12);
+  assert.equal(sb[0].type, 'shadowsocks');
+  assert.equal(sb[0].password, 'pw');
 
-  const sb = JSON.parse(buildSingboxSocksOutbounds(cfg));
-  assert.equal(sb.length, 14);
-  assert.equal(sb[0].type, 'socks');
-  assert.equal(sb[0].username, 'fox');
-
-  const clash = buildClashSocksProxies(cfg);
-  assert.match(clash, /type: socks/);
+  const clash = buildClashShadowsocksProxies(cfg);
+  assert.match(clash, /type: ss/);
+  assert.match(clash, /cipher: aes-128-gcm/);
   assert.match(clash, /proxy-groups:/);
 });
 

@@ -1,6 +1,6 @@
 export default [
   {
-    files: ['src/**/*.js', 'scripts/**/*.mjs'],
+    files: ['src/**/*.js', 'scripts/**/*.mjs', 'server.mjs', 'api/**/*.js'],
     languageOptions: {
       ecmaVersion: 2022,
       sourceType: 'module',
@@ -24,6 +24,12 @@ export default [
         Blob: 'readonly',
         DataView: 'readonly',
         Uint8Array: 'readonly',
+        ArrayBuffer: 'readonly',
+        BigInt: 'readonly',
+        Buffer: 'readonly',
+        Set: 'readonly',
+        Map: 'readonly',
+        Promise: 'readonly',
         atob: 'readonly',
         btoa: 'readonly',
         console: 'readonly',

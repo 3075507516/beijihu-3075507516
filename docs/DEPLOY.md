@@ -1,6 +1,6 @@
-# 北极狐：最新部署、必配项、KV/UUID 说明与使用指南
+# 北极狐：最新部署、PROXYIP 教程、多国落地切换与多平台使用指南
 
-本文适用于当前最新版本，完整涵盖 **VLESS 12 国订阅、多国落地 IP 与防检测、SOCKS5 节点生成、以及抗主动探测伪装部署**。
+本文适用于当前最新版本，完整涵盖 **VLESS / Trojan / Shadowsocks (AEAD + v2ray-plugin) + WebSocket + TLS 1.3 三协议（默认 10 个优选 IP 节点）**、**10 个内置可选 `PROXYIP` 与自获取教程**、**VLESS 国家落地 IP 更换指南**、以及 **Cloudflare Workers / Pages、Docker / Caddy、Vercel、Render、Railway、Fly.io** 多平台部署方案。
 
 ---
 
@@ -10,8 +10,8 @@
 
 | 配置项 | 类型 | 是否必须 | 说明 |
 |---|---|---|---|
-| **`UUID`** | 加密变量 (Secret) | **必须配置** | 标准 36 位 UUIDv4（例如 `86c50e3a-5b87-49dd-bd20-03c7f2735e40`）。用于 VLESS 客户端握手鉴权与订阅链接 `/sub/<UUID>` 验证。**本仓库无内置兜底 UUID，未配置或格式错误会直接返回 503。** |
-| **`PASSWORD`** | 加密变量 (Secret) | **必须配置** | 管理控制台登录密码。请设置高强度唯一密码（不要使用 `admin` 等弱密码）。**即使后续绑定了 KV 或 D1，在存储中尚未写入密码前也必须配置 `PASSWORD`，否则无法首次登录。** |
+| **`UUID`** | 加密变量 (Secret) | **必须配置** | 标准 36 位 UUIDv4（例如 `86c50e3a-5b87-49dd-bd20-03c7f2735e40`）。用于 VLESS 客户端握手鉴权、默认 Trojan/SS 派生密码与订阅路径 `/sub/<UUID>` 验证。**本仓库无内置兜底 UUID，未配置或格式错误会直接返回 503。** |
+| **`PASSWORD`** | 加密变量 (Secret) | **必须配置** | 管理控制台登录密码。请设置高强度唯一密码（不要使用 `admin` 等弱密码）。**即使后续绑定了 KV、D1 或本地磁盘存储，在存储尚未写入密码前也必须配置 `PASSWORD`，否则无法首次登录。** |
 
 > 快捷生成 UUID：`node -e "console.log(crypto.randomUUID())"`，或在部署后打开登录页点击「重新生成」并复制。
 
@@ -22,21 +22,22 @@
 很多人容易把 **`UUID`** 和 **`KV`** 混淆，两者作用完全不同，**不能互相替代**：
 
 - **`UUID` 是身份鉴权密钥（Secret 环境变量）**：
-  - **必须配置**。就像你的门锁密码，用于验证哪些 VLESS 客户端和订阅链接被允许连接。
-  - 只需在 Cloudflare 控制台 **Variables and Secrets** 添加（或用 `wrangler secret put UUID`），不需要创建任何数据库或 KV 命名空间。
+  - **必须配置**。就像你的门锁密码，用于验证哪些代理客户端和订阅链接被允许连接。
+  - 在 Cloudflare 只需添加为环境变量/Secret；在 Docker/Render/Railway/Vercel 只需写入环境变量，无需建库。
 
-- **`KV` 是 Cloudflare 键值持久化存储（Binding 绑定）**：
-  - **不是强制必选**！不绑定 KV，核心代理隧道、12 国节点生成、订阅导出（VLESS & SOCKS5）、落地环境变量配置（`EXIT_US` 等）、出口 IP 检测和抗探测伪装都可以正常使用。
-  - **但在以下两种场景强烈建议绑定 KV（或 D1 数据库）**：
-    1. 你希望在网页控制台 **「🌍 落地 IP 与防检测」** 中**在线填写/修改美国、日本、新加坡、香港、英国、埃及等各国落地 IP 并永久保存**（未绑定 KV/D1 时，页面保存仅存在于当前 Worker 实例内存中，Worker 冷启动或跨节点调度后会重置，只能改用环境变量 `EXIT_US` 等持久化）。
-    2. 你希望在网页控制台 **「⚙️ 设置」** 中**在线修改面板登录密码**（未绑定 KV/D1 时会提示“当前未绑定 D1/KV，无法在线修改”，只能到 Cloudflare 环境变量里改 `PASSWORD`）。
+- **`KV` 是持久化键值存储（Cloudflare KV Binding / Docker `/data/kv.json`）**：
+  - **不是强制必选**！不绑定 KV，三协议代理隧道、默认 10 个优选 IP 节点生成、订阅导出（VLESS / Trojan / Shadowsocks）、环境变量落地配置（`EXIT_US` 等）、内置 10 个 `PROXYIP` 穿透、出口 IP 检测和抗探测伪装都可以正常使用。
+  - **但在以下场景强烈建议启用持久化（Cloudflare 绑定 `KV` / Docker 挂载 `/data` 卷）**：
+    1. 在网页控制台 **「🌍 落地 IP 与防检测」** 中**在线填写或切换美国、日本、新加坡、香港、英国、埃及等各国落地 IP 并永久保存**。
+    2. 在网页控制台 **「🇨🇳 大陆可用与真连接」** 中保存自定义 `DOMAIN`、`PREFERRED_IPS` 和一键选中的 `PROXYIP`。
+    3. 在网页控制台 **「⚙️ 设置」** 中**在线修改面板登录密码**。
 
-#### 如何绑定 KV（二选一即可）
+#### 如何绑定 Cloudflare KV（二选一）
 
 - **方式 A：Cloudflare 控制台图形化绑定（最简单）**
-  1. 进入 Cloudflare Dashboard → **Storage & Databases → KV**，点击 **Create a namespace**，名称随意（例如 `baijihu-kv`）。
-  2. 进入你的 Worker → **Settings → Bindings → Add → KV Namespace**。
-  3. **Variable name（绑定变量名）必须严格填写为 `KV`**（全大写！否则程序读取不到），Namespace 选择刚创建的 `baijihu-kv`，保存并部署。
+  1. 进入 Cloudflare Dashboard → **Storage & Databases → KV**，点击 **Create a namespace**（例如 `baijihu-kv`）。
+  2. 进入你的 Worker / Pages → **Settings → Bindings → Add → KV Namespace**。
+  3. **Variable name（绑定变量名）必须严格填写为 `KV`**（全大写），Namespace 选择刚创建的 `baijihu-kv`，保存并部署。
 
 - **方式 B：`wrangler.toml` 绑定**
   1. 运行 `npx wrangler kv namespace create KV` 获取输出的 `id`。
@@ -46,187 +47,235 @@
      binding = "KV"
      id = "替换为你的KV_NAMESPACE_ID"
      ```
-  3. 执行 `npm run deploy` 发布即可生效。
+  3. 执行 `npm run deploy` 发布生效。
 
-> 存储读取优先级：**D1 数据库 (`DB`) → KV 命名空间 (`KV`) → 环境变量 (`PASSWORD` / `EXIT_*`)**。面板修改后的密码或落地配置会覆盖同名环境变量。
-
----
-
-## 二、平台支持范围
-
-本项目数据面使用 Cloudflare Workers 专有的 `cloudflare:sockets` TCP Socket API：
-
-| 平台 / 方式 | 完整功能支持 | 说明 |
-|---|---|---|
-| **Cloudflare Workers + Wrangler CLI** | ✅ 完整支持（推荐） | 原生支持 `cloudflare:sockets`、Resilient Failover、多国落地 IP、WebSocket Early Data 与 KV 绑定 |
-| **Cloudflare Pages（Direct Upload / Git）** | ✅ 可用 | 使用构建生成的 `_worker.js`（Advanced Mode）；同样支持环境变量与 KV Binding |
-| **Cloudflare Workers 单文件粘贴** | ⚠️ 可用但不推荐 | 需先运行 `npm run build` 复制 `dist/worker.js`，手动配置 `UUID`/`PASSWORD` 与兼容日期 |
-| 腾讯云 EdgeOne Pages / 阿里云 ESA Pages | ❌ 暂不支持完整隧道 | 两者不提供 `cloudflare:sockets` API 与 Cloudflare `fetch` 约定，仅适合验证静态文件构建 |
+> 存储读取优先级：**D1 数据库 (`DB`) → KV / 磁盘 KV (`KV`) → 环境变量 (`PASSWORD` / `EXIT_*` / `PROXYIP`)**。
 
 ---
 
-## 三、Cloudflare Workers 推荐部署步骤
+## 二、多平台部署与方式支持一览
 
-### 1. 准备与本地试运行
+本版本已把 `cloudflare:sockets` 从公共逻辑解耦，统一支持以下平台与部署方式：
 
-要求 Node.js 20+（推荐 22 LTS）：
+| 平台 / 方式 | 代理隧道 (WS) | 面板 & `/sub` 订阅 Hub | 持久化方案 | 核心说明 |
+|---|---|---|---|---|
+| **Cloudflare Workers + Wrangler** | ✅ 完整支持（推荐） | ✅ 完整支持 | KV / D1 | 免费全球 CDN 边缘节点，适合配合自定义域名 + 10 个优选 IP 使用 |
+| **Cloudflare Pages (`_worker.js`)** | ✅ 完整支持（推荐） | ✅ 完整支持 | KV / D1 | `npm run build` 输出 `public/_worker.js`，或 `npm run package:pages` 生成直传压缩包 |
+| **Docker / Docker Compose (+ Caddy)** | ✅ 完整支持（推荐） | ✅ 完整支持 | `/data/kv.json` 卷 | 原生 Node 22 (`server.mjs`)，无 CF CDN 限制、无需 `PROXYIP` 即可直连所有站点 |
+| **Render / Railway / Fly.io** | ✅ 完整支持 | ✅ 完整支持 | 本地文件 / 挂载盘 | 仓库已内置 `render.yaml`、`railway.json`、`fly.toml`，一键导入即可运行 |
+| **Vercel (`vercel.json` + `api/index.js`)** | ❌ Serverless 不支持入站长连接 WS | ✅ 完整支持 | 环境变量 | 完整提供管理面板、`/sub/<UUID>` 订阅分发、WARP 注册与真连接/ProxyIP 出站测速；数据面流量请配合 Cloudflare Workers 或 Docker 实例域名使用 |
+
+---
+
+## 三、各平台详细部署教程
+
+### 方式 1：Cloudflare Workers（推荐）
 
 ```bash
 npm ci
 npx wrangler login
+npx wrangler secret put UUID       # 粘贴 36 位 UUIDv4
+npx wrangler secret put PASSWORD   # 粘贴高强度登录密码
+npm run deploy
 ```
 
-在项目根目录创建 `.dev.vars`（已加入 `.gitignore`，切勿提交）：
+本地测试可先创建 `.dev.vars`：
 
 ```dotenv
 UUID="粘贴你生成的标准UUIDv4"
 PASSWORD="替换为你的高强度密码"
 ```
 
-本地调试（默认运行在 `0.0.0.0:3000`）：
+然后执行 `npm run dev`（默认监听 `0.0.0.0:3000`）。
 
-```bash
-npm run dev
-```
+### 方式 2：Cloudflare Pages
 
-### 2. 设置必填 Secrets 并部署到线上
+- **Git 集成自动构建**：
+  - Build command：`npm run build`
+  - Build output directory：`public`
+  - 在 Pages **Settings → Environment variables / Secrets** 中添加 `UUID` 与 `PASSWORD`（建议同时在 **Bindings** 中绑定 `KV`）。
+- **Direct Upload 手动上传**：
+  - 本地运行 `npm run package:pages` 生成 `beijihu-pages.zip`，上传到 Cloudflare Pages 即可。
 
-建议先配置好必填 Secrets 再发布：
+### 方式 3：Docker / Docker Compose 部署（含 Caddy 自动 HTTPS）
 
-```bash
-npx wrangler secret put UUID
-# 粘贴你的 UUID 回车
-npx wrangler secret put PASSWORD
-# 粘贴你的登录密码 回车
+Docker 版运行 `server.mjs`，直接由你的 VPS 网卡发起 TCP 出站，**不存在 Cloudflare 同网段自连限制**。
 
-npm run deploy
-```
+1. 准备 `.env` 文件（可参考 `.env.example`）：
+   ```dotenv
+   UUID=86c50e3a-5b87-49dd-bd20-03c7f2735e40
+   PASSWORD=请替换为高强度密码
+   PREFERRED_IPS=direct
+   # 若为纯 VPS 直连不经过 Cloudflare CDN，建议设 PREFERRED_IPS=direct 直接连接你的域名；
+   # 若套了 Cloudflare CDN（橙云），删掉这一行即可自动使用内置 10 个 Cloudflare 优选 IP。
+   ```
+2. **基础容器启动（反代已在前置 Nginx/宝塔/1Panel 时）**：
+   ```bash
+   docker compose up -d --build
+   # 监听 8787 端口，KV 持久化自动保存在 docker volume `beijihu_data:/data`
+   ```
+3. **自带 Caddy 全自动 HTTPS 证书启动（全新裸机推荐）**：
+   修改 `Caddyfile` 中的域名为你已解析到本机的域名，然后执行：
+   ```bash
+   docker compose -f docker-compose.caddy.yml up -d --build
+   ```
 
-（可选）如果你在 Cloudflare 控制台操作：
-进入 **Workers & Pages → 选择 Worker → Settings → Variables and Secrets → Add**，分别添加类型均为 **Secret** 的 `UUID` 与 `PASSWORD`，然后点击 **Deploy** 发布新版本。
+### 方式 4：Vercel 部署（管理面板 + 订阅中心 + 出站测速）
 
-> 若未配置 `UUID` 或 `PASSWORD`，访问站点会收到 HTTP `503 配置错误`。
+仓库已提供 `vercel.json` 与 `api/index.js`：
+1. 在 Vercel 导入本仓库（或安装 CLI 运行 `vercel --prod`）。
+2. 在 Vercel **Project Settings → Environment Variables** 中添加必填变量 `UUID` 与 `PASSWORD`。
+3. 如需让 Vercel 生成的订阅直接指向你的实际代理隧道域名（例如你在 Cloudflare Workers 或 Docker 部署的隧道），可在环境变量或面板设置 `DOMAIN=你的隧道域名.example.com`。
+4. **架构说明**：Vercel Serverless Functions 运行在按请求触发的短生命周期模型上，不支持客户端保持长连接 `101 Switching Protocols` WebSocket 代理隧道。因此 Vercel 非常适合作为**免折腾的在线面板、多协议订阅分发网关与真连接探测端**；实际的 WebSocket 数据转发请使用同一份代码的 **Cloudflare Workers / Pages 或 Docker** 实例。
 
-### 3. 是否需要配置自定义域名？（重要说明）
+### 方式 5：Render / Railway / Fly.io 一键容器部署
 
-**结论：海外环境直连可选；中国大陆使用强烈建议（几乎必须）配置自定义域名。**
-
-1. **为什么 `*.workers.dev` 和 `*.pages.dev` 在中国大陆不可靠？**
-   - Cloudflare 分配的默认域名 `*.workers.dev`、`*.pages.dev` 在中国大陆长期存在 DNS 污染与 TLS SNI 阻断，直接连接大概率出现 `-1ms`、超时或“有延迟无网速（无真连接）”。
-2. **自定义域名的双重作用**：
-   - 将自己托管在 Cloudflare 的域名（如 `edge.yourdomain.com`）绑定到 Worker（**Workers & Pages → Settings → Domains & Routes → Add**）并在环境变量或面板「🇨🇳 大陆可用与真连接」填写 `DOMAIN=edge.yourdomain.com` 后，既可以绕过 `workers.dev` 默认封锁，也能作为配合 `PREFERRED_IPS`（优选 Cloudflare IP）使用的真实 TLS SNI 与 HTTP `Host` 请求头。
-3. **没有独立域名时的临时替代方案**：
-   - 若暂时没有自定义域名，但手头有已绑定 Workers 的第三方/自有域名或可访问入口，可仅在节点接入上配合 **优选 IP (`PREFERRED_IPS`) + TLS Fragment 分片 (`ENABLE_FRAGMENT`)** 或 **80 端口明文 WS 回退 (`INCLUDE_NOTLS`)** 测试；但要获得长期稳定的中国大陆可用性，**仍强烈建议绑定一个独立域名**。
-
----
-
-## 四、重点：解决“节点没有真连接”与实现中国大陆可用
-
-很多用户导入订阅后能看到 Ping 延迟，但点击「真连接测试 (HTTP 204)」失败或显示 `-1ms` / `无法打开网页`。本版本从协议内核到面板诊断全面解决了这一问题，打开控制台 **「🇨🇳 大陆可用与真连接」** 页签按以下 3 步排查即可：
-
-### 第一步：区分“本地连不上 Cloudflare”还是“Worker 出站不通”
-
-点击面板中的 **「⚡ 开始 2 阶段真连接诊断」**：
-1. **阶段 1（`www.gstatic.com/generate_204`）失败**：
-   - 说明 Worker 侧直连出现问题（极少数网络限制），或在客户端侧根本没连上 Worker 入口（DNS 污染 / `workers.dev` 被墙 / 客户端 TLS SNI 被阻断）。
-   - **解决办法**：配置自定义域名 `DOMAIN`、填入适合本地运营商的 `PREFERRED_IPS`（优选 IP），并勾选开启 **TLS Fragment 分片 (`10-20,10-20,tlshello`)**。若部分严苛网络仍阻断 443 TLS 握手，可临时开启 **80 端口明文 WS 备用节点 (`INCLUDE_NOTLS`)**。
-2. **阶段 1 通过，但阶段 2（`cp.cloudflare.com/generate_204`）失败**：
-   - **这是 Cloudflare Workers 节点“没有真连接”最常见的原因！**
-   - Cloudflare Workers 默认禁止通过直连 Socket 访问同属 Cloudflare CDN 的网站（如 `cp.cloudflare.com`、ChatGPT、各类套 CF 的网站及部分真连接测速接口），导致连接建立后直接被切断并返回 0 字节。
-   - **解决办法**：在 **「🇨🇳 大陆可用与真连接」** 页中填入有效的 **`PROXYIP`（支持 `ip:port` 多个逗号分隔）** 或开启 **`NAT64=true`**，先点击 **「🧪 验证该 PROXYIP」** 确认返回 HTTP 204 成功，再保存并开启重试即可解决！
-
-### 第二步：核对客户端（v2rayN / Clash / Shadowrocket / Nekobox）常见配置坑
-
-- **真连接原理修复**：本版已在 VLESS 内核层修复了 **多条 UDP DNS 查询重复发送 VLESS 响应头导致 DNS 断流** 与 **客户端分帧发送首包时的 `WritableStream` 锁竞争冲突**，确保 v2rayN / Mihomo / sing-box 的 HTTP 204 真连接测速与浏览器 DNS 解析不再中途卡死。
-- **v2rayN / Nekoray 用户提示**：如果开启了 **TLS Fragment**，请确认客户端核心使用 **Xray-core 1.8.1+** 或 **sing-box 1.9+**（旧版 v2ray-core 不识别 `fragment` 参数会导致导入报错或无法建连，此时在面板关闭 TLS Fragment 即可）。
-- **本机系统时间**：TLS 握手要求本机系统时间与标准 UTC 时间误差不超过 90 秒，请开启系统自动对时。
-
----
-
-## 五、SOCKS5 节点生成与使用说明
-
-Cloudflare Workers 边缘网络只接受 HTTP/HTTPS/WebSocket 入站请求，不能直接把 Worker 的公网 443 端口当作原始 TCP SOCKS5 端口来连。为确保生成的每一个 SOCKS5 节点**真实可用、不造假**，本面板提供两种真实模式：
-
-### 1. 多国本地/局域网桥接 SOCKS5 节点（零额外成本，开箱即用）
-- 打开控制台 **「🔌 SOCKS 节点」** 页，面板会自动生成 **13 个真实可用的 SOCKS5 节点**：
-  - `127.0.0.1:1080`：`⚡ 自动优选`（在 12 国 VLESS 节点间自动测速选优）
-  - `127.0.0.1:1081` ~ `1092`：分别固定对应 **🇺🇸美国 (1081)、🇯🇵日本 (1082)、🇸🇬新加坡 (1083)、🇭🇰香港 (1084)、🇬🇧英国 (1085)、🇪🇬埃及 (1086)**、德国、韩国、台湾、荷兰、加拿大、澳大利亚 12 个热门国家！
-- 可在页面顶部自定义：
-  - **监听地址**：本机用填 `127.0.0.1`；局域网共享可填 `0.0.0.0`（**若开 `0.0.0.0` 请务必同时填写用户名和密码！**）
-  - **起始端口**：默认 `1080`
-  - **SOCKS5 用户名 / 密码**：可选，填写后会同步写入所有 `socks5://` 链接、`tg://socks` 链接与 `sing-box` 入站鉴权。
-- 点击 **「⬇️ 下载 config.json」**（或复制完整配置），本机运行：
+- **Render**：连接 Git 仓库后自动识别 `render.yaml`，在 Render 面板填入 `UUID` 与 `PASSWORD` 即可启动（自带持久化磁盘挂载在 `/data`）。
+- **Railway**：自动识别 `railway.json` 与 `Dockerfile`，设置环境变量 `UUID`、`PASSWORD`、`DATA_DIR=/data` 与 `PREFERRED_IPS=direct`（或绑定 CF CDN）。
+- **Fly.io**：
   ```bash
-  sing-box run -c beijihu-singbox-socks5-config.json
+  fly launch --copy-config
+  fly volumes create beijihu_data --size 1
+  fly secrets set UUID="你的UUID" PASSWORD="你的密码" PREFERRED_IPS="direct"
+  fly deploy
   ```
-  启动后即可把 `socks5://127.0.0.1:1081`（美国）、`1086`（埃及）等直接填入 **Telegram、指纹浏览器（AdsPower/BitBrowser 等）、curl 或 Python 脚本**，也可复制页面的 `tg://socks` 链接在 Telegram 中一键启用，或直接导入 **Clash Meta / sing-box** SOCKS5 节点配置。
-
-### 2. 远端已配置 SOCKS5 落地节点
-- 如果你在环境变量或「🌍 落地 IP 与防检测」中配置了真实的远端 `socks5://user:pass@ip:port`（例如 `SOCKS5` 或 `EXIT_US`/`EXIT_EG`），已登录的控制台「🔌 SOCKS 节点」中会自动将其一并列出（标记为「远端落地 SOCKS5」）。
-- 为保护你的上游落地服务器密码安全，公开订阅 `/sub/<UUID>?type=socks` **默认仅输出本地桥接 SOCKS5 节点**；仅当你明确需要且设置环境变量 `ALLOW_REMOTE_SOCKS_SUB=true` 时，才可通过 `?type=socks&remote=1` 在订阅中附带远端 SOCKS5 出口。
 
 ---
 
-## 六、多国落地 IP、解决 IP 检测与防侦测配置
+## 四、默认 10 个 VLESS 优选 IP 与 Shadowsocks 节点说明
 
-### 1. 解决 IP 检测 / 纯净度 / DNS 泄露问题
-- Cloudflare Workers 默认直连出口属于 Cloudflare 机房 IP（AS13335），部分流媒体、银行或严格站点会拦截。
-- 进入面板 **「🌍 落地 IP 与防检测」**，可为 **美国 (US)、日本 (JP)、新加坡 (SG)、香港 (HK)、英国 (GB)、埃及 (EG)** 等 12 国分别填入干净的住宅/ISP `socks5://user:pass@ip:port`、`http://user:pass@ip:port` 或 `proxyip:port`（也可通过环境变量 `EXIT_US`、`EXIT_JP`、`EXIT_SG`、`EXIT_HK`、`EXIT_GB`、`EXIT_EG` 或 `EXIT_PROXIES` 批量配置）。
-- 建议开启 `LANDING_FIRST=true`（优先走国家落地 IP 出站）与 `STRICT_REGION=true`（严格锁区，防止目标地区节点不通时回退到其他国家 IP）。
-- 页面支持点击 **「检测出口 IP」** 或 **「🔍 一键检测核心 6 国出口 IP」**，通过真实链路测量出口 IP、国家归属、ISP/ASN 与机房风险标识。
-- 导出的 `sing-box` 本地桥接配置内置远程 DoH (`https://1.1.1.1/dns-query`) + `dns-out` 路由规则，从客户端侧杜绝本地 DNS 泄露。
+### 1. VLESS 默认 10 个优选 IP 节点
+- 从本版本开始，即使你完全不填 `PREFERRED_IPS`，面板与 `/sub/<UUID>` 也会自动用 **10 个内置 Cloudflare Anycast 优选 IPv4**（覆盖 `104.16.x`、`104.17.x`、`104.18.x`、`104.21.x`、`104.24.x`、`172.64.x`、`172.67.x`、`162.159.x`、`188.114.x`、`198.41.x`）轮询分配给 12 个热门国家节点。
+- 你也可以在控制台 **「🇨🇳 大陆可用与真连接」** 点击：
+  - **「✨ 填入 10 个默认优选 IP」**：把这 10 个默认地址填入输入框，方便微调或删减。
+  - **「🔗 设为直连原域名 (direct)」**：如果你部署在 **Docker / VPS（未套 Cloudflare CDN）**，点击该按钮可把所有节点入口直接指向你的服务器域名。
 
-### 2. 完美抗主动探测部署建议（推荐生产开启）
-建议在生产环境配置以下抗侦测变量：
-- `ADMIN_PATH=/console-你的随机串`：隐藏登录页与管理面板（访问根路径 `/` 将返回伪装网站，探测不到登录表单）。
-- `HIDE_SUB=true`：隐藏根路径 `/sub/...`，仅允许通过 `${ADMIN_PATH}/sub/<UUID>` 拉取订阅。
-- `WS_PATH=/api/v1/stream-随机串`：限制仅匹配该 WebSocket 路径的握手进入 VLESS 核心，其余 WS 请求统一返回伪装响应。
-- `FAKE_WEBSITE=https://你的目标合规网站`（或使用默认内置 `CAMOUFLAGE_MODE=blog` / `docs` / `nginx`）：对所有未授权访问、错误/无效 UUID、扫描器 UA（Nuclei/Shodan/Censys/sqlmap 等）及敏感路径探针（`/.env`、`/.git`、`/wp-login.php`）返回伪装站或 Nginx 404，并自动剥离敏感头、重写上游 `Location` 重定向。
+### 2. Shadowsocks 节点（已替换原 SOCKS 节点）
+- 原先的本地桥接 SOCKS 页面已全面升级为 **原生 Shadowsocks (`aes-128-gcm` + `v2ray-plugin` WebSocket + TLS 1.3)**。
+- 服务器会在同一端口自动识别 **VLESS**、**Trojan** 与 **Shadowsocks AEAD**，复用完全相同的多级故障转移、`PROXYIP` CDN 穿透、NAT64 与国家落地出口引擎。
+- 默认 Shadowsocks 连接密码与 `TROJAN_PASSWORD` / `UUID` 保持一致；如需独立密码，可配置环境变量 `SS_PASSWORD`。
+- 支持导出标准 SIP002 `ss://` 链接、订阅 `?type=ss` / `?type=all`、**Clash Meta (Mihomo)** YAML 与 **sing-box** 完整配置（含本地 `127.0.0.1:2080` HTTP 与 `127.0.0.1:1080` SOCKS5 入口）。
 
 ---
 
-## 七、完整环境变量参考
+## 五、详细易懂教程：什么是 `PROXYIP`？如何获取并解决 CDN 穿透？
+
+### 1. 为什么经常“节点有延迟、gstatic 通，但 ChatGPT / CF 网站无真连接”？
+- Cloudflare Workers / Pages 出站直连其他套了 Cloudflare CDN 的网站（例如 `cp.cloudflare.com`、ChatGPT、Discord 部分接口等）时，会因回环防滥用策略被拦截并直接断开。
+- `PROXYIP` 的作用就是当直连被 CF 拦下时，让 Worker 自动改道把加密流量经由一台“能正常访问 Cloudflare 的外部中转机（通常是开启 443/80 端口反代的独立服务器或社区公开节点）”转接出去，从而彻底打通真连接。
+
+### 2. 面板开箱即用：10 个内置可选 `PROXYIP`
+- 如果你没有提前配置 `PROXYIP` 环境变量，程序已默认启用社区双主线（`proxyip.cmliussss.net,proxyip.fxxk.dedyn.io`）。
+- 在控制台 **「🇨🇳 大陆可用与真连接」** 页中，面板直接内置了 **10 个常见可用的 `PROXYIP`**（涵盖综合主线、美/新/日/港/韩专线以及阿里云/甲骨文/DO 专线）：
+  1. 勾选你想使用的 1~3 个（建议选最稳定且不超时的一两个，逗号自动拼接实现故障转移）；
+  2. 点击 **「⚡ 一键批量实测内置 10 个 PROXYIP」** 查看每个节点是否返回 **`HTTP 204 通过`** 及延迟毫秒数；
+  3. 点击 **「✅ 应用选中到 PROXYIP」** → **「💾 保存大陆设置」** 即可立即生效。
+
+### 3. 如何自己获取或自建专属 `PROXYIP`？（三种最易懂方法）
+
+1. **方法 A：使用社区免费域名 / 搜索引擎（最快，零成本）**
+   - 直接选用面板内置的 10 个 `proxyip.*.fxxk.dedyn.io` / `proxyip.cmliussss.net`，或使用 **FOFA / Quake / Hunter** 搜索公开开启 443 TLS 端口且归属常见海外机房（Oracle / AWS / DigitalOcean / Linode / Vultr / 阿里云国际等、非 Cloudflare ASN 13335）的服务器 IP（格式 `ip:443` 或仅写 `ip`）。
+   - 拿到候选 IP 后，**务必粘贴到面板「🧪 验证该 PROXYIP」输入框点击测试**，只要提示 `PROXYIP 验证通过 (HTTP 204)` 就说明它能真正穿透 Cloudflare CDN，可以放心使用。
+   - *小提示：输入域名或 IP 时可省略 `:443`，内核会在测试 HTTP (`:80`) 和访问 HTTPS (`:443`) 时自动匹配对应端口。*
+
+2. **方法 B：用自己的海外小鸡 1 分钟自建独享 `PROXYIP`（最稳、不会被别人挤爆）**
+   - 只要你有一台非 Cloudflare 的海外 VPS（甚至 1 核 512M 即可），用 Nginx `stream` 模块或 Caddy/Haproxy 把 443/80 端口 TCP 透传到目标（SNI 反代 / 泛反代）即可：
+     ```nginx
+     stream {
+         resolver 1.1.1.1 valid=60s;
+         server {
+             listen 443;
+             ssl_preread on;
+             proxy_pass $ssl_preread_server_name:443;
+         }
+     }
+     ```
+   - 部署后在面板 `PROXYIP` 填入 `你的VPS_IP:443`（不加端口则同时适配 80/443），独享不掉线且抗风控最好。
+
+3. **方法 C：零配置自动开启 `NAT64=true` 兜底**
+   - 当公开 `PROXYIP` 偶尔全挂时，在面板或环境变量设置 `NAT64=true`（支持默认前缀 `2602:fc59:b0:64::`）。Worker 会把目标网站 IPv4 自动转换成 NAT64 IPv6 网关地址直接出站，往往也能绕过 CF 同网段拦截。
+
+---
+
+## 六、VLESS / Trojan / Shadowsocks 节点如何更换国家落地 IP？
+
+所有节点默认通过部署节点直接出站；当你需要让某个 VLESS 节点固定显示为 **美国 / 日本 / 新加坡 / 香港 / 英国 / 埃及** 等国家住宅或纯净 IP（解决 TikTok、GPT、流媒体或银行风控检测）时，按以下任意一种方式即可完成切换：
+
+1. **方式 1：直接在代理客户端切换对应国家节点（最简单）**
+   - 订阅链接 `/sub/<UUID>` 默认输出 **12 个国家/地区** 的节点，每个节点的 WebSocket `path` 中都已经自带 `?region=US`、`?region=JP`、`?region=EG` 等参数。
+   - 在 v2rayN / Shadowrocket / Clash Meta / Nekobox 里**切换到对应国家名称的节点**，服务端就会自动读取该国绑定的落地出口；若需要临时只拉某个国家的订阅，还可以使用 `/sub/<UUID>?region=JP,SG`。
+
+2. **方式 2：在控制台为各国绑定独立“落地 IP”（推荐永久方案）**
+   - 登录网页面板 → 进入 **「🌍 落地 IP 与防检测」** 页签；
+   - 找到目标国家卡片（如 `🇺🇸 美国`、`🇯🇵 日本`、`🇸🇬 新加坡`、`🇭🇰 香港`、`🇬🇧 英国`、`🇪🇬 埃及` 等），在输入框填入你购买或自建的干净落地代理：
+     - 标准格式：`socks5://用户名:密码@落地IP:端口` 或 `http://用户名:密码@落地IP:端口`
+     - 纯反代格式：`落地PROXYIP:端口` 或 `nat64:true`
+     - 可填多个实现备选（逗号分隔）：`socks5://user:pass@1.2.3.4:1080, 5.6.7.8:443`
+   - 点击 **「保存所有落地配置」**（如已绑定 KV 或使用 Docker `/data` 卷，配置将永久保存；**无需重新生成或再次导入订阅链接，已有订阅里的对应国家节点会自动切换新落地 IP**）。
+   - 如希望绝对锁死国家（防止某国落地故障时回退到 Cloudflare 默认 IP 导致暴露地区），请将环境变量 `STRICT_REGION=true` 与 `LANDING_FIRST=true` 打开。
+
+3. **方式 3：通过环境变量永久指定（无 KV 时推荐）**
+   - 在 Cloudflare / Docker / Render / Railway 环境变量里直接添加：
+     - `EXIT_US`、`EXIT_JP`、`EXIT_SG`、`EXIT_HK`、`EXIT_GB`、`EXIT_EG`、`EXIT_DE`、`EXIT_KR`、`EXIT_TW`、`EXIT_NL`、`EXIT_CA`、`EXIT_AU`
+     - 或使用统一的 `EXIT_PROXIES`（支持 JSON 或换行 `US=socks5://...`）。
+
+4. **方式 4：手动临时修改单条节点链接里的 `?region=` 参数**
+   - 如果你当前只复制了一条 VLESS 链接到客户端，想快速换另一个已经配置好落地 IP 的国家，只需编辑该节点传输设置里的 **WebSocket 路径 (path)**，把其中的 `region=US` 改为 `region=JP` 或 `region=EG`（加 `&strict=1` 可强制锁区）并重连即可。
+
+5. **核验落地 IP 是否切换成功**：
+   - 在控制台 **「🌍 落地 IP 与防检测」** 点击各国卡片上的 **「检测出口 IP」**（或顶部「🔍 一键检测核心 6 国出口 IP」），面板会真实走该国出站链路测出当前出口 IP、国家、ASN 与是否为机房 IP。
+
+---
+
+## 七、是否需要配置自定义域名？（中国大陆重点提示）
+
+- **海外直连环境**：可选。
+- **中国大陆使用**：**强烈建议（几乎必须）配置自定义域名**。
+  - 原因：Cloudflare 分配的 `*.workers.dev`、`*.pages.dev` 在中国大陆普遍存在 DNS 污染与 TLS SNI 阻断，会直接表现为 `-1ms` 或无真连接。
+  - 配置方法：将托管在 Cloudflare 的个人域名绑定到 Worker/Pages（或指向你的 Docker 服务器），在环境变量或控制台「🇨🇳 大陆可用与真连接」填写 `DOMAIN=你的域名`，再配合默认的 **10 个优选 IP**、**10 个内置 `PROXYIP`** 与 **TLS Fragment 分片 (`10-20,10-20,tlshello`)**，即可稳定真连接。
+
+---
+
+## 八、完整环境变量参考
 
 | 变量名 | 是否必填 | 默认值 | 用途说明 |
 |---|---|---|---|
 | **`UUID`** | **必填 (Secret)** | 无 | VLESS 鉴权 & 订阅路径验证（标准 UUIDv4），缺失返回 503 |
 | **`PASSWORD`** | **必填 (Secret)** | 无 | 管理面板登录密码（首次登录必配），缺失返回 503 |
-| `KV` (Binding) | 选填 (推荐) | 无 | KV 命名空间绑定（变量名必须为 `KV`），用于在线改密、保存各国落地 IP 与大陆连接设置 |
-| `DOMAIN` | 选填 (大陆必设) | 当前域名 | VLESS TLS SNI 与 Host（强烈建议填已绑定的自有域名） |
-| `PREFERRED_IPS` | 选填 | 空 | 经目标网络实测可用的优选接入入口，格式 `IP或域名:端口#备注`（逗号/换行分隔） |
-| `ENABLE_FRAGMENT` | 选填 | `false` | 设为 `true` 时生成的 VLESS TLS 链接自动附带 `fragment=10-20,10-20,tlshello`（抗 SNI 干扰） |
+| `KV` (Binding / `KV_FILE`) | 选填 (推荐) | 无 / Docker `/data/kv.json` | 持久化保存修改密码、大陆设置与各国落地 IP |
+| `DOMAIN` | 选填 (大陆必设) | 当前请求域名 | TLS SNI 与 WS Host（强烈建议填已绑定的自有域名） |
+| `PREFERRED_IPS` | 选填 | 内置 10 个 CF 优选 IP | 优选接入入口，格式 `IP:端口#备注`（逗号/换行分隔）；填 `direct` 时直连原域名 |
+| `PROXYIP` | 选填 | 内置社区双主线 | 全局兜底 ProxyIP（支持多节点逗号分隔、`ip:port`、`[ipv6]:port`；填 `none` 禁用） |
+| `TROJAN_PASSWORD` | 选填 | 同 `UUID` | Trojan over WS+TLS 专用连接密码 |
+| `SS_PASSWORD` | 选填 | 同 `TROJAN_PASSWORD` / `UUID` | Shadowsocks (`aes-128-gcm` + `v2ray-plugin`) 连接密码 |
+| `ENABLE_FRAGMENT` | 选填 | `false` | 设为 `true` 时生成的 TLS 链接自动附带 `fragment=10-20,10-20,tlshello` |
 | `INCLUDE_NOTLS` | 选填 | `false` | 设为 `true` 时在订阅中额外附带 80 端口明文 WS 备用节点 |
 | `ADMIN_PATH` | 选填 (强烈建议) | 空 | 隐藏后台路径前缀（如 `/my-admin-9x2k`），启用后根路径完全伪装 |
 | `HIDE_SUB` | 选填 | `false` | 配合 `ADMIN_PATH` 使用，设为 `true` 后订阅入口隐藏到 `${ADMIN_PATH}/sub/<UUID>` |
 | `WS_PATH` | 选填 (建议) | `/?ed=2560` | 自定义 WebSocket 校验路径 |
 | `FAKE_WEBSITE` | 选填 | 空 | 对非代理/未授权请求执行透明反代的目标网站 URL |
 | `CAMOUFLAGE_MODE` | 选填 | `blog` | 未设置 `FAKE_WEBSITE` 时的本地伪装形态：`blog` / `docs` / `nginx` |
-| `PROXYIP` | 选填 | 空 | 全局兜底 ProxyIP（支持多节点逗号分隔、`ip:port`、`[ipv6]:port`） |
 | `SOCKS5` / `UPSTREAM_PROXY` | 选填 | 空 | 全局上游 SOCKS5 或 HTTP CONNECT 代理 |
 | `SOCKS5_RELAY` | 选填 | `false` | 设为 `true` 时全局流量优先走上游代理 |
-| `LANDING_FIRST` | 选填 | `false` | 设为 `true` 时优先走落地代理再尝试直连 |
+| `LANDING_FIRST` | 选填 | `false` | 设为 `true` 时优先走国家落地代理再尝试直连 |
 | `STRICT_REGION` | 选填 | `false` | 设为 `true` 时严格锁区，禁止跨国回退 |
 | `NAT64` | 选填 | 空 | 设为 `true` 启用默认 NAT64 IPv6 兜底或填自定义前缀 |
 | `DOH_URL` | 选填 | Cloudflare/Google DoH | 自定义 UDP DNS 解析用 DoH 地址 |
 | `EXIT_US` / `EXIT_JP` / `EXIT_SG` / `EXIT_HK` / `EXIT_GB` / `EXIT_EG` 等 | 选填 | 空 | 按国家指定独立落地出口（支持 `socks5://`、`http://`、`ip:port`、`nat64:`） |
 | `EXIT_PROXIES` | 选填 | 空 | 统一配置多国落地出口（JSON 或 `CC=值` 多行格式） |
-| `ALLOW_REMOTE_SOCKS_SUB` | 选填 | `false` | 是否允许 `/sub/<UUID>?type=socks&remote=1` 附带远端 SOCKS5 落地出口 |
+| `PORT` / `HOST` / `DATA_DIR` / `DEPLOY_PLATFORM` | 选填 (Docker/Node) | `8787` / `0.0.0.0` / `/data` | Node.js / Docker / Render / Railway 运行参数 |
 
 ---
 
-## 八、常用运维命令与故障排查
+## 九、常用运维命令
 
 ```bash
 npm ci                     # 安装依赖
-npm run dev                # 本地开发服务器 (0.0.0.0:3000)
-npm run build              # 构建 _worker.js 与 dist/worker.js
+npm run dev                # 本地开发预览 (0.0.0.0:3000)
+npm start                  # 启动独立 Node.js 服务 (server.mjs，Docker/VPS 使用)
+npm run build              # 构建 Cloudflare _worker.js 与 dist/worker.js
 npm run package:pages      # 打包 Cloudflare Pages ZIP (beijihu-pages.zip)
 npm test                   # 运行全部单元测试
 npm run lint               # ESLint 检查
 npm run deploy             # 发布到 Cloudflare Workers
-npx wrangler tail          # 查看线上实时运行日志
 ```
-
-- **打开网站提示 `503 配置错误`**：检查是否已在 Worker 当前生产版本的 **Variables and Secrets** 中设置了标准 36 位 `UUID` 和 `PASSWORD`（注意变量名全大写），设置后需重新发布生效。
-- **在线保存各国落地 IP 后重启消失**：说明尚未绑定 KV（或 D1）；请按第二节步骤绑定变量名为 `KV` 的 KV Namespace 后重新部署。
-- **登录页面点击“本机测试”或客户端超时**：先用控制台「⚡ 从本机测试隧道」确认浏览器到 Worker 的 WebSocket 链路是否可达；若 WebSocket 通但目标网站不通，检查落地 SOCKS5/`PROXYIP` 是否有效，或在「🌍 落地 IP 与防检测」点击「检测出口 IP」排查。

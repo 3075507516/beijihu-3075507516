@@ -1,19 +1,24 @@
 services:
-  # 北极狐代理后端 (Node/workerd 核心，支持 WebSocket 与出站 TCP)
+  # 北极狐代理后端 (轻量 Node.js 核心，原生支持 VLESS/Trojan/Shadowsocks + WS + /data 持久化)
   beijihu:
     build: .
     container_name: beijihu
     restart: unless-stopped
+    volumes:
+      - beijihu_data:/data
     environment:
       # 必填核心变量
-      UUID: "86c50e3a-5b87-49dd-bd20-03c7f2735e40"
-      PASSWORD: "change-this-password"
+      UUID: "${UUID:-86c50e3a-5b87-49dd-bd20-03c7f2735e40}"
+      PASSWORD: "${PASSWORD:-change-this-password}"
       # 绑定域名（解析到此 VPS 机器的实际域名）
-      DOMAIN: "vpn.example.com"
+      DOMAIN: "${DOMAIN:-vpn.example.com}"
+      # 若直连本容器而非套 Cloudflare CDN，可设为 direct（或留空用 10 个 CF 优选 IP）
+      # PREFERRED_IPS: "direct"
       # 抗主动探测伪装站点（可选）
       # FAKE_WEBSITE: "https://example.com"
       # ADMIN_PATH: "/mysecret"
       # WS_PATH: "/custom-ws"
+      DATA_DIR: "/data"
       PORT: "8787"
     networks:
       - vpn-net
@@ -39,5 +44,6 @@ networks:
   vpn-net:
 
 volumes:
+  beijihu_data:
   caddy_data:
   caddy_config:

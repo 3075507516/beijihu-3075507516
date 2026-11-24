@@ -1,14 +1,17 @@
 services:
   - type: web
     name: beijihu-cf-vpn
-    env: docker
-    dockerfilePath: Dockerfile
+    env: node
     plan: free
     region: oregon
+    buildCommand: npm install --omit=dev
+    startCommand: node server.mjs
     envVars:
       - key: UUID
         generateValue: true
       - key: PASSWORD
         sync: false
+      - key: DEPLOY_PLATFORM
+        value: render
       - key: PORT
         value: 8787

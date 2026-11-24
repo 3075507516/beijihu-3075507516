@@ -1,7 +1,7 @@
 {
   "name": "baijihu-cf-vpn",
   "version": "1.0.0",
-  "description": "北极狐 · Cloudflare Workers VLESS over WebSocket 面板",
+  "description": "北极狐 · Cloudflare Workers/Pages · Docker · Vercel 多协议代理与节点面板",
   "type": "module",
   "main": "src/index.js",
   "scripts": {
@@ -9,7 +9,7 @@
     "package:pages": "node scripts/package-pages.mjs",
     "dev": "node scripts/dev.mjs",
     "deploy": "wrangler deploy",
-    "start": "node scripts/dev.mjs",
+    "start": "node server.mjs",
     "lint": "eslint .",
     "format": "prettier --write .",
     "test": "node --test tests/*.test.js"
@@ -18,8 +18,11 @@
     "cloudflare",
     "workers",
     "pages",
+    "docker",
+    "vercel",
     "vless",
-    "vpn",
+    "trojan",
+    "shadowsocks",
     "proxy"
   ],
   "license": "MIT",

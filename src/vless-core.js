@@ -206,13 +206,97 @@ export function ipv4ToNat64(ipv4, prefix = DEFAULT_NAT64_PREFIX) {
   return `${base}${high}:${low}`;
 }
 
+const SHA224_K = new Uint32Array([
+  0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+  0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+  0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+  0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+  0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+  0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+  0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+  0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+]);
+
+export function sha224Hex(input) {
+  const bytes = new TextEncoder().encode(String(input ?? ''));
+  const bitLen = bytes.length * 8;
+  const paddedLen = Math.ceil((bytes.length + 9) / 64) * 64;
+  const padded = new Uint8Array(paddedLen);
+  padded.set(bytes, 0);
+  padded[bytes.length] = 0x80;
+  const view = new DataView(padded.buffer);
+  view.setUint32(paddedLen - 8, Math.floor(bitLen / 0x100000000), false);
+  view.setUint32(paddedLen - 4, bitLen >>> 0, false);
+
+  const H = new Uint32Array([
+    0xc1059ed8, 0x367cd507, 0x3070dd17, 0xf70e5939,
+    0xffc00b31, 0x68581511, 0x64f98fa7, 0xbefa4fa4,
+  ]);
+  const W = new Uint32Array(64);
+  const rotr = (x, n) => (x >>> n) | (x << (32 - n));
+
+  for (let offset = 0; offset < paddedLen; offset += 64) {
+    for (let i = 0; i < 16; i++) {
+      W[i] = view.getUint32(offset + i * 4, false);
+    }
+    for (let i = 16; i < 64; i++) {
+      const s0 = rotr(W[i - 15], 7) ^ rotr(W[i - 15], 18) ^ (W[i - 15] >>> 3);
+      const s1 = rotr(W[i - 2], 17) ^ rotr(W[i - 2], 19) ^ (W[i - 2] >>> 10);
+      W[i] = (W[i - 16] + s0 + W[i - 7] + s1) >>> 0;
+    }
+
+    let [a, b, c, d, e, f, g, h] = H;
+    for (let i = 0; i < 64; i++) {
+      const S1 = rotr(e, 6) ^ rotr(e, 11) ^ rotr(e, 25);
+      const ch = (e & f) ^ (~e & g);
+      const temp1 = (h + S1 + ch + SHA224_K[i] + W[i]) >>> 0;
+      const S0 = rotr(a, 2) ^ rotr(a, 13) ^ rotr(a, 22);
+      const maj = (a & b) ^ (a & c) ^ (b & c);
+      const temp2 = (S0 + maj) >>> 0;
+
+      h = g;
+      g = f;
+      f = e;
+      e = (d + temp1) >>> 0;
+      d = c;
+      c = b;
+      b = a;
+      a = (temp1 + temp2) >>> 0;
+    }
+
+    H[0] = (H[0] + a) >>> 0;
+    H[1] = (H[1] + b) >>> 0;
+    H[2] = (H[2] + c) >>> 0;
+    H[3] = (H[3] + d) >>> 0;
+    H[4] = (H[4] + e) >>> 0;
+    H[5] = (H[5] + f) >>> 0;
+    H[6] = (H[6] + g) >>> 0;
+    H[7] = (H[7] + h) >>> 0;
+  }
+
+  let hex = '';
+  for (let i = 0; i < 7; i++) {
+    hex += H[i].toString(16).padStart(8, '0');
+  }
+  return hex;
+}
+
+function constantTimeStringEqual(a, b) {
+  if (typeof a !== 'string' || typeof b !== 'string' || a.length !== b.length) return false;
+  let diff = 0;
+  for (let i = 0; i < a.length; i++) {
+    diff |= a.charCodeAt(i) ^ b.charCodeAt(i);
+  }
+  return diff === 0;
+}
+
 /**
  * Parse and validate VLESS protocol header from an ArrayBuffer or Uint8Array.
  */
 export function processVlessHeader(input, expectedUUID) {
   const bytes = toUint8Array(input);
   if (bytes.byteLength < 24) {
-    return { hasError: true, message: 'VLESS buffer too short' };
+    return { hasError: true, needMore: true, message: 'VLESS buffer too short' };
   }
 
   const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
@@ -227,7 +311,7 @@ export function processVlessHeader(input, expectedUUID) {
   let cursor = 18 + addonsLen;
 
   if (bytes.byteLength < cursor + 4) {
-    return { hasError: true, message: 'Incomplete VLESS header' };
+    return { hasError: true, needMore: true, message: 'Incomplete VLESS header' };
   }
 
   const command = view.getUint8(cursor);
@@ -246,18 +330,18 @@ export function processVlessHeader(input, expectedUUID) {
 
   let remoteAddress = '';
   if (addressType === 1) {
-    if (bytes.byteLength < cursor + 4) return { hasError: true, message: 'Malformed IPv4' };
+    if (bytes.byteLength < cursor + 4) return { hasError: true, needMore: true, message: 'Malformed IPv4' };
     remoteAddress = Array.from(bytes.subarray(cursor, cursor + 4)).join('.');
     cursor += 4;
   } else if (addressType === 2) {
-    if (bytes.byteLength < cursor + 1) return { hasError: true, message: 'Malformed domain' };
+    if (bytes.byteLength < cursor + 1) return { hasError: true, needMore: true, message: 'Malformed domain' };
     const domainLen = view.getUint8(cursor);
     cursor += 1;
-    if (bytes.byteLength < cursor + domainLen) return { hasError: true, message: 'Domain truncated' };
+    if (bytes.byteLength < cursor + domainLen) return { hasError: true, needMore: true, message: 'Domain truncated' };
     remoteAddress = new TextDecoder().decode(bytes.subarray(cursor, cursor + domainLen));
     cursor += domainLen;
   } else if (addressType === 3) {
-    if (bytes.byteLength < cursor + 16) return { hasError: true, message: 'Malformed IPv6' };
+    if (bytes.byteLength < cursor + 16) return { hasError: true, needMore: true, message: 'Malformed IPv6' };
     const parts = [];
     for (let i = 0; i < 8; i++) {
       parts.push(view.getUint16(cursor + i * 2).toString(16));
@@ -270,12 +354,511 @@ export function processVlessHeader(input, expectedUUID) {
 
   return {
     hasError: false,
+    protocol: 'vless',
     version,
     isUDP,
     remoteAddress,
     remotePort,
     payloadIndex: cursor,
   };
+}
+
+/**
+ * Parse and validate Trojan protocol header from an ArrayBuffer or Uint8Array.
+ * Format: [56-byte lowercase hex SHA-224][CRLF][CMD(1)][ATYP(1)][ADDR][PORT(2)][CRLF][Payload...]
+ */
+export function processTrojanHeader(input, expectedHashes = []) {
+  const bytes = toUint8Array(input);
+  if (bytes.byteLength < 58) {
+    return { hasError: true, needMore: true, message: 'Trojan buffer too short' };
+  }
+
+  const hashStr = new TextDecoder().decode(bytes.subarray(0, 56));
+  if (!/^[0-9a-f]{56}$/i.test(hashStr)) {
+    return { hasError: true, message: 'Invalid Trojan hash format' };
+  }
+  if (bytes[56] !== 0x0d || bytes[57] !== 0x0a) {
+    return { hasError: true, message: 'Missing CRLF after Trojan hash' };
+  }
+
+  const normalizedHash = hashStr.toLowerCase();
+  const candidates = Array.isArray(expectedHashes) ? expectedHashes : [expectedHashes];
+  if (candidates.length && !candidates.some((h) => constantTimeStringEqual(normalizedHash, String(h || '').toLowerCase()))) {
+    return { hasError: true, message: 'Invalid Trojan password hash' };
+  }
+
+  if (bytes.byteLength < 62) {
+    return { hasError: true, needMore: true, message: 'Incomplete Trojan request' };
+  }
+
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  let cursor = 58;
+  const command = view.getUint8(cursor++);
+  if (command !== 1 && command !== 3) {
+    return { hasError: true, message: `Unsupported Trojan command: ${command}` };
+  }
+  const isUDP = command === 3;
+
+  const atyp = view.getUint8(cursor++);
+  let remoteAddress = '';
+  if (atyp === 1) {
+    if (bytes.byteLength < cursor + 4) return { hasError: true, needMore: true, message: 'Trojan IPv4 truncated' };
+    remoteAddress = Array.from(bytes.subarray(cursor, cursor + 4)).join('.');
+    cursor += 4;
+  } else if (atyp === 3) {
+    if (bytes.byteLength < cursor + 1) return { hasError: true, needMore: true, message: 'Trojan domain len missing' };
+    const domainLen = view.getUint8(cursor++);
+    if (bytes.byteLength < cursor + domainLen) return { hasError: true, needMore: true, message: 'Trojan domain truncated' };
+    remoteAddress = new TextDecoder().decode(bytes.subarray(cursor, cursor + domainLen));
+    cursor += domainLen;
+  } else if (atyp === 4) {
+    if (bytes.byteLength < cursor + 16) return { hasError: true, needMore: true, message: 'Trojan IPv6 truncated' };
+    const parts = [];
+    for (let i = 0; i < 8; i++) {
+      parts.push(view.getUint16(cursor + i * 2).toString(16));
+    }
+    remoteAddress = parts.join(':');
+    cursor += 16;
+  } else {
+    return { hasError: true, message: `Invalid Trojan address type: ${atyp}` };
+  }
+
+  if (bytes.byteLength < cursor + 4) {
+    return { hasError: true, needMore: true, message: 'Trojan port/CRLF truncated' };
+  }
+
+  const remotePort = view.getUint16(cursor);
+  cursor += 2;
+  if (bytes[cursor] !== 0x0d || bytes[cursor + 1] !== 0x0a) {
+    return { hasError: true, message: 'Missing trailing CRLF in Trojan header' };
+  }
+  cursor += 2;
+
+  return {
+    hasError: false,
+    protocol: 'trojan',
+    version: new Uint8Array([0]),
+    isUDP,
+    remoteAddress,
+    remotePort,
+    payloadIndex: cursor,
+  };
+}
+
+/**
+ * Auto-detect VLESS (first byte 0x00) vs Trojan (56 hex SHA-224 chars + CRLF) on WebSocket ingress.
+ */
+export function detectAndProcessProxyHeader(input, { expectedUUID = '', expectedTrojanHashes = [] } = {}) {
+  const bytes = toUint8Array(input);
+  if (!bytes.byteLength) {
+    return { hasError: true, needMore: true, message: 'Empty proxy packet' };
+  }
+  if (bytes[0] === 0x00) {
+    return processVlessHeader(bytes, expectedUUID);
+  }
+  if (expectedTrojanHashes && expectedTrojanHashes.length) {
+    const first = bytes[0];
+    const looksHex = (first >= 0x30 && first <= 0x39) || (first >= 0x61 && first <= 0x66) || (first >= 0x41 && first <= 0x46);
+    if (looksHex) {
+      return processTrojanHeader(bytes, expectedTrojanHashes);
+    }
+  }
+  return { hasError: true, message: 'Unrecognized proxy protocol header' };
+}
+
+const MD5_S = new Uint8Array([
+  7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22,
+  5, 9, 14, 20, 5, 9, 14, 20, 5, 9, 14, 20, 5, 9, 14, 20,
+  4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23,
+  6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21,
+]);
+const MD5_K = new Uint32Array(64);
+for (let i = 0; i < 64; i++) {
+  MD5_K[i] = Math.floor(Math.abs(Math.sin(i + 1)) * 0x100000000) >>> 0;
+}
+
+export function md5Bytes(input) {
+  const bytes = toUint8Array(input);
+  const bitLen = bytes.length * 8;
+  const paddedLen = Math.ceil((bytes.length + 9) / 64) * 64;
+  const padded = new Uint8Array(paddedLen);
+  padded.set(bytes, 0);
+  padded[bytes.length] = 0x80;
+  const view = new DataView(padded.buffer);
+  view.setUint32(paddedLen - 8, bitLen >>> 0, true);
+  view.setUint32(paddedLen - 4, Math.floor(bitLen / 0x100000000), true);
+
+  let a0 = 0x67452301;
+  let b0 = 0xefcdab89;
+  let c0 = 0x98badcfe;
+  let d0 = 0x10325476;
+  const M = new Uint32Array(16);
+
+  for (let offset = 0; offset < paddedLen; offset += 64) {
+    for (let i = 0; i < 16; i++) {
+      M[i] = view.getUint32(offset + i * 4, true);
+    }
+    let A = a0;
+    let B = b0;
+    let C = c0;
+    let D = d0;
+    for (let i = 0; i < 64; i++) {
+      let F;
+      let g;
+      if (i < 16) {
+        F = (B & C) | (~B & D);
+        g = i;
+      } else if (i < 32) {
+        F = (D & B) | (~D & C);
+        g = (5 * i + 1) % 16;
+      } else if (i < 48) {
+        F = B ^ C ^ D;
+        g = (3 * i + 5) % 16;
+      } else {
+        F = C ^ (B | ~D);
+        g = (7 * i) % 16;
+      }
+      F = (F + A + MD5_K[i] + M[g]) >>> 0;
+      A = D;
+      D = C;
+      C = B;
+      const rot = MD5_S[i];
+      B = (B + ((F << rot) | (F >>> (32 - rot)))) >>> 0;
+    }
+    a0 = (a0 + A) >>> 0;
+    b0 = (b0 + B) >>> 0;
+    c0 = (c0 + C) >>> 0;
+    d0 = (d0 + D) >>> 0;
+  }
+
+  const out = new Uint8Array(16);
+  const outView = new DataView(out.buffer);
+  outView.setUint32(0, a0, true);
+  outView.setUint32(4, b0, true);
+  outView.setUint32(8, c0, true);
+  outView.setUint32(12, d0, true);
+  return out;
+}
+
+export function evpBytesToKey(password, keyLen = 16) {
+  const passBytes = new TextEncoder().encode(String(password ?? ''));
+  const blocks = [];
+  let total = 0;
+  let prev = new Uint8Array(0);
+  while (total < keyLen) {
+    const merged = new Uint8Array(prev.length + passBytes.length);
+    merged.set(prev, 0);
+    merged.set(passBytes, prev.length);
+    prev = md5Bytes(merged);
+    blocks.push(prev);
+    total += prev.length;
+  }
+  const out = new Uint8Array(keyLen);
+  let off = 0;
+  for (const b of blocks) {
+    const take = Math.min(b.length, keyLen - off);
+    out.set(b.subarray(0, take), off);
+    off += take;
+  }
+  return out;
+}
+
+const SS_SUBKEY_INFO = new TextEncoder().encode('ss-subkey');
+
+function incrementNonceLE(nonce) {
+  for (let i = 0; i < nonce.length; i++) {
+    nonce[i] = (nonce[i] + 1) & 0xff;
+    if (nonce[i] !== 0) break;
+  }
+}
+
+async function deriveShadowsocksSubkey(masterKey, salt, keyLen, usage) {
+  const ikm = await crypto.subtle.importKey('raw', masterKey, 'HKDF', false, ['deriveKey']);
+  return crypto.subtle.deriveKey(
+    { name: 'HKDF', hash: 'SHA-1', salt, info: SS_SUBKEY_INFO },
+    ikm,
+    { name: 'AES-GCM', length: keyLen * 8 },
+    false,
+    [usage],
+  );
+}
+
+export function parseSocks5AddressHeader(input) {
+  const bytes = toUint8Array(input);
+  if (bytes.byteLength < 4) {
+    return { hasError: true, needMore: true, message: 'SOCKS5 address header too short' };
+  }
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  let cursor = 0;
+  const atyp = view.getUint8(cursor++);
+  let remoteAddress = '';
+  if (atyp === 1) {
+    if (bytes.byteLength < cursor + 4 + 2) return { hasError: true, needMore: true, message: 'SS IPv4 truncated' };
+    remoteAddress = Array.from(bytes.subarray(cursor, cursor + 4)).join('.');
+    cursor += 4;
+  } else if (atyp === 3) {
+    if (bytes.byteLength < cursor + 1) return { hasError: true, needMore: true, message: 'SS domain len missing' };
+    const dlen = view.getUint8(cursor++);
+    if (!dlen || bytes.byteLength < cursor + dlen + 2) {
+      return { hasError: true, needMore: true, message: 'SS domain truncated' };
+    }
+    remoteAddress = new TextDecoder().decode(bytes.subarray(cursor, cursor + dlen));
+    cursor += dlen;
+  } else if (atyp === 4) {
+    if (bytes.byteLength < cursor + 16 + 2) return { hasError: true, needMore: true, message: 'SS IPv6 truncated' };
+    const parts = [];
+    for (let i = 0; i < 8; i++) parts.push(view.getUint16(cursor + i * 2).toString(16));
+    remoteAddress = parts.join(':');
+    cursor += 16;
+  } else {
+    return { hasError: true, message: `Invalid Shadowsocks ATYP: ${atyp}` };
+  }
+  const remotePort = view.getUint16(cursor);
+  cursor += 2;
+  return { hasError: false, remoteAddress, remotePort, payloadIndex: cursor };
+}
+
+export class ShadowsocksAeadCodec {
+  constructor({ keyLen = 16, masterKey, decryptKey, rxNonce, rxBuffer = new Uint8Array(0) }) {
+    this.keyLen = keyLen;
+    this.masterKey = masterKey;
+    this.decryptKey = decryptKey;
+    this.rxNonce = rxNonce;
+    this.rxBuffer = rxBuffer;
+    this.encryptKey = null;
+    this.txNonce = new Uint8Array(12);
+    this.serverSaltSent = false;
+    this.txChain = Promise.resolve();
+    this.rxChain = Promise.resolve();
+  }
+
+  async decryptChunk(cipherBytes) {
+    const task = this.rxChain.then(async () => {
+      const incoming = toUint8Array(cipherBytes);
+      if (incoming.byteLength) {
+        const merged = new Uint8Array(this.rxBuffer.length + incoming.length);
+        merged.set(this.rxBuffer, 0);
+        merged.set(incoming, this.rxBuffer.length);
+        this.rxBuffer = merged;
+      }
+
+      const plains = [];
+      while (this.rxBuffer.length >= 18) {
+        const lenPlainBuf = await crypto.subtle.decrypt(
+          { name: 'AES-GCM', iv: this.rxNonce },
+          this.decryptKey,
+          this.rxBuffer.subarray(0, 18),
+        );
+        const lenBytes = new Uint8Array(lenPlainBuf);
+        const payloadLen = ((lenBytes[0] << 8) | lenBytes[1]) & 0x3fff;
+        if (payloadLen === 0 || (lenBytes[0] & 0xc0) !== 0) {
+          throw new Error('Invalid Shadowsocks AEAD chunk length');
+        }
+        if (this.rxBuffer.length < 18 + payloadLen + 16) {
+          break;
+        }
+        incrementNonceLE(this.rxNonce);
+        const payloadPlainBuf = await crypto.subtle.decrypt(
+          { name: 'AES-GCM', iv: this.rxNonce },
+          this.decryptKey,
+          this.rxBuffer.subarray(18, 18 + payloadLen + 16),
+        );
+        incrementNonceLE(this.rxNonce);
+        plains.push(new Uint8Array(payloadPlainBuf));
+        this.rxBuffer = this.rxBuffer.subarray(18 + payloadLen + 16);
+      }
+
+      if (!plains.length) return new Uint8Array(0);
+      const total = plains.reduce((s, b) => s + b.length, 0);
+      const out = new Uint8Array(total);
+      let off = 0;
+      for (const p of plains) {
+        out.set(p, off);
+        off += p.length;
+      }
+      return out;
+    });
+    this.rxChain = task.catch(() => {});
+    return task;
+  }
+
+  async encryptChunk(plainBytes) {
+    const task = this.txChain.then(async () => {
+      const data = toUint8Array(plainBytes);
+      if (!data.byteLength) return new Uint8Array(0);
+
+      const parts = [];
+      if (!this.serverSaltSent) {
+        this.serverSaltSent = true;
+        const salt = crypto.getRandomValues(new Uint8Array(this.keyLen));
+        this.encryptKey = await deriveShadowsocksSubkey(this.masterKey, salt, this.keyLen, 'encrypt');
+        parts.push(salt);
+      }
+
+      const maxSlice = 0x3fff;
+      for (let off = 0; off < data.byteLength; off += maxSlice) {
+        const slice = data.subarray(off, Math.min(off + maxSlice, data.byteLength));
+        const lenBuf = new Uint8Array([(slice.length >> 8) & 0xff, slice.length & 0xff]);
+        const encLen = new Uint8Array(
+          await crypto.subtle.encrypt({ name: 'AES-GCM', iv: this.txNonce }, this.encryptKey, lenBuf),
+        );
+        incrementNonceLE(this.txNonce);
+        const encPayload = new Uint8Array(
+          await crypto.subtle.encrypt({ name: 'AES-GCM', iv: this.txNonce }, this.encryptKey, slice),
+        );
+        incrementNonceLE(this.txNonce);
+        parts.push(encLen, encPayload);
+      }
+
+      const total = parts.reduce((s, p) => s + p.length, 0);
+      const out = new Uint8Array(total);
+      let cursor = 0;
+      for (const p of parts) {
+        out.set(p, cursor);
+        cursor += p.length;
+      }
+      return out;
+    });
+    this.txChain = task.catch(() => {});
+    return task;
+  }
+}
+
+export function buildShadowsocksKeySpecs(passwords = []) {
+  const specs = [];
+  const seen = new Set();
+  for (const pw of passwords) {
+    const str = String(pw || '');
+    if (!str || seen.has(str)) continue;
+    seen.add(str);
+    specs.push({ method: 'aes-128-gcm', keyLen: 16, masterKey: evpBytesToKey(str, 16) });
+    specs.push({ method: 'aes-256-gcm', keyLen: 32, masterKey: evpBytesToKey(str, 32) });
+  }
+  return specs;
+}
+
+export async function probeShadowsocksHeader(input, ssSpecs = []) {
+  const bytes = toUint8Array(input);
+  if (!ssSpecs || !ssSpecs.length) {
+    return { hasError: true, message: 'No Shadowsocks keys configured' };
+  }
+  const minKeyLen = Math.min(...ssSpecs.map((s) => s.keyLen));
+  if (bytes.byteLength < minKeyLen + 18 + 7 + 16) {
+    return { hasError: true, needMore: true, message: 'Shadowsocks buffer too short' };
+  }
+
+  for (const spec of ssSpecs) {
+    const { keyLen, masterKey, method } = spec;
+    if (bytes.byteLength < keyLen + 18) continue;
+    const salt = bytes.subarray(0, keyLen);
+    const rxNonce = new Uint8Array(12);
+    let decryptKey;
+    let lenBuf;
+    try {
+      decryptKey = await deriveShadowsocksSubkey(masterKey, salt, keyLen, 'decrypt');
+      lenBuf = new Uint8Array(
+        await crypto.subtle.decrypt({ name: 'AES-GCM', iv: rxNonce }, decryptKey, bytes.subarray(keyLen, keyLen + 18)),
+      );
+    } catch {
+      continue;
+    }
+
+    const payloadLen = ((lenBuf[0] << 8) | lenBuf[1]) & 0x3fff;
+    if (payloadLen === 0 || (lenBuf[0] & 0xc0) !== 0) {
+      return { hasError: true, message: 'Invalid Shadowsocks payload length' };
+    }
+    if (bytes.byteLength < keyLen + 18 + payloadLen + 16) {
+      return { hasError: true, needMore: true, message: 'Incomplete Shadowsocks first block' };
+    }
+
+    incrementNonceLE(rxNonce);
+    let firstPlain;
+    try {
+      firstPlain = new Uint8Array(
+        await crypto.subtle.decrypt(
+          { name: 'AES-GCM', iv: rxNonce },
+          decryptKey,
+          bytes.subarray(keyLen + 18, keyLen + 18 + payloadLen + 16),
+        ),
+      );
+    } catch {
+      return { hasError: true, message: 'Shadowsocks AEAD payload verification failed' };
+    }
+    incrementNonceLE(rxNonce);
+
+    const addrParsed = parseSocks5AddressHeader(firstPlain);
+    if (addrParsed.hasError) {
+      return { hasError: true, message: addrParsed.message };
+    }
+
+    const ssCodec = new ShadowsocksAeadCodec({
+      keyLen,
+      masterKey,
+      decryptKey,
+      rxNonce,
+      rxBuffer: bytes.subarray(keyLen + 18 + payloadLen + 16),
+    });
+    const extraPlain = await ssCodec.decryptChunk(new Uint8Array(0));
+    const headPayload = firstPlain.subarray(addrParsed.payloadIndex);
+    const initialPayload = new Uint8Array(headPayload.length + extraPlain.length);
+    initialPayload.set(headPayload, 0);
+    initialPayload.set(extraPlain, headPayload.length);
+
+    return {
+      hasError: false,
+      protocol: 'shadowsocks',
+      method,
+      version: new Uint8Array([0]),
+      isUDP: false,
+      remoteAddress: addrParsed.remoteAddress,
+      remotePort: addrParsed.remotePort,
+      initialPayload,
+      payloadIndex: bytes.byteLength,
+      ssCodec,
+    };
+  }
+
+  return { hasError: true, message: 'Unrecognized Shadowsocks header or password mismatch' };
+}
+
+export async function detectProxyProtocol(
+  input,
+  { expectedUUID = '', expectedTrojanHashes = [], ssSpecs = [] } = {},
+) {
+  const bytes = toUint8Array(input);
+  if (!bytes.byteLength) {
+    return { hasError: true, needMore: true, message: 'Empty proxy packet' };
+  }
+
+  if (bytes[0] === 0x00) {
+    const vlessRes = processVlessHeader(bytes, expectedUUID);
+    if (!vlessRes.hasError || vlessRes.needMore) return vlessRes;
+    if (ssSpecs.length && bytes.byteLength >= 57) {
+      const ssRes = await probeShadowsocksHeader(bytes, ssSpecs);
+      if (!ssRes.hasError || ssRes.needMore) return ssRes;
+    }
+    return vlessRes;
+  }
+
+  if (expectedTrojanHashes && expectedTrojanHashes.length) {
+    const first = bytes[0];
+    const looksHex = (first >= 0x30 && first <= 0x39) || (first >= 0x61 && first <= 0x66) || (first >= 0x41 && first <= 0x46);
+    if (looksHex) {
+      const trojanRes = processTrojanHeader(bytes, expectedTrojanHashes);
+      if (!trojanRes.hasError || trojanRes.needMore) return trojanRes;
+      if (ssSpecs.length && bytes.byteLength >= 57) {
+        const ssRes = await probeShadowsocksHeader(bytes, ssSpecs);
+        if (!ssRes.hasError || ssRes.needMore) return ssRes;
+      }
+      return trojanRes;
+    }
+  }
+
+  if (ssSpecs.length) {
+    return probeShadowsocksHeader(bytes, ssSpecs);
+  }
+
+  return { hasError: true, message: 'Unrecognized proxy protocol header' };
 }
 
 async function openSocketWithTimeout(connectFn, hostname, port, timeoutMs = DEFAULT_DIAL_TIMEOUT_MS) {
@@ -675,6 +1258,8 @@ export async function createResilientTcpBridge({
   targetPort,
   initialPayload,
   version,
+  sendResponseHeader = true,
+  encodeDownstream = null,
   proxyIP = '',
   upstreamProxy = '',
   socks5Relay = false,
@@ -703,7 +1288,7 @@ export async function createResilientTcpBridge({
 
   let activeSocket = null;
   let hasIncomingData = false;
-  let responseHeaderSent = false;
+  let responseHeaderSent = !sendResponseHeader;
   let closed = false;
   let candidateIndex = 0;
 
@@ -754,8 +1339,15 @@ export async function createResilientTcpBridge({
     throw new Error('Unknown dial candidate');
   }
 
-  function sendToWs(payload) {
+  async function sendToWs(payload) {
     if (server.readyState !== WS_READY_STATE_OPEN) return;
+    if (encodeDownstream) {
+      const encoded = await encodeDownstream(payload);
+      if (encoded && encoded.byteLength && server.readyState === WS_READY_STATE_OPEN) {
+        server.send(encoded);
+      }
+      return;
+    }
     if (!responseHeaderSent) {
       responseHeaderSent = true;
       const vlessHeader = new Uint8Array([version[0] || 0, 0]);
@@ -826,7 +1418,7 @@ export async function createResilientTcpBridge({
             hasIncomingData = true;
             replayChunks = [];
             replaySize = 0;
-            sendToWs(leftover);
+            await sendToWs(leftover);
           }
 
           const reader = socket.readable.getReader();
@@ -840,7 +1432,7 @@ export async function createResilientTcpBridge({
             replayChunks = [];
             replaySize = 0;
             if (server.readyState !== WS_READY_STATE_OPEN) break;
-            sendToWs(bytes);
+            await sendToWs(bytes);
           }
         } catch (err) {
           console.warn(`Remote stream error (${candidate.kind}):`, err?.message || err);
@@ -966,6 +1558,76 @@ export async function handleUdpDns(
     console.error('handleUdpDns error:', e);
   }
   return sentHeader;
+}
+
+/**
+ * Handle Trojan UDP packets (DNS port 53) over WebSocket via DoH.
+ * Trojan UDP frame format: [ATYP][ADDR][PORT(2)][LEN(2)][CRLF(2)][Payload]
+ */
+export async function handleTrojanUdpDns(server, rawChunk, dohUrls = DEFAULT_DOH_URLS) {
+  const bytes = toUint8Array(rawChunk);
+  try {
+    let index = 0;
+    while (index < bytes.byteLength) {
+      if (index + 2 > bytes.byteLength) break;
+      const addrStart = index;
+      const atyp = bytes[index++];
+      if (atyp === 1) {
+        index += 4;
+      } else if (atyp === 3) {
+        if (index >= bytes.byteLength) break;
+        const dlen = bytes[index++];
+        index += dlen;
+      } else if (atyp === 4) {
+        index += 16;
+      } else {
+        break;
+      }
+      const addrPortEnd = index + 2;
+      if (addrPortEnd + 4 > bytes.byteLength) break;
+      const headerSlice = bytes.subarray(addrStart, addrPortEnd);
+      const view = new DataView(bytes.buffer, bytes.byteOffset + addrPortEnd, 4);
+      const packetLen = view.getUint16(0);
+      index = addrPortEnd + 4; // skip Length(2) + CRLF(2)
+      if (index + packetLen > bytes.byteLength) break;
+
+      const dnsQuery = bytes.slice(index, index + packetLen);
+      index += packetLen;
+
+      let dnsAnswer = null;
+      for (const dohUrl of dohUrls) {
+        try {
+          const dohRes = await fetch(dohUrl, {
+            method: 'POST',
+            headers: { 'content-type': 'application/dns-message' },
+            body: dnsQuery,
+            signal: typeof AbortSignal !== 'undefined' && AbortSignal.timeout ? AbortSignal.timeout(4000) : undefined,
+          });
+          if (dohRes.ok) {
+            dnsAnswer = await dohRes.arrayBuffer();
+            break;
+          }
+        } catch {
+          // try next DoH
+        }
+      }
+      if (!dnsAnswer) continue;
+      const ansBytes = new Uint8Array(dnsAnswer);
+      const out = new Uint8Array(headerSlice.length + 4 + ansBytes.length);
+      out.set(headerSlice, 0);
+      out[headerSlice.length] = (ansBytes.length >> 8) & 0xff;
+      out[headerSlice.length + 1] = ansBytes.length & 0xff;
+      out[headerSlice.length + 2] = 0x0d;
+      out[headerSlice.length + 3] = 0x0a;
+      out.set(ansBytes, headerSlice.length + 4);
+
+      if (server.readyState === WS_READY_STATE_OPEN) {
+        server.send(out.buffer);
+      }
+    }
+  } catch (e) {
+    console.error('handleTrojanUdpDns error:', e);
+  }
 }
 
 /**
