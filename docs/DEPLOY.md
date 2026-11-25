@@ -242,19 +242,38 @@ Docker 版运行 `server.mjs`，直接由你的 VPS 网卡发起 TCP 出站，**
 
 ---
 
-## 六之三、WireGuard over HTTPS/TLS 1.3 + WebSocket（TCP 443）与 WARP 选区多国落地切换
+## 六之三、WireGuard 使用指南（含安卓文件导入）与 WireGuard vs. VLESS 性能对比
 
-原生 WireGuard 使用 UDP `2408` / `51820` 端口，特征明显且在受限网络或运营商高峰期极易被直接封锁或限速。
+原生 WireGuard 使用 UDP `2408` / `51820` 端口，特征明显且在受限网络或运营商高峰期极易被直接封锁或限速。面板在 **「🛡️ WireGuard / WARP 隧道」** 同时提供 **标准 `.conf` 文件下载**、**`.zip` 压缩包下载** 与 **新版 `sing-box` JSON 下载**，方便桌面和安卓手机用户零门槛导入。
 
-1. **WARP 选区多国落地 IP 切换（与 VLESS 同样简单）**：
-   - 进入控制台 **「🛡️ WireGuard / WARP 隧道」** 页签；
-   - 点击 **「⚡ 注册 / 生成 WARP 节点」** 申请 Cloudflare WARP 凭证（自动生成标准 `.conf`、扫码二维码与新版 `sing-box` JSON）；
-   - 在上方 **「🌍 WARP 节点落地国家/地区选择」** 下拉框或快捷国家标签中选择目标国家（支持 WARP 智能调度 + 12 国，可选勾选 **「严格锁区」**）；
-   - 已注册凭证后点击任意国家会直接秒切路径（`/region=CC?ed=2560`），自动复用 **「🌍 国家落地 IP 切换」** 绑定的各国出口，无需重复向 Cloudflare 注册。
-2. **HTTPS/TLS 1.3 + WebSocket (TCP 443) 隧道封装**：
-   - 保持开启 **「全部 WireGuard 流量走 HTTPS/TLS 1.3 + WebSocket (TCP 443) 隧道」**，导出的 `sing-box` 配置会自动附带 `VLESS + WS + TLS 1.3 (TCP 443 / alpn: http/1.1)` `detour`，把流量伪装成普通网页 HTTPS 访问。
-   - **隐藏源站 IP**：在 Docker / Node (`server.mjs`) 运行时内置 `nodeUdpConnect` 完整 UDP-over-WSS 中继，开启 Cloudflare CDN 橙云即可隐藏 VPS 本机源站 IP。
+### 1. WireGuard / WARP 两种客户端导入方式（安卓手机图文步骤）
 
+1. **方式 A：官方 WireGuard 客户端导入（`.conf` / `.zip` / 扫码）**
+   - 在控制台点击 **「⚡ 注册 / 生成 WARP 节点」** 后，可点击 **「⬇️ 下载 .conf 文件」** 或 **「📦 下载 .zip 压缩包」**。
+   - **安卓界面规范适配**：官方 WireGuard for Android 强制要求隧道配置文件名后缀前的名称不超过 15 个 ASCII 字符且不能包含中文/空格，因此导出的 `.conf` 与 `.zip` 内文件均已规范命名为 `bjh-warp.conf`（或带国家后缀 `bjh-warp-jp.conf`）。
+   - 打开安卓版官方 **WireGuard App** → 点击右下角 **`+`** → 选择 **「从文件或压缩包导入」** → 选中下载的 `.conf` 或 `.zip` 即可一键启用。
+   - *注意事项*：官方客户端直连 UDP 2408，不包含 WARP `reserved` 三字节识别码，也不走 WSS 443 隧道，适合海外直连或无 UDP 干扰的网络环境。
+
+2. **方式 B：安卓手机 `sing-box for Android (SFA)` 文件导入（推荐 · 抗封锁 + 多国落地）**
+   - 如需在大陆使用或切换多国落地，可先在 **「🌍 WARP 节点落地国家/地区选择」** 挑选目标国家（可复用 **「🌍 国家落地 IP 切换」** 绑定的出口，免重新注册），并保持勾选 **「全部 WireGuard 流量走 HTTPS/TLS 1.3 + WebSocket (TCP 443) 隧道」**。
+   - 点击 **「⬇️ 下载 sing-box 配置 (.json)」** 保存 `beijihu-warp-singbox[-xx].json` 到手机。
+   - 打开安卓端 **sing-box (SFA 1.11+)** → 切到 **Profiles** → 点击 **New → Type: Local → Import File** 选择刚下载的 `.json` 文件，回到 Dashboard 启动 VPN 即可。
+   - **内置适配特性**：配置已自动修正并补全 `tun` 入站（省略易冲突的 `interface_name`、`address` + `stack: mixed`、`auto_route: true`）、`sniff` + `hijack-dns` 规则、`wg-doh` 远程防泄露 DNS 与 WARP `reserved` 字节。
+   - **平台传输差异**：
+     - 在 **Docker / Node VPS (`server.mjs`)** 部署时内置完整 `nodeUdpConnect`，WireGuard UDP 流量会直接通过 TCP 443 `VLESS + WS + TLS 1.3` `detour` 封装穿透并隐藏源站 IP；
+     - 在 **Cloudflare Workers / Pages** 部署时，因边缘运行时禁止出站非 DNS UDP 套接字，导出的 `sing-box` 会自动省略会触发断连的 `wgEndpoint.detour`，改为顶层 **「切换控制」选择组**（在「原生 WARP」与「TCP 443 VLESS WSS 多国落地」之间切换，选中特定国家时默认走 TCP 443 WSS 隧道）。
+
+### 2. WireGuard vs. VLESS 性能与抗封锁详细对比
+
+| 对比维度 | WireGuard (原生 UDP / WARP) | VLESS + WebSocket + TLS 1.3 (含 Trojan / SS) |
+|---|---|---|
+| **协议加密与开销** | 内核态 UDP + ChaCha20-Poly1305，头部轻量，几乎零协议冗余 | TCP 443 + TLS 1.3 + WebSocket 帧封装，与普通浏览器访问完全同构 |
+| **峰值吞吐与 CPU 占用** | **极高**：千兆带宽跑满轻松，低功耗设备/路由器 CPU 占用最小 | **高**：百兆至数百兆日常及 4K/8K 视频无压力，TLS 握手与分帧开销略高于原生 WG |
+| **连接延迟与网络切换** | **极快**：无状态 0-RTT/1-RTT 握手，手机 Wi-Fi ↔ 4G/5G 漫游不断线 | 配合 `?ed=2560` Early Data 同样支持首包 0-RTT，跨网切换需重建 TLS 会话 |
+| **手机电池续航** | 空闲时完全静默或低频 Keepalive，**极省电** | 需维持 WebSocket 长连接与心跳，后台耗电略高于原生 WireGuard |
+| **抗 GFW / 运营商阻断** | **较弱**：固定 UDP 握手特征容易被 QoS 限速、丢包或直接封堵 | **极强**：流量全程走 Cloudflare CDN + 10 优选 IP，伪装成正常 HTTPS 网页 |
+| **CDN 优选与 12 国落地** | 原生节点仅受 Cloudflare WARP 就近调度；需通过本面板 sing-box 切换控制走 WSS | **全平台开箱支持**：直连 10 个优选 IP、10 个内置 PROXYIP 与 12 国独立住宅落地 |
+| **适用场景建议** | 海外低延迟办公、游戏联机、长时间挂机省电；大陆推荐导入 **sing-box JSON** 搭配 WSS 443 | **中国大陆主力穿墙、ChatGPT/TikTok 解锁、严格固定国家 IP 出站的首选协议** |
 
 ---
 

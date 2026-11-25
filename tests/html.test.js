@@ -83,6 +83,13 @@ test('panel includes 10 built-in PROXYIPs, KV/DB health indicators, WARP region 
   assert.match(workersPanel, /id="warpRegionSelect"/);
   assert.match(workersPanel, /id="warpStrictRegion"/);
   assert.match(workersPanel, /selectWarpRegion/);
+  assert.match(workersPanel, /downloadWarpConf/);
+  assert.match(workersPanel, /downloadWarpZip/);
+  assert.match(workersPanel, /downloadWarpSingbox/);
+  assert.match(workersPanel, /buildClientZipArchive/);
+  assert.match(workersPanel, /sing-box for Android/);
+  assert.match(workersPanel, /WireGuard vs\. VLESS/);
+  assert.match(workersPanel, /const WARP_UDP_RELAY_SUPPORTED=/);
   assert.doesNotMatch(workersPanel, /cfgWgMultiCountry/);
   assert.doesNotMatch(workersPanel, /wgMultiCountrySection/);
   assert.doesNotMatch(workersPanel, /saveWgPoolBundle/);

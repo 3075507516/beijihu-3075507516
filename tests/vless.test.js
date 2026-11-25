@@ -175,7 +175,9 @@ test('createResilientTcpBridge fails over to ProxyIP when direct socket closes w
   });
 
   assert.ok(bridge);
-  await new Promise((r) => setTimeout(r, 40));
+  for (let w = 0; w < 30 && sentToWs.length === 0; w++) {
+    await new Promise((r) => setTimeout(r, 10));
+  }
 
   assert.deepEqual(attempts, ['cf-blocked.example:80', '203.0.113.99:8080']);
   assert.equal(writtenByTarget.length, 2);
@@ -972,6 +974,113 @@ test('vlessOverWSHandler omits large Sec-WebSocket-Protocol early-data echo on 1
   );
   assert.equal(subprotoRes.status, 101);
   assert.equal(subprotoRes.headers.get('Sec-WebSocket-Protocol'), 'vless');
+});
+
+test('ShadowsocksAeadCodec decrypts chunks split across length tag and body, and aes-256-gcm waits for full first block', async () => {
+  const password = 'ss-split-chunk-password';
+  const ssSpecs = buildShadowsocksKeySpecs([password]);
+
+  // 64 bytes is smaller than aes-256-gcm minimum (32+18+7+16=73), so probe must request more if 128-gcm doesn't match
+  const partialFor256 = crypto.getRandomValues(new Uint8Array(64));
+  const partialRes = await probeShadowsocksHeader(partialFor256, ssSpecs);
+  assert.equal(partialRes.hasError, true);
+  assert.equal(partialRes.needMore, true);
+
+  // Build valid aes-128-gcm stream with 2 chunks, then split chunk #2 across length(18B) + payload boundaries
+  const masterKey = evpBytesToKey(password, 16);
+  const clientSalt = crypto.getRandomValues(new Uint8Array(16));
+  const ikm = await crypto.subtle.importKey('raw', masterKey, 'HKDF', false, ['deriveKey']);
+  const txKey = await crypto.subtle.deriveKey(
+    { name: 'HKDF', hash: 'SHA-1', salt: clientSalt, info: new TextEncoder().encode('ss-subkey') },
+    ikm,
+    { name: 'AES-GCM', length: 128 },
+    false,
+    ['encrypt'],
+  );
+
+  let nonceVal = 0;
+  async function sealChunk(plain) {
+    const iv0 = new Uint8Array(12);
+    iv0[0] = nonceVal++;
+    const encLen = new Uint8Array(
+      await crypto.subtle.encrypt({ name: 'AES-GCM', iv: iv0 }, txKey, new Uint8Array([(plain.length >> 8) & 0xff, plain.length & 0xff])),
+    );
+    const iv1 = new Uint8Array(12);
+    iv1[0] = nonceVal++;
+    const encBody = new Uint8Array(await crypto.subtle.encrypt({ name: 'AES-GCM', iv: iv1 }, txKey, plain));
+    const out = new Uint8Array(encLen.length + encBody.length);
+    out.set(encLen, 0);
+    out.set(encBody, encLen.length);
+    return out;
+  }
+
+  const hostBytes = new TextEncoder().encode('www.gstatic.com');
+  const firstPlain = new Uint8Array(1 + 1 + hostBytes.length + 2);
+  firstPlain[0] = 3;
+  firstPlain[1] = hostBytes.length;
+  firstPlain.set(hostBytes, 2);
+  firstPlain[2 + hostBytes.length] = 0;
+  firstPlain[3 + hostBytes.length] = 80;
+
+  const c1 = await sealChunk(firstPlain);
+  const pkt1 = new Uint8Array(16 + c1.length);
+  pkt1.set(clientSalt, 0);
+  pkt1.set(c1, 16);
+
+  const parsed = await probeShadowsocksHeader(pkt1, ssSpecs);
+  assert.equal(parsed.hasError, false);
+  assert.equal(parsed.initialPayload.length, 0);
+
+  const c2 = await sealChunk(new TextEncoder().encode('GET /generate_204 HTTP/1.1\r\n\r\n'));
+  // Feed 18-byte encrypted length + half of encrypted body first
+  const decPart1 = await parsed.ssCodec.decryptChunk(c2.subarray(0, 22));
+  assert.equal(decPart1.length, 0);
+  // Feed remaining bytes -> must decrypt cleanly without re-reading length prefix
+  const decPart2 = await parsed.ssCodec.decryptChunk(c2.subarray(22));
+  assert.equal(new TextDecoder().decode(decPart2), 'GET /generate_204 HTTP/1.1\r\n\r\n');
+});
+
+test('createResilientTcpBridge cleanly forwards delayed client write after header-only initial frame', async () => {
+  const sentToWs = [];
+  let ctrl;
+  const receivedByUpstream = [];
+  const bridge = await createResilientTcpBridge({
+    connectFn: () => ({
+      opened: Promise.resolve(),
+      writable: new WritableStream({
+        write(chunk) {
+          receivedByUpstream.push(new Uint8Array(chunk));
+          ctrl.enqueue(new TextEncoder().encode('HTTP/1.1 204 No Content\r\n\r\n'));
+          ctrl.close();
+        },
+      }),
+      readable: new ReadableStream({
+        start(c) {
+          ctrl = c;
+        },
+      }),
+      close() {},
+    }),
+    server: {
+      readyState: 1,
+      send(b) {
+        sentToWs.push(new Uint8Array(b));
+      },
+      close() {},
+    },
+    targetHost: 'www.gstatic.com',
+    targetPort: 80,
+    initialPayload: new Uint8Array(0),
+    version: new Uint8Array([0]),
+    proxyIP: '203.0.113.10:443',
+    firstByteTimeoutMs: 2200,
+  });
+
+  await new Promise((r) => setTimeout(r, 25));
+  await bridge.write(new TextEncoder().encode('GET /generate_204 HTTP/1.1\r\n\r\n'));
+  await new Promise((r) => setTimeout(r, 30));
+  assert.equal(receivedByUpstream.length, 1);
+  assert.match(new TextDecoder().decode(sentToWs[0].slice(2)), /204 No Content/);
 });
 
 

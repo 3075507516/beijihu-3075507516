@@ -639,6 +639,7 @@ export class ShadowsocksAeadCodec {
     this.decryptKey = decryptKey;
     this.rxNonce = rxNonce;
     this.rxBuffer = rxBuffer;
+    this.pendingPayloadLen = null;
     this.encryptKey = null;
     this.txNonce = new Uint8Array(12);
     this.serverSaltSent = false;
@@ -657,29 +658,36 @@ export class ShadowsocksAeadCodec {
       }
 
       const plains = [];
-      while (this.rxBuffer.length >= 18) {
-        const lenPlainBuf = await crypto.subtle.decrypt(
-          { name: 'AES-GCM', iv: this.rxNonce },
-          this.decryptKey,
-          this.rxBuffer.subarray(0, 18),
-        );
-        const lenBytes = new Uint8Array(lenPlainBuf);
-        const payloadLen = ((lenBytes[0] << 8) | lenBytes[1]) & 0x3fff;
-        if (payloadLen === 0 || (lenBytes[0] & 0xc0) !== 0) {
-          throw new Error('Invalid Shadowsocks AEAD chunk length');
+      while (true) {
+        if (this.pendingPayloadLen === null) {
+          if (this.rxBuffer.length < 18) break;
+          const lenPlainBuf = await crypto.subtle.decrypt(
+            { name: 'AES-GCM', iv: this.rxNonce },
+            this.decryptKey,
+            this.rxBuffer.subarray(0, 18),
+          );
+          const lenBytes = new Uint8Array(lenPlainBuf);
+          const payloadLen = ((lenBytes[0] << 8) | lenBytes[1]) & 0x3fff;
+          if (payloadLen === 0 || (lenBytes[0] & 0xc0) !== 0) {
+            throw new Error('Invalid Shadowsocks AEAD chunk length');
+          }
+          incrementNonceLE(this.rxNonce);
+          this.pendingPayloadLen = payloadLen;
+          this.rxBuffer = this.rxBuffer.subarray(18);
         }
-        if (this.rxBuffer.length < 18 + payloadLen + 16) {
+
+        if (this.rxBuffer.length < this.pendingPayloadLen + 16) {
           break;
         }
-        incrementNonceLE(this.rxNonce);
         const payloadPlainBuf = await crypto.subtle.decrypt(
           { name: 'AES-GCM', iv: this.rxNonce },
           this.decryptKey,
-          this.rxBuffer.subarray(18, 18 + payloadLen + 16),
+          this.rxBuffer.subarray(0, this.pendingPayloadLen + 16),
         );
         incrementNonceLE(this.rxNonce);
         plains.push(new Uint8Array(payloadPlainBuf));
-        this.rxBuffer = this.rxBuffer.subarray(18 + payloadLen + 16);
+        this.rxBuffer = this.rxBuffer.subarray(this.pendingPayloadLen + 16);
+        this.pendingPayloadLen = null;
       }
 
       if (!plains.length) return new Uint8Array(0);
@@ -761,8 +769,12 @@ export async function probeShadowsocksHeader(input, ssSpecs = []) {
     return { hasError: true, needMore: true, message: 'Shadowsocks buffer too short' };
   }
 
+  let hasShortSpec = false;
   for (const spec of ssSpecs) {
     const { keyLen, masterKey, method } = spec;
+    if (bytes.byteLength < keyLen + 18 + 7 + 16) {
+      hasShortSpec = true;
+    }
     if (bytes.byteLength < keyLen + 18) continue;
     const salt = bytes.subarray(0, keyLen);
     const rxNonce = new Uint8Array(12);
@@ -832,6 +844,9 @@ export async function probeShadowsocksHeader(input, ssSpecs = []) {
     };
   }
 
+  if (hasShortSpec) {
+    return { hasError: true, needMore: true, message: 'Waiting for Shadowsocks full block' };
+  }
   return { hasError: true, message: 'Unrecognized Shadowsocks header or password mismatch' };
 }
 
@@ -1237,6 +1252,30 @@ export function isCloudflareIp(host) {
 
 const dohHostCache = new Map();
 const DOH_CACHE_TTL_MS = 60000;
+const recentBlockedDirectHosts = new Map();
+const BLOCKED_HOST_TTL_MS = 60000;
+
+function isRecentBlockedDirectHost(host) {
+  if (!host) return false;
+  const key = String(host).toLowerCase();
+  const expiresAt = recentBlockedDirectHosts.get(key);
+  if (!expiresAt) return false;
+  if (expiresAt <= Date.now()) {
+    recentBlockedDirectHosts.delete(key);
+    return false;
+  }
+  return true;
+}
+
+function markRecentBlockedDirectHost(host) {
+  if (!host) return;
+  const key = String(host).toLowerCase();
+  if (recentBlockedDirectHosts.size >= 256) {
+    const firstKey = recentBlockedDirectHosts.keys().next().value;
+    if (firstKey) recentBlockedDirectHosts.delete(firstKey);
+  }
+  recentBlockedDirectHosts.set(key, Date.now() + BLOCKED_HOST_TTL_MS);
+}
 
 async function resolveHostnameIps(host, dohUrls = DEFAULT_DOH_URLS) {
   if (!host || /^\d{1,3}(?:\.\d{1,3}){3}$/.test(host) || host.includes(':')) return [];
@@ -1296,9 +1335,11 @@ export function buildDialPlan({
   const nat64Prefix = normalizeNat64Prefix(nat64);
 
   const hasRegionExit = Boolean(parsedRegionUpstream || regionProxyList.length || regionNat64Prefix);
+  const preferProxyForTarget =
+    preferProxyOverCfIp && (isCloudflareIp(targetHost) || isRecentBlockedDirectHost(targetHost));
   const skipDirectFirst =
     Boolean(landingFirst) ||
-    Boolean(preferProxyOverCfIp && isCloudflareIp(targetHost) && (proxyList.length || parsedUpstream || nat64Prefix));
+    Boolean(preferProxyForTarget && (proxyList.length || parsedUpstream || nat64Prefix));
 
   // When a regional exit is configured (e.g. US/JP/SG/HK/GB/EG), prioritize its landing IP
   // before Cloudflare direct egress so destination sites see the target country's clean IP.
@@ -1391,6 +1432,7 @@ export async function createResilientTcpBridge({
 
   let activeSocket = null;
   let hasIncomingData = false;
+  let hasOutboundWrite = false;
   let responseHeaderSent = !sendResponseHeader;
   let closed = false;
   let candidateIndex = 0;
@@ -1472,6 +1514,7 @@ export async function createResilientTcpBridge({
       if (closed || !socket || !socket.writable) return;
       const writer = socket.writable.getWriter();
       try {
+        hasOutboundWrite = true;
         await writer.write(data);
       } finally {
         try {
@@ -1523,18 +1566,25 @@ export async function createResilientTcpBridge({
       try {
         dialed = await dialCandidate(candidate, stepDialTimeoutMs);
       } catch (err) {
+        if (preferProxyOverCfIp && candidate.kind === 'direct' && hasMore) {
+          markRecentBlockedDirectHost(targetHost);
+        }
         console.warn(`Dial candidate failed (${candidate.kind}):`, err?.message || err);
         continue;
       }
 
       const { socket, leftover } = dialed;
       activeSocket = socket;
+      hasOutboundWrite = false;
 
       const replay = combinedReplay();
       if (replay && replay.byteLength > 0) {
         try {
           await enqueueSocketWrite(socket, replay);
         } catch (err) {
+          if (preferProxyOverCfIp && candidate.kind === 'direct' && hasMore) {
+            markRecentBlockedDirectHost(targetHost);
+          }
           console.warn(`Write replay failed (${candidate.kind}):`, err?.message || err);
           try {
             socket.close();
@@ -1562,6 +1612,11 @@ export async function createResilientTcpBridge({
           while (!closed) {
             let readResult;
             if (!hasIncomingData && hasNextCandidate() && stepFirstByteTimeoutMs > 0) {
+              // Give slow clients sending header-only first frames time to send TLS ClientHello
+              // before enforcing the aggressive first-byte stall timeout.
+              const effectiveTimeout = hasOutboundWrite
+                ? stepFirstByteTimeoutMs
+                : Math.max(stepFirstByteTimeoutMs, 6000);
               let fbTimer;
               let timedOut = false;
               try {
@@ -1571,7 +1626,7 @@ export async function createResilientTcpBridge({
                     fbTimer = setTimeout(() => {
                       timedOut = true;
                       resolve({ value: null, done: true, timedOut: true });
-                    }, stepFirstByteTimeoutMs);
+                    }, effectiveTimeout);
                   }),
                 ]);
               } finally {
@@ -1605,6 +1660,10 @@ export async function createResilientTcpBridge({
             // ignore
           }
           if (activeSocket === socket) activeSocket = null;
+
+          if (!hasIncomingData && preferProxyOverCfIp && candidate.kind === 'direct' && candidateIndex < plan.length) {
+            markRecentBlockedDirectHost(targetHost);
+          }
 
           if (!closed && !hasIncomingData && candidateIndex < plan.length) {
             const retried = await connectNext();

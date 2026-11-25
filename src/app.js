@@ -401,6 +401,7 @@ export function createApp({ connect, udpConnect = null, platform = 'cloudflare' 
       if (route === '/api/warp') {
         try {
           const regionExits = await loadRegionExits(env);
+          const udpRelaySupported = Boolean(udpConnect);
           const tunnel = {
             uuid: userID,
             host,
@@ -427,6 +428,7 @@ export function createApp({ connect, udpConnect = null, platform = 'cloudflare' 
               ? buildWarpProfileBundle(body.profile, {
                   endpoint,
                   wssTunnel,
+                  udpRelaySupported,
                   region,
                   strictRegion: warpStrict,
                   regionExits,
@@ -435,6 +437,7 @@ export function createApp({ connect, udpConnect = null, platform = 'cloudflare' 
               : await generateWarpNode({
                   endpoint,
                   wssTunnel,
+                  udpRelaySupported,
                   region,
                   strictRegion: warpStrict,
                   regionExits,
@@ -458,6 +461,7 @@ export function createApp({ connect, udpConnect = null, platform = 'cloudflare' 
           const node = await generateWarpNode({
             endpoint,
             wssTunnel,
+            udpRelaySupported,
             region,
             strictRegion: warpStrict,
             regionExits,
@@ -507,6 +511,7 @@ export function createApp({ connect, udpConnect = null, platform = 'cloudflare' 
             runtimeSettings,
             storageHealth,
             platform: activePlatform,
+            udpRelaySupported: Boolean(udpConnect),
             antiDetection: {
               adminPathSet: Boolean(base),
               wsPathSet: Boolean(wsPath),

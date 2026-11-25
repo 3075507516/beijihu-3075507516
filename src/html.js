@@ -88,7 +88,7 @@ generateUuid();
 </html>`;
 }
 
-export function panelPage({ uuid, trojanPassword = '', ssPassword = '', host, reqHost = '', wsPath = '', passwordBackend, base = '', subPrefix = '', runtimeSettings = {}, storageHealth = {}, antiDetection = {}, platform = 'cloudflare' }) {
+export function panelPage({ uuid, trojanPassword = '', ssPassword = '', host, reqHost = '', wsPath = '', passwordBackend, base = '', subPrefix = '', runtimeSettings = {}, storageHealth = {}, antiDetection = {}, platform = 'cloudflare', udpRelaySupported = false }) {
   const effectiveHost = String(host || reqHost || '');
   const isDefaultWorkersDomain = /\.(?:workers\.dev|pages\.dev)$/i.test(effectiveHost);
   const isLocalHost = /^(?:localhost|127\.0\.0\.1|0\.0\.0\.0)$/i.test(effectiveHost);
@@ -465,12 +465,15 @@ body.theme-light .btn-sm,body.theme-light .card>.theme-toggle{background:#fff;co
       <div id="warpResult" style="display:none;">
         <div class="warp-result-grid">
           <div>
-            <div class="meta-label">WireGuard 标准配置文件 (.conf)</div>
+            <div class="meta-label">WireGuard 标准配置文件 (.conf / .zip)</div>
             <textarea id="warpConf" rows="10" readonly></textarea>
             <div class="sub-bar">
               <button class="btn-sm btn-primary" onclick="copyWarpConf()">一键复制 .conf</button>
+              <button class="btn-sm" onclick="downloadWarpConf()">⬇️ 下载 .conf 文件</button>
+              <button class="btn-sm" onclick="downloadWarpZip()">📦 下载 .zip 压缩包</button>
               <button class="btn-sm" onclick="copyWarpLink()">复制分享链接</button>
             </div>
+            <p class="help-note" style="margin-top:8px;">导出文件采用 <code>bjh-warp.conf</code> 短文件名（≤ 15 字符 ASCII，符合官方 WireGuard 安卓版接口命名规范），可在官方 WireGuard 客户端直接选择「从文件或压缩包导入」。</p>
           </div>
           <div class="warp-qr-card">
             <div class="meta-label">WireGuard 客户端扫码导入</div>
@@ -479,9 +482,15 @@ body.theme-light .btn-sm,body.theme-light .card>.theme-toggle{background:#fff;co
           </div>
         </div>
         <div class="card" style="margin:16px 0 0;padding:14px;">
-          <div class="card-title"><span>新版 sing-box WireGuard endpoint 配置（支持 WSS TLS 1.3 443 隧道 + 多国落地切换）</span><button class="btn-sm btn-primary" onclick="copyText('warpSingbox')">复制 sing-box JSON</button></div>
-          <textarea id="warpSingbox" rows="18" readonly>生成 WARP 配置后显示；包含 Cloudflare WARP reserved 字节、TCP 443 WSS detour 与国家路径切换。</textarea>
-          <p class="help-note">保存为独立的 config.json 后运行 sing-box 1.11+（支持 endpoint 与 TCP 443 VLESS WSS detour）；旧版 wireguard outbound 将在 sing-box 1.13 移除。</p>
+          <div class="card-title">
+            <span>新版 sing-box WireGuard 配置（支持 Android sing-box/SFA 导入、WSS 443 隧道与多国落地）</span>
+            <div class="sub-controls">
+              <button class="btn-sm" onclick="downloadWarpSingbox()">⬇️ 下载 sing-box 配置 (.json)</button>
+              <button class="btn-sm btn-primary" onclick="copyText('warpSingbox')">复制 sing-box JSON</button>
+            </div>
+          </div>
+          <textarea id="warpSingbox" rows="18" readonly>生成 WARP 配置后显示；包含 Cloudflare WARP reserved 字节、Android TUN 入站、DoH 防泄露与多国路径切换。</textarea>
+          <p class="help-note"><strong>安卓手机 (sing-box for Android / SFA) 导入步骤：</strong>点击「⬇️ 下载 sing-box 配置 (.json)」→ 打开 <strong>sing-box (SFA)</strong> → <strong>Profiles → New → Local → Import File</strong> 选择该 <code>.json</code> 文件即可连接（内置 Android TUN <code>address</code>、DNS <code>hijack-dns</code>、WARP <code>reserved</code> 与远程 DoH）。${udpRelaySupported ? '当前运行环境支持完整 UDP-over-WSS 转发，WireGuard UDP 流量将直接通过 443 WSS TLS 1.3 隧道穿透。' : '当前处于 Cloudflare Workers/Pages 无原生 UDP Socket 环境，配置已自动附带「切换控制」选择组，支持在原生 WARP 与 TCP 443 VLESS WSS 多国落地间一键切换（防止出错断连）。'}</p>
         </div>
       </div>
     </div>
@@ -582,6 +591,72 @@ body.theme-light .btn-sm,body.theme-light .card>.theme-toggle{background:#fff;co
         <p style="margin-top:8px;"><strong>必配与 KV/数据库指示灯说明：</strong>部署时<strong>必须配置</strong> <code>UUID</code> 与 <code>PASSWORD</code>（Secret）；顶部状态指示灯会实时探测 <code>KV</code> 与 <code>D1 数据库</code> 是否真正连通（绿色代表可用，灰色表示未绑定可免库运行，绑定后可永久保存改密、优选配置与国家落地 IP）。</p>
       </div>
     </div>
+
+    <div class="card">
+      <div class="card-title">🛡️ WireGuard / WARP 详细使用说明（官方端 + 安卓手机 sing-box 文件导入）</div>
+      <div style="font-size:13px;line-height:1.85;color:var(--text);">
+        <p><strong>1. 官方 WireGuard 客户端导入（<code>.conf</code> / <code>.zip</code> / 扫码）：</strong><br>
+        • 进入 <strong>「🛡️ WireGuard / WARP 隧道」</strong> 页签 → 点击 <strong>「⚡ 注册 / 生成 WARP 节点」</strong>。<br>
+        • 点击 <strong>「⬇️ 下载 .conf 文件」</strong> 或 <strong>「📦 下载 .zip 压缩包」</strong>（压缩包内固定使用符合 Android 内核 15 字符上限的 <code>bjh-warp.conf</code> 命名），在安卓官方 WireGuard App 中点击右下角 <strong>「+ → 从文件或压缩包导入」</strong> 即可；电脑端也可直接导入或微信/相机扫码。<br>
+        • <em>适用提醒：</em>官方 WireGuard 客户端只走原生 UDP 2408 端口，不识别 WARP <code>reserved</code> 字节及 WebSocket TLS 伪装，在部分运营商晚高峰或高审查网络下可能被 UDP 限速/屏蔽。</p>
+        <p style="margin-top:10px;"><strong>2. 安卓手机 sing-box for Android (SFA) 文件导入（强烈推荐）：</strong><br>
+        • 在注册完成后可选先切换上方 <strong>「🌍 WARP 节点落地国家/地区选择」</strong>（如日本、美国、新加坡等），再点击 <strong>「⬇️ 下载 sing-box 配置 (.json)」</strong>。<br>
+        • 打开安卓端 <strong>sing-box (SFA 1.11+)</strong> → 底部切到 <strong>Profiles</strong> → 点击 <strong>New → Type: Local → Import File</strong> 选择下载的 <code>beijihu-warp-singbox*.json</code>。<br>
+        • 该文件已自动配置好 Android TUN（无冲突 <code>interface_name</code>、<code>stack: mixed</code>、DNS <code>hijack-dns</code>、<code>wg-doh</code> 防泄露以及 WARP <code>reserved</code> 字段）。在 Cloudflare 部署下自带「切换控制」：原生 WARP 与 <code>VLESS + WS + TLS 1.3 (TCP 443)</code> 出口可随时在组内切换；在 Docker / Node VPS 上则直接实现 UDP-over-WSS 443 全套封装。</p>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="card-title">⚡ WireGuard vs. VLESS 性能、穿透与适用场景对比</div>
+      <div style="overflow-x:auto;">
+        <table style="width:100%;border-collapse:collapse;font-size:12.5px;line-height:1.7;">
+          <thead>
+            <tr style="border-bottom:1px solid var(--border);text-align:left;color:var(--muted);">
+              <th style="padding:8px 10px;">对比维度</th>
+              <th style="padding:8px 10px;">WireGuard (原生 UDP / WARP)</th>
+              <th style="padding:8px 10px;">VLESS + WS + TLS 1.3 (含 Trojan / SS)</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr style="border-bottom:1px solid var(--border);">
+              <td style="padding:8px 10px;font-weight:600;">传输与加密开销</td>
+              <td style="padding:8px 10px;">UDP + ChaCha20-Poly1305，内核级零拷贝、协议头极简</td>
+              <td style="padding:8px 10px;">TCP 443 + TLS 1.3 + WebSocket 帧封装，浏览器标准特征</td>
+            </tr>
+            <tr style="border-bottom:1px solid var(--border);">
+              <td style="padding:8px 10px;font-weight:600;">峰值吞吐量与 CPU</td>
+              <td style="padding:8px 10px;">极高（千兆级接近线速，手机与路由器 CPU 占用极低）</td>
+              <td style="padding:8px 10px;">高（4K/8K 视频与日常跑满带宽轻松，TLS 加解密开销略高）</td>
+            </tr>
+            <tr style="border-bottom:1px solid var(--border);">
+              <td style="padding:8px 10px;font-weight:600;">握手延迟与漫游</td>
+              <td style="padding:8px 10px;">极快（0-RTT/1-RTT），Wi-Fi 与 4G/5G 切换无感漫游</td>
+              <td style="padding:8px 10px;">配合 <code>?ed=2560</code> 支持 0-RTT 首包，切网需重建 TLS 连接</td>
+            </tr>
+            <tr style="border-bottom:1px solid var(--border);">
+              <td style="padding:8px 10px;font-weight:600;">手机续航与耗电</td>
+              <td style="padding:8px 10px;">无数据时几乎静默（仅可选 Keepalive），续航最佳</td>
+              <td style="padding:8px 10px;">需保持 WebSocket 长连接与心跳，中重度场景续航略逊</td>
+            </tr>
+            <tr style="border-bottom:1px solid var(--border);">
+              <td style="padding:8px 10px;font-weight:600;">大陆抗封锁与穿墙</td>
+              <td style="padding:8px 10px;">原生 UDP 特征显著，易遭运营商 UDP QoS 或防火墙阻断</td>
+              <td style="padding:8px 10px;"><strong>极强</strong>：经 Cloudflare CDN + 10 优选 IP，伪装为普通 HTTPS 流量</td>
+            </tr>
+            <tr style="border-bottom:1px solid var(--border);">
+              <td style="padding:8px 10px;font-weight:600;">多国纯净落地 IP</td>
+              <td style="padding:8px 10px;">仅由 Cloudflare 就近调度（需配合本面板 sing-box 切换组借道 WSS）</td>
+              <td style="padding:8px 10px;"><strong>原生支持 12 国</strong>独立住宅 SOCKS5/HTTP/PROXYIP 精确出站</td>
+            </tr>
+            <tr>
+              <td style="padding:8px 10px;font-weight:600;">选型建议</td>
+              <td style="padding:8px 10px;">海外办公/直连低延迟/省电续航；大陆请下载 <strong>sing-box JSON</strong> 套 WSS 443 隧道</td>
+              <td style="padding:8px 10px;"><strong>中国大陆主力穿墙、ChatGPT/TikTok 解锁、固定国家 IP 首选</strong></td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+    </div>
   </div>
 
   <!-- TAB 6: SETTINGS -->
@@ -617,8 +692,10 @@ const RAW_WS_PATH=${JSON.stringify(wsPath || '/?ed=2560')};
 const TEST_WS_PATH=RAW_WS_PATH.startsWith('/')?RAW_WS_PATH:('/'+RAW_WS_PATH);
 const SUB_PREFIX=${JSON.stringify(subPrefix)};
 const WARP_REGIONS=${JSON.stringify(POPULAR_REGIONS)};
+const WARP_UDP_RELAY_SUPPORTED=${JSON.stringify(Boolean(udpRelaySupported))};
 let selectedWarpRegion=${JSON.stringify(runtimeSettings.warpRegion || '')};
 let lastWarpProfile = null;
+let lastWarpFiles = { conf: 'bjh-warp.conf', zip: 'bjh-warp.zip', singbox: 'beijihu-warp-singbox.json' };
 let allNodes = [];
 let allSsNodes = [];
 let allRegions = [];
@@ -1254,17 +1331,110 @@ function copySsSub(){
   copyRawText(subUrl, 'Shadowsocks 订阅地址已复制：' + subUrl);
 }
 
-function downloadClientConfig(){
-  const text = document.getElementById('singboxClientJson')?.value || '';
-  if(!text || text.startsWith('点击')){ showToast('配置尚未加载完成'); return; }
-  const blob = new Blob([text], { type: 'application/json;charset=utf-8' });
+function zipCrc32(bytes){
+  if(!zipCrc32._table){
+    const t=new Uint32Array(256);
+    for(let i=0;i<256;i++){
+      let c=i;
+      for(let k=0;k<8;k++)c=(c&1)!==0?(0xedb88320^(c>>>1)):(c>>>1);
+      t[i]=c>>>0;
+    }
+    zipCrc32._table=t;
+  }
+  const table=zipCrc32._table;
+  let crc=0xffffffff;
+  for(let i=0;i<bytes.length;i++)crc=table[(crc^bytes[i])&0xff]^(crc>>>8);
+  return (crc^0xffffffff)>>>0;
+}
+
+function buildClientZipArchive(entries){
+  const enc=new TextEncoder();
+  const now=new Date();
+  const dosTime=((now.getHours()&0x1f)<<11)|((now.getMinutes()&0x3f)<<5)|((now.getSeconds()>>1)&0x1f);
+  const dosDate=(((Math.max(1980,now.getFullYear())-1980)&0x7f)<<9)|(((now.getMonth()+1)&0x0f)<<5)|(now.getDate()&0x1f);
+  const localParts=[];
+  const centralParts=[];
+  let offset=0;
+  let centralSize=0;
+  let count=0;
+  for(const entry of entries){
+    if(!entry||!entry.name)continue;
+    const nameBytes=enc.encode(String(entry.name));
+    const dataBytes=entry.data instanceof Uint8Array?entry.data:enc.encode(String(entry.data??''));
+    const sum=zipCrc32(dataBytes);
+    const size=dataBytes.length;
+    const lh=new Uint8Array(30+nameBytes.length);
+    const lv=new DataView(lh.buffer);
+    lv.setUint32(0,0x04034b50,true);
+    lv.setUint16(4,20,true);
+    lv.setUint16(6,0x0800,true);
+    lv.setUint16(8,0,true);
+    lv.setUint16(10,dosTime,true);
+    lv.setUint16(12,dosDate,true);
+    lv.setUint32(14,sum,true);
+    lv.setUint32(18,size,true);
+    lv.setUint32(22,size,true);
+    lv.setUint16(26,nameBytes.length,true);
+    lv.setUint16(28,0,true);
+    lh.set(nameBytes,30);
+    localParts.push(lh,dataBytes);
+    const ch=new Uint8Array(46+nameBytes.length);
+    const cv=new DataView(ch.buffer);
+    cv.setUint32(0,0x02014b50,true);
+    cv.setUint16(4,20,true);
+    cv.setUint16(6,20,true);
+    cv.setUint16(8,0x0800,true);
+    cv.setUint16(10,0,true);
+    cv.setUint16(12,dosTime,true);
+    cv.setUint16(14,dosDate,true);
+    cv.setUint32(16,sum,true);
+    cv.setUint32(20,size,true);
+    cv.setUint32(24,size,true);
+    cv.setUint16(28,nameBytes.length,true);
+    cv.setUint16(30,0,true);
+    cv.setUint16(32,0,true);
+    cv.setUint16(34,0,true);
+    cv.setUint16(36,0,true);
+    cv.setUint32(38,0,true);
+    cv.setUint32(42,offset,true);
+    ch.set(nameBytes,46);
+    centralParts.push(ch);
+    offset+=lh.length+size;
+    centralSize+=ch.length;
+    count+=1;
+  }
+  const end=new Uint8Array(22);
+  const ev=new DataView(end.buffer);
+  ev.setUint32(0,0x06054b50,true);
+  ev.setUint16(4,0,true);
+  ev.setUint16(6,0,true);
+  ev.setUint16(8,count,true);
+  ev.setUint16(10,count,true);
+  ev.setUint32(12,centralSize,true);
+  ev.setUint32(16,offset,true);
+  ev.setUint16(20,0,true);
+  const out=new Uint8Array(offset+centralSize+end.length);
+  let cursor=0;
+  for(const p of localParts){out.set(p,cursor);cursor+=p.length;}
+  for(const p of centralParts){out.set(p,cursor);cursor+=p.length;}
+  out.set(end,cursor);
+  return out;
+}
+
+function downloadBlob(blob, filename){
   const a = document.createElement('a');
   a.href = URL.createObjectURL(blob);
-  a.download = 'beijihu-singbox-config.json';
+  a.download = filename;
   document.body.appendChild(a);
   a.click();
   document.body.removeChild(a);
-  URL.revokeObjectURL(a.href);
+  setTimeout(() => URL.revokeObjectURL(a.href), 1500);
+}
+
+function downloadClientConfig(){
+  const text = document.getElementById('singboxClientJson')?.value || '';
+  if(!text || text.startsWith('点击')){ showToast('配置尚未加载完成'); return; }
+  downloadBlob(new Blob([text], { type: 'application/json;charset=utf-8' }), 'beijihu-singbox-config.json');
   showToast('已开始下载 config.json');
 }
 
@@ -1328,6 +1498,11 @@ function applyWarpBundle(data){
     peerPublicKey: data.peerPublicKey,
     privateKey: data.privateKey,
     reserved: data.reserved,
+  };
+  lastWarpFiles = {
+    conf: data.confFileName || 'bjh-warp.conf',
+    zip: data.zipFileName || 'bjh-warp.zip',
+    singbox: data.singboxFileName || 'beijihu-warp-singbox.json',
   };
   const confArea = document.getElementById('warpConf');
   const conf = data.wireguardConf || data.conf || '';
@@ -1431,6 +1606,41 @@ async function genWarp(){
 function copyWarpConf(){
   if(!warpLinkCache){showToast('请先成功生成 WireGuard 配置');return;}
   copyText('warpConf');
+}
+
+function downloadWarpConf(){
+  const text = document.getElementById('warpConf')?.value || '';
+  if(!warpLinkCache || !text || !text.includes('[Interface]')){
+    showToast('请先成功生成 WireGuard 配置');
+    return;
+  }
+  const filename = lastWarpFiles.conf || 'bjh-warp.conf';
+  downloadBlob(new Blob([text], { type: 'text/plain;charset=utf-8' }), filename);
+  showToast('已开始下载 ' + filename);
+}
+
+function downloadWarpZip(){
+  const text = document.getElementById('warpConf')?.value || '';
+  if(!warpLinkCache || !text || !text.includes('[Interface]')){
+    showToast('请先成功生成 WireGuard 配置');
+    return;
+  }
+  const confName = lastWarpFiles.conf || 'bjh-warp.conf';
+  const zipName = lastWarpFiles.zip || 'bjh-warp.zip';
+  const zipBytes = buildClientZipArchive([{ name: confName, data: text }]);
+  downloadBlob(new Blob([zipBytes], { type: 'application/zip' }), zipName);
+  showToast('已开始下载 ' + zipName + '（内含 ' + confName + '）');
+}
+
+function downloadWarpSingbox(){
+  const text = document.getElementById('warpSingbox')?.value || '';
+  if(!text || !text.trim().startsWith('{')){
+    showToast('请先成功生成 sing-box WARP 配置');
+    return;
+  }
+  const filename = lastWarpFiles.singbox || 'beijihu-warp-singbox.json';
+  downloadBlob(new Blob([text], { type: 'application/json;charset=utf-8' }), filename);
+  showToast('已开始下载 ' + filename + '，可在安卓 SFA 直接导入');
 }
 
 function copyWarpLink(){

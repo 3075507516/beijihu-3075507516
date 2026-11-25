@@ -83,14 +83,46 @@ export function nodeConnect({ hostname, port }) {
           reject(new Error('Socket destroyed'));
           return;
         }
+        let settled = false;
+        const cleanup = () => {
+          socket.off('drain', onDrain);
+          socket.off('close', onClose);
+          socket.off('error', onError);
+        };
+        const onDrain = () => {
+          if (settled) return;
+          settled = true;
+          cleanup();
+          resolve();
+        };
+        const onClose = () => {
+          if (settled) return;
+          settled = true;
+          cleanup();
+          reject(new Error('Socket closed before drain'));
+        };
+        const onError = (err) => {
+          if (settled) return;
+          settled = true;
+          cleanup();
+          reject(err);
+        };
+
         const buf = chunk instanceof Uint8Array ? chunk : Buffer.from(chunk);
         const ok = socket.write(buf, (err) => {
-          if (err) reject(err);
+          if (err && !settled) {
+            settled = true;
+            cleanup();
+            reject(err);
+          }
         });
         if (ok) {
+          settled = true;
           resolve();
         } else {
-          socket.once('drain', resolve);
+          socket.once('drain', onDrain);
+          socket.once('close', onClose);
+          socket.once('error', onError);
         }
       });
     },

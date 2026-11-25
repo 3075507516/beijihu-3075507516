@@ -146,6 +146,13 @@ function buildVlessWssTls13Outbound({ uuid, host, server = '', port = 443, wsPat
   };
 }
 
+function isIpAddress(host) {
+  const clean = String(host || '').replace(/^\[|\]$/g, '').trim();
+  if (!clean) return false;
+  if (/^\d{1,3}(?:\.\d{1,3}){3}$/.test(clean)) return true;
+  return clean.includes(':');
+}
+
 function buildSingbox({
   privateKey,
   v4,
@@ -155,12 +162,14 @@ function buildSingbox({
   reserved,
   name,
   wssTunnel = false,
+  udpRelaySupported = true,
   tunnel = null,
   region = '',
   strictRegion = false,
 }) {
   const { server, port: serverPort } = splitEndpointHostPort(endpoint, 2408);
   const useDetour = Boolean(wssTunnel && tunnel && tunnel.host && tunnel.uuid);
+  const attachEndpointDetour = Boolean(useDetour && udpRelaySupported !== false);
   const regionCode = normalizeRegionCode(region);
   const regionMeta = regionCode ? getRegionMeta(regionCode) : null;
   const tunnelTag = regionMeta ? `${WSS_TUNNEL_TAG}-${regionMeta.code}` : WSS_TUNNEL_TAG;
@@ -171,7 +180,7 @@ function buildSingbox({
     tag: name,
     system: false,
     mtu: 1280,
-    address: [v4, v6],
+    address: [v4, v6].filter(Boolean),
     private_key: privateKey,
     peers: [
       {
@@ -183,7 +192,7 @@ function buildSingbox({
         reserved,
       },
     ],
-    ...(useDetour ? { detour: tunnelTag } : {}),
+    ...(attachEndpointDetour ? { detour: tunnelTag } : {}),
   };
 
   const outbounds = [];
@@ -200,52 +209,61 @@ function buildSingbox({
     );
   }
   outbounds.push({ type: 'direct', tag: 'direct' });
-  outbounds.push({ type: 'dns', tag: 'dns-out' });
 
-  // When user picks a specific landing country (e.g. US/JP/HK/SG/GB/EG) and enables WSS tunnel,
-  // expose a selector that lets them either tunnel WireGuard through that country's WSS exit
-  // or use the direct regional WSS exit for TCP traffic on CF Workers / Pages.
-  const finalOutbound = useDetour && regionMeta
-    ? `${name} · 切换控制`
-    : name;
-  if (useDetour && regionMeta) {
+  // Build selector when country routing is selected OR when Cloudflare platform requires
+  // safe switching between Direct WARP UDP and TCP-443 VLESS WSS TLS 1.3 regional exit.
+  const needsSelector = Boolean(useDetour && (regionMeta || !attachEndpointDetour));
+  const finalOutbound = needsSelector ? `${name} · 切换控制` : name;
+  if (needsSelector) {
+    const preferTunnelDefault = Boolean(!attachEndpointDetour && regionMeta);
     outbounds.unshift({
       type: 'selector',
       tag: finalOutbound,
-      outbounds: [name, tunnelTag],
-      default: name,
+      outbounds: preferTunnelDefault ? [tunnelTag, name] : [name, tunnelTag],
+      default: preferTunnelDefault ? tunnelTag : name,
     });
   }
+
+  const bootstrapDomains = [
+    ...new Set([server, useDetour ? tunnel.host : ''].filter((h) => h && !isIpAddress(h))),
+  ];
+  const dnsRules = [];
+  if (bootstrapDomains.length) {
+    dnsRules.push({ domain: bootstrapDomains, server: 'direct-dns' });
+  }
+  dnsRules.push({ outbound: ['any'], server: 'direct-dns' });
 
   return JSON.stringify(
     {
       log: { level: 'warn' },
-      ...(useDetour
-        ? {
-            dns: {
-              servers: [
-                { tag: 'wg-doh', address: 'https://1.1.1.1/dns-query', detour: finalOutbound },
-                { tag: 'direct-dns', address: '223.5.5.5', detour: 'direct' },
-              ],
-              rules: [
-                { outbound: ['any'], server: 'direct-dns' },
-                { domain: [tunnel.host], server: 'direct-dns' },
-              ],
-              final: 'wg-doh',
-            },
-          }
-        : {}),
+      dns: {
+        servers: [
+          { tag: 'wg-doh', address: 'https://1.1.1.1/dns-query', detour: finalOutbound },
+          { tag: 'direct-dns', address: 'local', detour: 'direct' },
+        ],
+        rules: dnsRules,
+        final: 'wg-doh',
+        strategy: 'prefer_ipv4',
+      },
+      inbounds: [
+        {
+          type: 'tun',
+          tag: 'tun-in',
+          address: ['172.19.0.1/30', 'fdfe:dcba:9876::1/126'],
+          mtu: 1400,
+          auto_route: true,
+          strict_route: false,
+          stack: 'mixed',
+        },
+      ],
       endpoints: [wgEndpoint],
       outbounds,
       route: {
-        ...(useDetour
-          ? {
-              rules: [
-                { protocol: 'dns', outbound: 'dns-out' },
-                { ip_is_private: true, outbound: 'direct' },
-              ],
-            }
-          : {}),
+        rules: [
+          { action: 'sniff' },
+          { protocol: 'dns', action: 'hijack-dns' },
+          { ip_is_private: true, outbound: 'direct' },
+        ],
         final: finalOutbound,
         auto_detect_interface: true,
       },
@@ -257,13 +275,14 @@ function buildSingbox({
 
 function buildShareLink({ privateKey, v4, v6, peerPublicKey, endpoint, reserved, name }) {
   const { server, port } = splitEndpointHostPort(endpoint, 2408);
+  const uriHost = server.includes(':') && !server.startsWith('[') ? `[${server}]` : server;
   const params = new URLSearchParams({
-    address: `${v4},${v6}`,
+    address: [v4, v6].filter(Boolean).join(','),
     publickey: peerPublicKey,
     reserved: reserved.join(','),
     mtu: '1280',
   });
-  return `wireguard://${encodeURIComponent(privateKey)}@${server}:${port}/?${params.toString()}#${encodeURIComponent(name)}`;
+  return `wireguard://${encodeURIComponent(privateKey)}@${uriHost}:${port}/?${params.toString()}#${encodeURIComponent(name)}`;
 }
 
 function buildQrSvg(conf) {
@@ -310,6 +329,7 @@ export function buildWarpProfileBundle(profile, options = {}) {
   const regionMeta = regionCode ? getRegionMeta(regionCode) : null;
   const strictRegion = Boolean(options.strictRegion);
   const wssTunnel = Boolean(options.wssTunnel);
+  const udpRelaySupported = options.udpRelaySupported !== false;
   const tunnel = options.tunnel || null;
   const baseName = options.name || '北极狐-WARP';
   const name = regionMeta ? `${baseName}-${regionMeta.flag}${regionMeta.name}` : `${baseName}-Cloudflare`;
@@ -333,6 +353,7 @@ export function buildWarpProfileBundle(profile, options = {}) {
     reserved,
     name,
     wssTunnel,
+    udpRelaySupported,
     tunnel,
     region: regionMeta ? regionMeta.code : '',
     strictRegion,
@@ -340,6 +361,11 @@ export function buildWarpProfileBundle(profile, options = {}) {
   const conf = buildConf(renderProfile);
   const link = buildShareLink(renderProfile);
   const regionInfo = buildRegionSummary(regionMeta ? regionMeta.code : '', options.regionExits, strictRegion);
+  const safeSuffix = regionMeta ? `-${regionMeta.code.toLowerCase()}` : '';
+  // Official WireGuard for Android enforces <= 15 ASCII chars for tunnel filename stem
+  const confFileName = `bjh-warp${safeSuffix}.conf`;
+  const zipFileName = `bjh-warp${safeSuffix}.zip`;
+  const singboxFileName = `beijihu-warp-singbox${safeSuffix}.json`;
 
   return {
     name,
@@ -350,8 +376,12 @@ export function buildWarpProfileBundle(profile, options = {}) {
     privateKey,
     reserved,
     wssTunnel,
+    udpRelaySupported,
     region: regionInfo.code,
     regionInfo,
+    confFileName,
+    zipFileName,
+    singboxFileName,
     conf,
     wireguardConf: conf,
     singbox: buildSingbox(renderProfile),
