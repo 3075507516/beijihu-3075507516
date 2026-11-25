@@ -5,6 +5,7 @@ import path from 'node:path';
 import { createApp } from './src/app.js';
 import {
   nodeConnect,
+  nodeUdpConnect,
   createNodeWebSocketBridge,
   createDiskKv,
   nodeRequestToWeb,
@@ -12,7 +13,7 @@ import {
 } from './src/node-runtime.js';
 
 const platform = process.env.DEPLOY_PLATFORM || 'docker';
-const { handleFetch } = createApp({ connect: nodeConnect, platform });
+const { handleFetch } = createApp({ connect: nodeConnect, udpConnect: nodeUdpConnect, platform });
 
 const dataDir = process.env.DATA_DIR || '';
 const kvFile = process.env.KV_FILE || (dataDir ? path.join(dataDir, 'kv.json') : '');

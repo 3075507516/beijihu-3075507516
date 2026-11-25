@@ -4,6 +4,8 @@
 //   - Optional persistent JSON disk KV store (`DATA_DIR` / `KV_FILE`)
 //   - Node IncomingMessage <-> Web Fetch Request/Response bridge
 import net from 'node:net';
+import dgram from 'node:dgram';
+import dns from 'node:dns';
 import crypto from 'node:crypto';
 import fs from 'node:fs/promises';
 import path from 'node:path';
@@ -106,6 +108,137 @@ export function nodeConnect({ hostname, port }) {
     writable,
     close() {
       if (!socket.destroyed) socket.destroy();
+    },
+  };
+}
+
+export function nodeUdpConnect({ hostname, port }) {
+  const targetPort = Number(port);
+  let udp = null;
+  let closed = false;
+  let controllerRef = null;
+  let settleOpened;
+  let rejectOpened;
+
+  const opened = new Promise((resolve, reject) => {
+    settleOpened = resolve;
+    rejectOpened = reject;
+  });
+
+  const readable = new ReadableStream({
+    start(controller) {
+      controllerRef = controller;
+    },
+    cancel() {
+      closed = true;
+      if (udp) {
+        try {
+          udp.close();
+        } catch {
+          // ignore
+        }
+      }
+    },
+  });
+
+  const writable = new WritableStream({
+    async write(chunk) {
+      await opened;
+      if (closed || !udp) throw new Error('UDP socket closed');
+      const buf = chunk instanceof Uint8Array ? Buffer.from(chunk.buffer, chunk.byteOffset, chunk.byteLength) : Buffer.from(chunk);
+      await new Promise((resolve, reject) => {
+        udp.send(buf, (err) => {
+          if (err) reject(err);
+          else resolve();
+        });
+      });
+    },
+    close() {
+      closed = true;
+      if (udp) {
+        try {
+          udp.close();
+        } catch {
+          // ignore
+        }
+      }
+    },
+    abort() {
+      closed = true;
+      if (udp) {
+        try {
+          udp.close();
+        } catch {
+          // ignore
+        }
+      }
+    },
+  });
+
+  (async () => {
+    try {
+      let targetIp = String(hostname || '').replace(/^\[|\]$/g, '');
+      let family = net.isIP(targetIp);
+      if (!family) {
+        const res = await dns.promises.lookup(targetIp);
+        targetIp = res.address;
+        family = res.family;
+      }
+      if (closed) return;
+
+      udp = dgram.createSocket(family === 6 ? 'udp6' : 'udp4');
+      udp.on('message', (msg) => {
+        if (closed || !controllerRef) return;
+        try {
+          controllerRef.enqueue(new Uint8Array(msg.buffer, msg.byteOffset, msg.byteLength));
+        } catch {
+          // stream cancelled
+        }
+      });
+      udp.once('close', () => {
+        closed = true;
+        if (controllerRef) {
+          try {
+            controllerRef.close();
+          } catch {
+            // already closed
+          }
+        }
+      });
+      udp.on('error', (err) => {
+        if (!udp) return;
+        rejectOpened(err);
+        if (controllerRef && !closed) {
+          closed = true;
+          try {
+            controllerRef.error(err);
+          } catch {
+            // ignore
+          }
+        }
+      });
+      udp.connect(targetPort, targetIp, () => {
+        settleOpened();
+      });
+    } catch (err) {
+      closed = true;
+      rejectOpened(err);
+    }
+  })();
+
+  return {
+    opened,
+    readable,
+    writable,
+    close() {
+      closed = true;
+      if (udp) {
+        try {
+          udp.close();
+        } catch {
+          // ignore
+        }
+      }
     },
   };
 }
@@ -285,6 +418,9 @@ export function createNodeWebSocketBridge(req, rawSocket, head = Buffer.alloc(0)
     rawSocket.on('data', (chunk) => {
       rxBuf = rxBuf.length ? Buffer.concat([rxBuf, chunk]) : Buffer.from(chunk);
       parseFrames();
+    });
+    rawSocket.once('end', () => {
+      serverSocket.close(1000);
     });
     rawSocket.once('close', () => {
       if (readyState !== 3) {

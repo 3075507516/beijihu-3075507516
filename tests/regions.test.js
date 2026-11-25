@@ -169,6 +169,23 @@ test('loadRuntimeSettings and saveRuntimeSettings merge env defaults with KV per
 
   assert.equal(sanitizeDomainInput('https://edge.example.com:8443/sub/test'), 'edge.example.com');
   assert.equal(sanitizeDomainInput('  my.domain.org/ '), 'my.domain.org');
+
+  const wgSaved = await saveRuntimeSettings(mockEnv, {
+    wgWssTunnel: true,
+    wgMultiCountry: true,
+    wgPoolConfig: {
+      directDomains: 'cn,baidu.com',
+      finalPool: 'wg-us',
+      slots: [{ code: 'US', enabled: true, endpoint: '198.51.100.10:51820', publicKey: 'PUB', privateKey: 'PRIV' }],
+    },
+  });
+  const wgReloaded = await loadRuntimeSettings(mockEnv);
+  assert.equal(wgSaved.backend, 'KV');
+  assert.equal(wgReloaded.wgWssTunnel, true);
+  assert.equal(wgReloaded.wgMultiCountry, true);
+  const parsedPool = JSON.parse(wgReloaded.wgPoolConfig);
+  assert.equal(parsedPool.finalPool, 'wg-us');
+  assert.equal(parsedPool.slots.find((s) => s.code === 'US').endpoint, '198.51.100.10:51820');
 });
 
 

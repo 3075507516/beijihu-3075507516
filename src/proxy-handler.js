@@ -13,6 +13,8 @@ import {
   createResilientTcpBridge,
   handleUdpDns,
   handleTrojanUdpDns,
+  createVlessUdpRelay,
+  createTrojanUdpRelay,
   probeEgressIp,
   probeTrueConnection,
   parseProxyList,
@@ -83,7 +85,7 @@ function extractWsOverrides(requestUrl) {
   return out;
 }
 
-export function createProxyRuntime(connectFn) {
+export function createProxyRuntime(connectFn, udpConnectFn = null) {
   async function probeRegionEgress({
     region = '',
     regionExits = {},
@@ -186,6 +188,7 @@ export function createProxyRuntime(connectFn) {
     const earlyData = decodeEarlyData(earlyDataHeader);
 
     let tcpBridge = null;
+    let udpRelay = null;
     let ssCodec = null;
     let protocolMode = 'vless';
     let isDnsQuery = false;
@@ -222,6 +225,7 @@ export function createProxyRuntime(connectFn) {
       cancel() {
         safeCloseWebSocket(server);
         if (tcpBridge) tcpBridge.close();
+        if (udpRelay) udpRelay.close();
       },
     });
 
@@ -268,11 +272,36 @@ export function createProxyRuntime(connectFn) {
 
             if (parsed.isUDP) {
               if (protocolMode === 'trojan') {
-                isDnsQuery = true;
-                await handleTrojanUdpDns(server, initialPayload, opts.dohUrls);
+                if (parsed.remotePort === 53 || !udpConnectFn) {
+                  if (parsed.remotePort !== 53 && !udpConnectFn) {
+                    console.warn(`Non-DNS Trojan UDP requested on non-dgram runtime: ${parsed.remoteAddress}:${parsed.remotePort}`);
+                    safeCloseWebSocket(server);
+                    return;
+                  }
+                  isDnsQuery = true;
+                  await handleTrojanUdpDns(server, initialPayload, opts.dohUrls);
+                } else {
+                  udpRelay = createTrojanUdpRelay({
+                    udpConnectFn,
+                    server,
+                    remoteAddress: parsed.remoteAddress,
+                    remotePort: parsed.remotePort,
+                  });
+                  await udpRelay.write(initialPayload);
+                }
               } else if (parsed.remotePort === 53) {
                 isDnsQuery = true;
                 udpHeaderSent = await handleUdpDns(server, initialPayload, vlessVersion, opts.dohUrls, udpHeaderSent);
+              } else if (udpConnectFn) {
+                udpRelay = createVlessUdpRelay({
+                  udpConnectFn,
+                  server,
+                  remoteAddress: parsed.remoteAddress,
+                  remotePort: parsed.remotePort,
+                  version: vlessVersion,
+                  headerAlreadySent: udpHeaderSent,
+                });
+                await udpRelay.write(initialPayload);
               } else {
                 console.warn(`Non-DNS UDP requested: ${parsed.remoteAddress}:${parsed.remotePort}`);
                 safeCloseWebSocket(server);
@@ -311,6 +340,8 @@ export function createProxyRuntime(connectFn) {
             } else {
               udpHeaderSent = await handleUdpDns(server, chunk, vlessVersion, opts.dohUrls, udpHeaderSent);
             }
+          } else if (udpRelay) {
+            await udpRelay.write(chunk);
           } else if (tcpBridge) {
             if (ssCodec) {
               const plain = await ssCodec.decryptChunk(chunk);
@@ -325,6 +356,7 @@ export function createProxyRuntime(connectFn) {
       } finally {
         safeCloseWebSocket(server);
         if (tcpBridge) tcpBridge.close();
+        if (udpRelay) udpRelay.close();
       }
     })();
 

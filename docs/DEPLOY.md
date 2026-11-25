@@ -227,6 +227,47 @@ Docker 版运行 `server.mjs`，直接由你的 VPS 网卡发起 TCP 出站，**
 
 ---
 
+## 六之二、TCP 真连接修复清单（为什么本版能彻底解决假通/-1ms）
+
+1. **三协议 0-RTT Early Data 全兼容**：`decodeEarlyData` 同步放行 VLESS (`>=24B`)、Trojan (`56位hex + CRLF`) 与 Shadowsocks AEAD（`>=57B`，含盐值首字节为 `0x00` 时的分片等待保护），并强制在 `v2ray-plugin` 中附加 `mux=0`，避免 SMUX 多路复用破坏 SS 流。
+2. **首包 4.5 秒卡死自动故障转移**：代理内核建立 TCP 连接后，若 4500ms 内未收到对端首包（常见于半开黑洞连接），会自动断开并切换下一个 `PROXYIP` / `NAT64` 候选；收到首包后即解除限时，保障长连接下载与流媒体不中断。
+3. **443 / 80 端口自动回退与双模式真连接核验**：
+   - 当 `PROXYIP` 强制写了 `:443`，客户端请求 `http://.../generate_204`（端口 `80`）时，内核会自动追加同主机的 `:80` 回退尝试；
+   - 真连接探测先测 HTTP `200/204`，若中转机仅反代 443 TLS 端口（常见于大量可用社区 `PROXYIP`），会自动切换发送标准 TLS ClientHello (`SNI=cp.cloudflare.com`) 并校验 ServerHello + 证书有效性，不再把可用节点误判为失败，也不再放行 `HTTP 403/502` 假绿灯。
+
+---
+
+## 六之三、WireGuard over HTTPS/TLS 1.3 + WebSocket（TCP 443 防 UDP 封锁）与多国落地池
+
+原生 WireGuard 使用 UDP `2408` / `51820` 端口，特征明显且在受限网络或运营商高峰期极易被直接封锁或限速。
+
+### 1. WireGuard 全流量套壳 HTTPS/TLS 1.3 + WebSocket (TCP 443)
+- 在面板 **「🛡️ WARP 与多国落地池」** 打开开关 **`🔒 WireGuard 全流量走 HTTPS/TLS 1.3 + WebSocket 隧道 (TCP 443)`**（默认开启）。
+- 导出 **sing-box 完整配置** 时，生成的 `warp` 与各国 WireGuard 出站都会绑定前置 `detour: "wss-tls-tunnel"`（基于当前节点同款的 `VLESS + WebSocket + TLS 1.3 TCP 443` 隧道），所有 WireGuard UDP 载荷全部封装进标准 443 HTTPS/WSS 会话中传输。
+- **隐藏源站 IP vs 真实 UDP 中继说明**：
+  - **Docker / Node (`server.mjs`) 部署（推荐搭配 Cloudflare CDN 橙云）**：Node 运行时内置 `nodeUdpConnect` 完整 UDP-over-WSS 中继，客户端走 **Cloudflare CDN TCP 443** 隐藏你的 VPS 本机 IP，服务端解包后转发标准 WireGuard UDP；
+  - **纯 Cloudflare Workers / Pages 部署**：CF Workers 的 `cloudflare:sockets` 不支持向公网任意端口（如 `2408`/`51820`）发送原生 UDP；此时若自建 VPS 仅需把 `wstunnel` / `server.mjs` 部署在 VPS 上，前端域名托管在 Cloudflare 开启橙云（Proxy），即可同样隐藏 VPS 本机 IP 并在 443 端口穿透 UDP。
+
+### 2. 多国 WireGuard 落地 IP 池开关（`wg-us.conf` / `wg-jp.conf` / `wg-hk.conf` / `warp.conf` / `direct`）
+
+> **核心思路**：不要把 WARP 导出的节点当成固定国家出口，而是把多个自建 VPS 的 WireGuard 节点做成不同出口池，再用 **DNS + 策略路由** 把指定域名送进对应节点：
+> - `wg-us.conf` → 美国 VPS，固定落地美国原生/住宅 IP
+> - `wg-jp.conf` → 日本 VPS，固定落地日本 IP
+> - `wg-hk.conf` → 香港 VPS，固定落地香港 IP
+> - `warp.conf` → Cloudflare WARP，出口由 Cloudflare 智能调度
+> - `direct` → 国内域名、本地局域网与 CDN 运维流量直连
+
+#### 面板使用步骤：
+1. 打开开关 **「🌐 开启 WireGuard 多国落地 IP 池与策略路由」**；
+2. 分别粘贴美国、日本、香港（可选新加坡、英国）自建 VPS 的标准 `.conf` 配置（支持自动识别 `PrivateKey` / `Address` / `PublicKey` / `Endpoint` / `MTU` / `Reserved`，或直接从已有 `wg-us.conf` 解析导入）；
+3. 根据需要微调 **🇺🇸/🇯🇵/🇭🇰 国家分流域名**、**⚡ WARP 调度域名**、**🏠 直连域名** 以及 **未命中默认出口池**；
+4. 点击 **「💾 保存并生成多国路由配置」**，即可一键复制或下载：
+   - **完整 `sing-box` 策略路由 JSON**：内置每个国家的专属 DoH DNS 分流规则、`route.rules` 域名分流、WireGuard 出站池与 `wss-tls-tunnel`（TCP 443 WSS 隧道）；
+   - **标准 `.conf` 独立文件**（`wg-us.conf`、`wg-jp.conf`、`wg-hk.conf`、`warp.conf`）；
+   - **原生 `wstunnel` 一键启动命令**（`wss://你的域名:443` 映射本地 UDP，便于 Linux / macOS / 路由器原版 WireGuard 直接使用）。
+
+---
+
 ## 七、是否需要配置自定义域名？（中国大陆重点提示）
 
 - **海外直连环境**：可选。

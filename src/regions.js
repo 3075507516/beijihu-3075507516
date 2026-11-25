@@ -233,21 +233,166 @@ export function summarizeRegions(exitsMap = {}) {
 
 export const BUILTIN_PROXYIPS = [
   { id: 'cmliu', value: 'proxyip.cmliussss.net', label: '综合主线 · cmliu', region: 'GLOBAL', note: '社区默认主线路（自动均衡）' },
-  { id: 'fxxk', value: 'proxyip.fxxk.dedyn.io', label: '经典主线 · fxxk', region: 'GLOBAL', note: 'edgetunnel 经典通用线' },
-  { id: 'us', value: 'proxyip.us.fxxk.dedyn.io', label: '🇺🇸 美国专线', region: 'US', note: '北美优化穿透节点' },
-  { id: 'sg', value: 'proxyip.sg.fxxk.dedyn.io', label: '🇸🇬 新加坡专线', region: 'SG', note: '东南亚低延迟节点' },
-  { id: 'jp', value: 'proxyip.jp.fxxk.dedyn.io', label: '🇯🇵 日本专线', region: 'JP', note: '日本东京/大阪穿透节点' },
-  { id: 'hk', value: 'proxyip.hk.fxxk.dedyn.io', label: '🇭🇰 香港专线', region: 'HK', note: '港台亚太穿透节点' },
-  { id: 'kr', value: 'proxyip.kr.fxxk.dedyn.io', label: '🇰🇷 韩国专线', region: 'KR', note: '首尔线路穿透节点' },
-  { id: 'aliyun', value: 'proxyip.aliyun.fxxk.dedyn.io', label: '☁️ 阿里云专线', region: 'CLOUD', note: '阿里云 BGP 优化穿透' },
-  { id: 'oracle', value: 'proxyip.oracle.fxxk.dedyn.io', label: '☁️ 甲骨文专线', region: 'CLOUD', note: 'Oracle Cloud 穿透节点' },
-  { id: 'do', value: 'proxyip.digitalocean.fxxk.dedyn.io', label: '☁️ DigitalOcean', region: 'CLOUD', note: 'DO 多区穿透节点' },
+  { id: 'us', value: 'proxyip.us.cmliussss.net', label: '🇺🇸 美国专线 · cmliu', region: 'US', note: '北美低延迟穿透节点' },
+  { id: 'sg', value: 'proxyip.sg.cmliussss.net', label: '🇸🇬 新加坡专线 · cmliu', region: 'SG', note: '东南亚主力穿透节点' },
+  { id: 'jp', value: 'proxyip.jp.cmliussss.net', label: '🇯🇵 日本专线 · cmliu', region: 'JP', note: '日本东京优化穿透节点' },
+  { id: 'hk', value: 'proxyip.hk.cmliussss.net', label: '🇭🇰 香港专线 · cmliu', region: 'HK', note: '港台亚太高速穿透节点' },
+  { id: 'kr', value: 'proxyip.kr.cmliussss.net', label: '🇰🇷 韩国专线 · cmliu', region: 'KR', note: '首尔线路穿透节点' },
+  { id: 'de', value: 'proxyip.de.cmliussss.net', label: '🇩🇪 德国专线 · cmliu', region: 'DE', note: '欧洲法兰克福穿透节点' },
+  { id: 'gb', value: 'proxyip.gb.cmliussss.net', label: '🇬🇧 英国专线 · cmliu', region: 'GB', note: '英国伦敦穿透节点' },
+  { id: 'fxxk', value: 'proxyip.fxxk.dedyn.io', label: '经典备线 · fxxk', region: 'GLOBAL', note: 'edgetunnel 经典通用线' },
+  { id: 'aliyun', value: 'proxyip.aliyun.fxxk.dedyn.io', label: '☁️ 阿里云专线 · fxxk', region: 'CLOUD', note: '阿里云 BGP 优化穿透' },
 ];
 
 export const DEFAULT_PROXYIP = 'proxyip.cmliussss.net,proxyip.fxxk.dedyn.io';
 
+export const DEFAULT_WG_POOL_CONFIG = {
+  directDomains: 'cn,baidu.com,qq.com,weixin.qq.com,taobao.com,jd.com,bilibili.com,163.com,126.com,alicdn.com,cloud.tencent.com,cloudflare.com,dash.cloudflare.com',
+  warpDomains: '',
+  finalPool: 'warp',
+  slots: [
+    {
+      code: 'US',
+      tag: 'wg-us',
+      label: '美国 VPS (wg-us.conf)',
+      enabled: true,
+      mode: 'vps',
+      endpoint: '',
+      publicKey: '',
+      privateKey: '',
+      presharedKey: '',
+      address: '10.8.0.2/32',
+      mtu: 1280,
+      domains: 'openai.com,chatgpt.com,oaistatic.com,oaiusercontent.com,anthropic.com,claude.ai,gemini.google.com,netflix.com,hulu.com,disneyplus.com',
+    },
+    {
+      code: 'JP',
+      tag: 'wg-jp',
+      label: '日本 VPS (wg-jp.conf)',
+      enabled: true,
+      mode: 'vps',
+      endpoint: '',
+      publicKey: '',
+      privateKey: '',
+      presharedKey: '',
+      address: '10.9.0.2/32',
+      mtu: 1280,
+      domains: 'nicovideo.jp,dmm.co.jp,abema.tv,nintendo.co.jp,line.me,pixiv.net,sony.jp',
+    },
+    {
+      code: 'HK',
+      tag: 'wg-hk',
+      label: '香港 VPS (wg-hk.conf)',
+      enabled: true,
+      mode: 'vps',
+      endpoint: '',
+      publicKey: '',
+      privateKey: '',
+      presharedKey: '',
+      address: '10.10.0.2/32',
+      mtu: 1280,
+      domains: 'tvb.com,viu.tv,now.com,hktvmall.com,gov.hk,cathaypacific.com',
+    },
+    {
+      code: 'SG',
+      tag: 'wg-sg',
+      label: '新加坡 VPS (wg-sg.conf)',
+      enabled: false,
+      mode: 'vps',
+      endpoint: '',
+      publicKey: '',
+      privateKey: '',
+      presharedKey: '',
+      address: '10.11.0.2/32',
+      mtu: 1280,
+      domains: 'grab.com,shopee.sg,dbs.com',
+    },
+    {
+      code: 'GB',
+      tag: 'wg-gb',
+      label: '英国 VPS (wg-gb.conf)',
+      enabled: false,
+      mode: 'vps',
+      endpoint: '',
+      publicKey: '',
+      privateKey: '',
+      presharedKey: '',
+      address: '10.12.0.2/32',
+      mtu: 1280,
+      domains: 'bbc.co.uk,bbc.com,channel4.com',
+    },
+  ],
+};
+
+function sanitizeWgPoolConfig(raw) {
+  let parsed = raw;
+  if (typeof raw === 'string') {
+    const trimmed = raw.trim();
+    if (!trimmed) return JSON.stringify(DEFAULT_WG_POOL_CONFIG);
+    try {
+      parsed = JSON.parse(trimmed);
+    } catch {
+      return JSON.stringify(DEFAULT_WG_POOL_CONFIG);
+    }
+  }
+  if (!parsed || typeof parsed !== 'object') {
+    return JSON.stringify(DEFAULT_WG_POOL_CONFIG);
+  }
+  const slotMap = new Map(DEFAULT_WG_POOL_CONFIG.slots.map((s) => [s.code, { ...s }]));
+  if (Array.isArray(parsed.slots)) {
+    for (const item of parsed.slots) {
+      if (!item || typeof item !== 'object') continue;
+      const code = normalizeRegionCode(item.code);
+      if (!code || !getRegionMeta(code)) continue;
+      const baseSlot = slotMap.get(code) || {
+        code,
+        tag: `wg-${code.toLowerCase()}`,
+        label: `${getRegionMeta(code).name} VPS (wg-${code.toLowerCase()}.conf)`,
+        enabled: false,
+        mode: 'vps',
+        endpoint: '',
+        publicKey: '',
+        privateKey: '',
+        presharedKey: '',
+        address: '10.16.0.2/32',
+        mtu: 1280,
+        domains: '',
+      };
+      slotMap.set(code, {
+        ...baseSlot,
+        enabled: item.enabled !== undefined ? Boolean(item.enabled) : baseSlot.enabled,
+        mode: item.mode === 'cf' ? 'cf' : 'vps',
+        endpoint: String(item.endpoint || '').trim(),
+        publicKey: String(item.publicKey || '').trim(),
+        privateKey: String(item.privateKey || '').trim(),
+        presharedKey: String(item.presharedKey || '').trim(),
+        address: String(item.address || baseSlot.address).trim(),
+        mtu: Math.max(1200, Math.min(1500, Number(item.mtu) || baseSlot.mtu || 1280)),
+        domains: String(item.domains ?? baseSlot.domains ?? '').trim(),
+      });
+    }
+  }
+  const safe = {
+    directDomains: String(parsed.directDomains ?? DEFAULT_WG_POOL_CONFIG.directDomains).trim(),
+    warpDomains: String(parsed.warpDomains ?? DEFAULT_WG_POOL_CONFIG.warpDomains).trim(),
+    finalPool: String(parsed.finalPool || 'warp').trim(),
+    slots: Array.from(slotMap.values()),
+  };
+  return JSON.stringify(safe);
+}
+
 const memoryRuntimeSettings = {};
-const RUNTIME_SETTING_KEYS = ['domain', 'preferredIPs', 'proxyIP', 'nat64', 'enableFragment', 'includeNoTls'];
+const RUNTIME_SETTING_KEYS = [
+  'domain',
+  'preferredIPs',
+  'proxyIP',
+  'nat64',
+  'enableFragment',
+  'includeNoTls',
+  'wgWssTunnel',
+  'wgMultiCountry',
+  'wgPoolConfig',
+];
 
 export function sanitizeDomainInput(raw) {
   const s = String(raw || '').trim();
@@ -271,6 +416,9 @@ export async function loadRuntimeSettings(env = {}) {
     nat64: String(env.NAT64 || '').trim(),
     enableFragment: env.ENABLE_FRAGMENT === 'true' || env.ENABLE_FRAGMENT === '1',
     includeNoTls: env.INCLUDE_NOTLS === 'true' || env.INCLUDE_NOTLS === '1',
+    wgWssTunnel: env.WG_WSS_TUNNEL === undefined ? true : env.WG_WSS_TUNNEL === 'true' || env.WG_WSS_TUNNEL === '1',
+    wgMultiCountry: env.WG_MULTI_COUNTRY === 'true' || env.WG_MULTI_COUNTRY === '1',
+    wgPoolConfig: sanitizeWgPoolConfig(env.WG_POOL_CONFIG || DEFAULT_WG_POOL_CONFIG),
   };
 
   let persisted = null;
@@ -299,10 +447,12 @@ export async function loadRuntimeSettings(env = {}) {
   if (persisted && typeof persisted === 'object') {
     for (const k of RUNTIME_SETTING_KEYS) {
       if (persisted[k] !== undefined && persisted[k] !== null) {
-        if (k === 'enableFragment' || k === 'includeNoTls') {
+        if (k === 'enableFragment' || k === 'includeNoTls' || k === 'wgWssTunnel' || k === 'wgMultiCountry') {
           base[k] = Boolean(persisted[k]);
         } else if (k === 'domain') {
           base[k] = sanitizeDomainInput(persisted[k]);
+        } else if (k === 'wgPoolConfig') {
+          base[k] = sanitizeWgPoolConfig(persisted[k]);
         } else {
           base[k] = String(persisted[k]).trim();
         }
@@ -319,10 +469,12 @@ export async function saveRuntimeSettings(env = {}, updates = {}) {
 
   for (const k of RUNTIME_SETTING_KEYS) {
     if (updates[k] === undefined) continue;
-    if (k === 'enableFragment' || k === 'includeNoTls') {
+    if (k === 'enableFragment' || k === 'includeNoTls' || k === 'wgWssTunnel' || k === 'wgMultiCountry') {
       next[k] = Boolean(updates[k]);
     } else if (k === 'domain') {
       next[k] = sanitizeDomainInput(updates[k]);
+    } else if (k === 'wgPoolConfig') {
+      next[k] = sanitizeWgPoolConfig(updates[k]);
     } else {
       next[k] = String(updates[k] ?? '').trim();
     }

@@ -590,5 +590,290 @@ test('probeShadowsocksHeader, detectProxyProtocol, and ShadowsocksAeadCodec roun
   assert.equal(new TextDecoder().decode(decBody), 'HTTP/1.1 204 No Content\r\n\r\n');
 });
 
+import {
+  probeHttpTarget,
+  probeTlsProxyTarget,
+  createVlessUdpRelay,
+  createTrojanUdpRelay,
+} from '../src/vless-core.js';
+
+test('buildDialPlan appends port 80 fallback when targetPort=80 and proxyIP specifies :443', () => {
+  const plan = buildDialPlan({
+    targetHost: 'cp.cloudflare.com',
+    targetPort: 80,
+    proxyIP: '203.0.113.10:443',
+  });
+  assert.deepEqual(
+    plan.map((c) => [c.kind, c.host, c.port]),
+    [
+      ['direct', 'cp.cloudflare.com', 80],
+      ['proxyip', '203.0.113.10', 443],
+      ['proxyip', '203.0.113.10', 80],
+    ],
+  );
+});
+
+test('decodeEarlyData accepts Trojan and Shadowsocks AEAD payloads and chunked 0x00 SS salt waits for full block', async () => {
+  const trojanHash = sha224Hex('trojan-pass');
+  const fakeTrojan = new Uint8Array(64);
+  fakeTrojan.set(new TextEncoder().encode(trojanHash), 0);
+  fakeTrojan[56] = 0x0d;
+  fakeTrojan[57] = 0x0a;
+  assert.ok(decodeEarlyData(Buffer.from(fakeTrojan).toString('base64url')) instanceof Uint8Array);
+
+  const fakeSs = crypto.getRandomValues(new Uint8Array(64));
+  fakeSs[0] = 0x99;
+  assert.ok(decodeEarlyData(Buffer.from(fakeSs).toString('base64url')) instanceof Uint8Array);
+
+  // Split Shadowsocks header whose random salt starts with 0x00 (< 57 bytes) must request more bytes
+  const partialZeroSalt = new Uint8Array(40);
+  partialZeroSalt[0] = 0x00;
+  partialZeroSalt[1] = 0xaa;
+  const ssSpecs = buildShadowsocksKeySpecs(['ss-unit-test-password']);
+  const detected = await detectProxyProtocol(partialZeroSalt, { expectedUUID: UUID, ssSpecs });
+  assert.equal(detected.hasError, true);
+  assert.equal(detected.needMore, true);
+});
+
+test('createResilientTcpBridge fails over when direct socket accepts TCP but stalls with 0 incoming bytes', async () => {
+  const attempts = [];
+  const sentToWs = [];
+  const mockServer = {
+    readyState: 1,
+    send(data) {
+      sentToWs.push(new Uint8Array(data));
+    },
+    close() {},
+  };
+
+  const bridge = await createResilientTcpBridge({
+    connectFn: ({ hostname, port }) => {
+      attempts.push(`${hostname}:${port}`);
+      if (hostname === 'stalled.example') {
+        return {
+          opened: Promise.resolve(),
+          writable: new WritableStream({ write() {} }),
+          readable: new ReadableStream({
+            start() {
+              // Stays open forever without sending a single byte
+            },
+          }),
+          close() {},
+        };
+      }
+      return {
+        opened: Promise.resolve(),
+        writable: new WritableStream({ write() {} }),
+        readable: new ReadableStream({
+          start(controller) {
+            controller.enqueue(new TextEncoder().encode('HTTP/1.1 204 No Content\r\n\r\n'));
+            controller.close();
+          },
+        }),
+        close() {},
+      };
+    },
+    server: mockServer,
+    targetHost: 'stalled.example',
+    targetPort: 443,
+    initialPayload: new TextEncoder().encode('CLIENT_HELLO'),
+    version: new Uint8Array([0]),
+    proxyIP: '203.0.113.55:443',
+    dialTimeoutMs: 500,
+    firstByteTimeoutMs: 40,
+  });
+
+  assert.ok(bridge);
+  await new Promise((r) => setTimeout(r, 120));
+  assert.deepEqual(attempts, ['stalled.example:443', '203.0.113.55:443']);
+  assert.ok(sentToWs.length >= 1);
+  assert.match(new TextDecoder().decode(sentToWs[0].slice(2)), /204 No Content/);
+});
+
+test('probeHttpTarget rejects HTTP 404/500 false positives and probeTlsProxyTarget verifies TLS 443 ProxyIPs', async () => {
+  const http404 = await probeHttpTarget({
+    connectFn: () => ({
+      opened: Promise.resolve(),
+      writable: new WritableStream({ write() {} }),
+      readable: new ReadableStream({
+        start(controller) {
+          controller.enqueue(new TextEncoder().encode('HTTP/1.1 404 Not Found\r\n\r\n'));
+          controller.close();
+        },
+      }),
+      close() {},
+    }),
+    targetHost: 'cp.cloudflare.com',
+    proxyIP: '203.0.113.10:80',
+    allowDirect: false,
+  });
+  assert.equal(http404.ok, false);
+
+  // TLS-only ProxyIP: port 80 closes empty, port 443 returns TLS ServerHello (0x16...0x02) + Cloudflare cert
+  const serverHello = new Uint8Array(1300);
+  serverHello[0] = 0x16;
+  serverHello[1] = 0x03;
+  serverHello[2] = 0x03;
+  serverHello[5] = 0x02;
+  serverHello.set(new TextEncoder().encode('cp.cloudflare.com Cloudflare Inc ECC CA-3'), 60);
+
+  const tlsRes = await probeTrueConnection({
+    connectFn: ({ hostname, port }) => {
+      if (hostname === 'www.gstatic.com') {
+        return {
+          opened: Promise.resolve(),
+          writable: new WritableStream({ write() {} }),
+          readable: new ReadableStream({
+            start(c) {
+              c.enqueue(new TextEncoder().encode('HTTP/1.1 204 No Content\r\n\r\n'));
+              c.close();
+            },
+          }),
+          close() {},
+        };
+      }
+      if (port === 80) {
+        return {
+          opened: Promise.resolve(),
+          writable: new WritableStream({ write() {} }),
+          readable: new ReadableStream({ start(c) { c.close(); } }),
+          close() {},
+        };
+      }
+      return {
+        opened: Promise.resolve(),
+        writable: new WritableStream({ write() {} }),
+        readable: new ReadableStream({
+          start(c) {
+            c.enqueue(serverHello);
+            c.close();
+          },
+        }),
+        close() {},
+      };
+    },
+    testProxyIP: 'tls-only.proxyip.example:443',
+  });
+  assert.equal(tlsRes.ok, true);
+  assert.equal(tlsRes.tlsVerified, true);
+
+  const tlsBad = await probeTlsProxyTarget({
+    connectFn: () => ({
+      opened: Promise.resolve(),
+      writable: new WritableStream({ write() {} }),
+      readable: new ReadableStream({
+        start(c) {
+          c.enqueue(new TextEncoder().encode('HTTP/1.1 400 Bad Request\r\n\r\n'));
+          c.close();
+        },
+      }),
+      close() {},
+    }),
+    proxyIP: 'bad-tls.example:443',
+  });
+  assert.equal(tlsBad.ok, false);
+});
+
+test('createVlessUdpRelay and createTrojanUdpRelay exchange non-53 UDP datagrams cleanly', async () => {
+  const wsSent = [];
+  const mockServer = {
+    readyState: 1,
+    send(buf) {
+      wsSent.push(new Uint8Array(buf));
+    },
+    close() {},
+  };
+
+  let onUpstreamWrite;
+  let ctrl;
+  const mockUdpSocket = {
+    opened: Promise.resolve(),
+    writable: new WritableStream({
+      write(chunk) {
+        if (onUpstreamWrite) onUpstreamWrite(new Uint8Array(chunk));
+        // Echo WireGuard-like packet back with byte[0]=4 (WG response type)
+        const reply = new Uint8Array(chunk.length);
+        reply.set(chunk);
+        reply[0] = 4;
+        ctrl.enqueue(reply);
+      },
+    }),
+    readable: new ReadableStream({
+      start(controller) {
+        ctrl = controller;
+      },
+    }),
+    close() {},
+  };
+
+  const receivedByUdp = [];
+  onUpstreamWrite = (b) => receivedByUdp.push(b);
+
+  const vlessUdp = createVlessUdpRelay({
+    udpConnectFn: () => mockUdpSocket,
+    server: mockServer,
+    remoteAddress: '162.159.192.1',
+    remotePort: 2408,
+  });
+  const wgInit = Uint8Array.from([1, 0, 0, 0, 0xaa, 0xbb]);
+  const vlessFrame = new Uint8Array([0, wgInit.length, ...wgInit]);
+  await vlessUdp.write(vlessFrame);
+  await new Promise((r) => setTimeout(r, 30));
+  vlessUdp.close();
+
+  assert.deepEqual([...receivedByUdp[0]], [...wgInit]);
+  assert.equal(wsSent.length, 1);
+  // First VLESS UDP response starts with [0, 0] + [0, 6] + echoed 6 bytes starting with 4
+  assert.deepEqual([...wsSent[0].slice(0, 5)], [0, 0, 0, 6, 4]);
+
+  // Trojan UDP relay test
+  const trojanWsSent = [];
+  const trojanServer = {
+    readyState: 1,
+    send(b) {
+      trojanWsSent.push(new Uint8Array(b));
+    },
+    close() {},
+  };
+  let tCtrl;
+  const trojanUdpSocket = {
+    opened: Promise.resolve(),
+    writable: new WritableStream({
+      write(chunk) {
+        const reply = new Uint8Array(chunk.length);
+        reply.set(chunk);
+        reply[0] = 2;
+        tCtrl.enqueue(reply);
+      },
+    }),
+    readable: new ReadableStream({
+      start(c) {
+        tCtrl = c;
+      },
+    }),
+    close() {},
+  };
+  const trojanUdp = createTrojanUdpRelay({
+    udpConnectFn: () => trojanUdpSocket,
+    server: trojanServer,
+    remoteAddress: '162.159.192.1',
+    remotePort: 2408,
+  });
+  const trojanFrame = new Uint8Array([
+    1, 162, 159, 192, 1, // ATYP=1 IPv4
+    0x09, 0x68, // Port 2408
+    0x00, 0x04, // Len 4
+    0x0d, 0x0a, // CRLF
+    0x01, 0x11, 0x22, 0x33,
+  ]);
+  await trojanUdp.write(trojanFrame);
+  await new Promise((r) => setTimeout(r, 30));
+  trojanUdp.close();
+
+  assert.equal(trojanWsSent.length, 1);
+  assert.deepEqual([...trojanWsSent[0].slice(0, 12)], [1, 162, 159, 192, 1, 0x09, 0x68, 0, 4, 0x0d, 0x0a, 2]);
+});
+
+
 
 

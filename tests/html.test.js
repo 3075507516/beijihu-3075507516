@@ -70,5 +70,9 @@ test('panel includes 10 built-in PROXYIPs, PROXYIP guide, VLESS landing switchin
   assert.match(workersPanel, /id="protoFilterBar"/);
   assert.match(workersPanel, /id="subTypeSelect"/);
   assert.match(workersPanel, /id="xrayVisionJson"/);
+  assert.match(workersPanel, /id="cfgWgWssTunnel"/);
+  assert.match(workersPanel, /id="cfgWgMultiCountry"/);
+  assert.match(workersPanel, /id="wgMultiCountrySection"/);
+  assert.match(workersPanel, /saveWgPoolBundle/);
   for (const script of scriptsFrom(workersPanel)) assert.doesNotThrow(() => new Function(script));
 });

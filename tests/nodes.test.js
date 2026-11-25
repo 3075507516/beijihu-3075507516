@@ -165,7 +165,7 @@ test('sing-box complete client config includes local HTTP/SOCKS listeners, remot
   assert.equal(config.route.final, config.outbounds[0].tag);
 });
 
-test('Shadowsocks helpers emit SIP002 v2ray-plugin URIs, sing-box JSON, and Clash YAML cleanly', () => {
+test('Shadowsocks helpers emit SIP002 v2ray-plugin URIs, sing-box JSON, and Clash YAML with mux=0 cleanly', () => {
   const link = shadowsocksLink({
     method: 'aes-128-gcm',
     password: 'pw',
@@ -176,6 +176,7 @@ test('Shadowsocks helpers emit SIP002 v2ray-plugin URIs, sing-box JSON, and Clas
     wsPath: '/?ed=2560&region=JP',
   });
   assert.match(link, /^ss:\/\/[A-Za-z0-9_-]+@104\.16\.132\.229:443\/\?plugin=v2ray-plugin/);
+  assert.match(decodeURIComponent(link), /mux=0/);
 
   const cfg = { uuid: UUID, host: 'panel.example.com', ssPassword: 'pw' };
   assert.equal(buildShadowsocksNodes(cfg).length, 12);
@@ -183,10 +184,12 @@ test('Shadowsocks helpers emit SIP002 v2ray-plugin URIs, sing-box JSON, and Clas
   assert.equal(sb.length, 12);
   assert.equal(sb[0].type, 'shadowsocks');
   assert.equal(sb[0].password, 'pw');
+  assert.match(sb[0].plugin_opts, /mux=0/);
 
   const clash = buildClashShadowsocksProxies(cfg);
   assert.match(clash, /type: ss/);
   assert.match(clash, /cipher: aes-128-gcm/);
+  assert.match(clash, /mux: false/);
   assert.match(clash, /proxy-groups:/);
 });
 

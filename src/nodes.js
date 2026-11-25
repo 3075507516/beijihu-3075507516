@@ -112,8 +112,8 @@ export function parsePreferred(envValue) {
 /**
  * 1. [VLESS] Standard Link (WS + TLS or WS plain on HTTP_PORTS)
  */
-export function vlessLink({ uuid, address, port, host, name, wsPath, enableFragment = false }) {
-  const useTls = !HTTP_PORTS.includes(Number(port));
+export function vlessLink({ uuid, address, port, host, name, wsPath, enableFragment = false, tls = undefined }) {
+  const useTls = tls !== undefined ? Boolean(tls) : !HTTP_PORTS.includes(Number(port));
   const params = new URLSearchParams({
     encryption: 'none',
     security: useTls ? 'tls' : 'none',
@@ -135,8 +135,8 @@ export function vlessLink({ uuid, address, port, host, name, wsPath, enableFragm
 /**
  * 2. [Trojan] Standard Link (WS + TLS or WS plain on HTTP_PORTS)
  */
-export function trojanLink({ password, address, port, host, name, wsPath, enableFragment = false }) {
-  const useTls = !HTTP_PORTS.includes(Number(port));
+export function trojanLink({ password, address, port, host, name, wsPath, enableFragment = false, tls = undefined }) {
+  const useTls = tls !== undefined ? Boolean(tls) : !HTTP_PORTS.includes(Number(port));
   const params = new URLSearchParams({
     security: useTls ? 'tls' : 'none',
     ...(useTls
@@ -158,14 +158,14 @@ export function trojanLink({ password, address, port, host, name, wsPath, enable
 /**
  * 3. [Shadowsocks] Standard SIP002 Link with v2ray-plugin (WebSocket + optional TLS)
  */
-export function shadowsocksLink({ method = SS_METHOD, password, address, port, host, name, wsPath }) {
-  const useTls = !HTTP_PORTS.includes(Number(port));
+export function shadowsocksLink({ method = SS_METHOD, password, address, port, host, name, wsPath, tls = undefined }) {
+  const useTls = tls !== undefined ? Boolean(tls) : !HTTP_PORTS.includes(Number(port));
   const userInfo = `${method}:${password}`;
   const base64User = toBase64Url(userInfo);
   const resolvedPath = wsPath || DEFAULT_WS_PATH;
   const pluginOpts = useTls
-    ? `v2ray-plugin;mode=websocket;tls;host=${host};path=${resolvedPath}`
-    : `v2ray-plugin;mode=websocket;host=${host};path=${resolvedPath}`;
+    ? `v2ray-plugin;mode=websocket;tls;mux=0;host=${host};path=${resolvedPath}`
+    : `v2ray-plugin;mode=websocket;mux=0;host=${host};path=${resolvedPath}`;
   const pluginParam = encodeURIComponent(pluginOpts);
   return `ss://${base64User}@${formatUriHost(address)}:${port}/?plugin=${pluginParam}#${encodeURIComponent(name)}`;
 }
@@ -177,7 +177,8 @@ function escapeYaml(str) {
 function resolveEndpoints(cfg) {
   const rawPref = String(cfg.preferred || '').trim();
   if (/^(?:direct|host)$/i.test(rawPref)) {
-    return [{ addr: cfg.host, port: 443, note: '直连入口', tag: 'stable' }];
+    const directPort = Number(cfg.directPort) || 443;
+    return [{ addr: cfg.host, port: directPort, note: '直连入口', tag: 'stable' }];
   }
   const preferred = parsePreferred(cfg.preferred);
   if (preferred.length) return preferred;
@@ -221,7 +222,7 @@ export function buildNodes(cfg) {
     const exitRaw = regionExits[region.code] || '';
     const exitSpec = parseRegionExitSpec(exitRaw);
     const port = Number(p.port) || 443;
-    const tls = !HTTP_PORTS.includes(port);
+    const tls = cfg.directTls === false && port === Number(cfg.directPort) ? false : !HTTP_PORTS.includes(port);
     const indexStr = String(i + 1).padStart(2, '0');
     const landingTag = exitRaw ? `独立落地:${exitSpec.kind.toUpperCase()}` : p.note;
     const name = `北极狐-${indexStr}-${region.flag}${region.name}-${landingTag}`;
@@ -240,7 +241,7 @@ export function buildNodes(cfg) {
       tls,
       wsPath: nodeWsPath,
       isBest: Boolean(exitRaw) || p.tag === 'best' || p.note.includes('优选'),
-      link: vlessLink({ uuid, address: p.addr, port, host, name, wsPath: nodeWsPath, enableFragment }),
+      link: vlessLink({ uuid, address: p.addr, port, host, name, wsPath: nodeWsPath, enableFragment, tls }),
     });
   }
 
@@ -281,7 +282,7 @@ export function buildNodes(cfg) {
     const exitRaw = regionExits[region.code] || '';
     const exitSpec = parseRegionExitSpec(exitRaw);
     const port = Number(p.port) || 443;
-    const tls = !HTTP_PORTS.includes(port);
+    const tls = cfg.directTls === false && port === Number(cfg.directPort) ? false : !HTTP_PORTS.includes(port);
     const indexStr = String(i + 1).padStart(2, '0');
     const landingTag = exitRaw ? `独立落地:${exitSpec.kind.toUpperCase()}` : p.note;
     const name = `北极狐-Trojan-${indexStr}-${region.flag}${region.name}-${landingTag}`;
@@ -308,6 +309,7 @@ export function buildNodes(cfg) {
         name,
         wsPath: nodeWsPath,
         enableFragment,
+        tls,
       }),
     });
   }
@@ -358,7 +360,7 @@ export function buildNodes(cfg) {
     const exitRaw = regionExits[region.code] || '';
     const exitSpec = parseRegionExitSpec(exitRaw);
     const port = Number(p.port) || 443;
-    const tls = !HTTP_PORTS.includes(port);
+    const tls = cfg.directTls === false && port === Number(cfg.directPort) ? false : !HTTP_PORTS.includes(port);
     const indexStr = String(i + 1).padStart(2, '0');
     const landingTag = exitRaw ? `独立落地:${exitSpec.kind.toUpperCase()}` : p.note;
     const name = `北极狐-SS-${indexStr}-${region.flag}${region.name}-${landingTag}`;
@@ -387,6 +389,7 @@ export function buildNodes(cfg) {
         host,
         name,
         wsPath: nodeWsPath,
+        tls,
       }),
     });
   }
@@ -517,7 +520,7 @@ export function buildSingboxOutbounds(cfg) {
       method: n.method || SS_METHOD,
       password: n.password,
       plugin: 'v2ray-plugin',
-      plugin_opts: n.tls !== false ? `tls;host=${cfg.host};path=${path}` : `host=${cfg.host};path=${path}`,
+      plugin_opts: n.tls !== false ? `tls;mux=0;host=${cfg.host};path=${path}` : `mux=0;host=${cfg.host};path=${path}`,
     });
   }
 
@@ -539,7 +542,7 @@ export function buildSingboxShadowsocksOutbounds(cfg) {
       method: n.method || SS_METHOD,
       password: n.password,
       plugin: 'v2ray-plugin',
-      plugin_opts: n.tls !== false ? `tls;host=${cfg.host};path=${path}` : `host=${cfg.host};path=${path}`,
+      plugin_opts: n.tls !== false ? `tls;mux=0;host=${cfg.host};path=${path}` : `mux=0;host=${cfg.host};path=${path}`,
     };
   });
   return JSON.stringify(outbounds, null, 2);
@@ -564,6 +567,7 @@ export function buildClashShadowsocksProxies(cfg) {
     lines.push(`    plugin-opts:`);
     lines.push(`      mode: websocket`);
     lines.push(`      tls: ${useTls ? 'true' : 'false'}`);
+    lines.push(`      mux: false`);
     lines.push(`      host: ${cfg.host}`);
     if (useTls) lines.push(`      servername: ${cfg.host}`);
     lines.push(`      path: "${escapeYaml(n.wsPath || normalizeWsPath(cfg.wsPath))}"`);
@@ -745,6 +749,7 @@ export function buildClashMetaProxies(cfg) {
         yamlLines.push(`    plugin-opts:`);
         yamlLines.push(`      mode: ${p['plugin-opts'].mode}`);
         yamlLines.push(`      tls: ${p['plugin-opts'].tls ? 'true' : 'false'}`);
+        yamlLines.push(`      mux: false`);
         yamlLines.push(`      host: ${p['plugin-opts'].host}`);
         if (p['plugin-opts'].servername) yamlLines.push(`      servername: ${p['plugin-opts'].servername}`);
         yamlLines.push(`      path: "${escapeYaml(p['plugin-opts'].path)}"`);

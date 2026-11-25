@@ -6,8 +6,10 @@ import crypto from 'node:crypto';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
+import dgram from 'node:dgram';
 import {
   nodeConnect,
+  nodeUdpConnect,
   createDiskKv,
   createNodeWebSocketBridge,
   nodeRequestToWeb,
@@ -65,7 +67,7 @@ test('createApp + Node HTTP/WebSocket bridge authenticates, serves nodes, and tu
   await new Promise((resolve) => targetHttp.listen(0, '127.0.0.1', resolve));
   const targetPort = targetHttp.address().port;
 
-  const { handleFetch } = createApp({ connect: nodeConnect, platform: 'docker' });
+  const { handleFetch } = createApp({ connect: nodeConnect, udpConnect: nodeUdpConnect, platform: 'docker' });
   const env = { UUID, PASSWORD: 'test-docker-pass', PREFERRED_IPS: 'direct' };
 
   const proxyServer = http.createServer(async (req, res) => {
@@ -187,7 +189,79 @@ test('createApp + Node HTTP/WebSocket bridge authenticates, serves nodes, and tu
       });
     });
     assert.match(replyText, /DOCKER_TARGET_OK/);
+
+    // 3. Real VLESS UDP-over-WSS tunnel to local UDP server (WireGuard-style non-53 datagram relay)
+    const udpEcho = dgram.createSocket('udp4');
+    udpEcho.on('message', (msg, rinfo) => {
+      udpEcho.send(Buffer.concat([Buffer.from('WG_ACK:'), msg]), rinfo.port, rinfo.address);
+    });
+    await new Promise((resolve) => udpEcho.bind(0, '127.0.0.1', resolve));
+    const udpPort = udpEcho.address().port;
+
+    try {
+      const dgPayload = Buffer.from('WG_HANDSHAKE_INIT');
+      const vlessUdpPkt = Buffer.concat([
+        Buffer.from([0]),
+        Buffer.from(idBytes),
+        Buffer.from([0, 2, (udpPort >> 8) & 0xff, udpPort & 0xff, 1, 127, 0, 0, 1]),
+        Buffer.from([(dgPayload.length >> 8) & 0xff, dgPayload.length & 0xff]),
+        dgPayload,
+      ]);
+
+      const udpReply = await new Promise((resolve, reject) => {
+        const sock = net.createConnection({ host: '127.0.0.1', port: proxyPort });
+        const wsKey = crypto.randomBytes(16).toString('base64');
+        let upgraded = false;
+        let buf = Buffer.alloc(0);
+        const timer = setTimeout(() => {
+          sock.destroy();
+          reject(new Error('UDP WS timeout'));
+        }, 4000);
+
+        sock.on('connect', () => {
+          sock.write(
+            `GET /?ed=2560 HTTP/1.1\r\nHost: 127.0.0.1:${proxyPort}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: ${wsKey}\r\nSec-WebSocket-Version: 13\r\n\r\n`,
+          );
+        });
+        sock.on('data', (data) => {
+          buf = Buffer.concat([buf, data]);
+          if (!upgraded) {
+            const idx = buf.indexOf('\r\n\r\n');
+            if (idx === -1) return;
+            buf = buf.subarray(idx + 4);
+            upgraded = true;
+            const mask = crypto.randomBytes(4);
+            const hdr = Buffer.from([0x82, 0x80 | vlessUdpPkt.length]);
+            const masked = Buffer.from(vlessUdpPkt);
+            for (let i = 0; i < masked.length; i++) masked[i] ^= mask[i & 3];
+            sock.write(Buffer.concat([hdr, mask, masked]));
+          }
+          while (buf.length >= 2) {
+            const opcode = buf[0] & 0x0f;
+            const len = buf[1] & 0x7f;
+            if (buf.length < 2 + len) break;
+            const payload = buf.subarray(2, 2 + len);
+            buf = buf.subarray(2 + len);
+            if (opcode === 0x2) {
+              clearTimeout(timer);
+              sock.destroy();
+              resolve(payload.subarray(4).toString('utf8'));
+              return;
+            }
+          }
+        });
+        sock.on('error', (e) => {
+          clearTimeout(timer);
+          reject(e);
+        });
+      });
+      assert.equal(udpReply, 'WG_ACK:WG_HANDSHAKE_INIT');
+    } finally {
+      await new Promise((resolve) => udpEcho.close(resolve));
+    }
   } finally {
+    proxyServer.closeAllConnections?.();
+    targetHttp.closeAllConnections?.();
     await new Promise((resolve) => proxyServer.close(resolve));
     await new Promise((resolve) => targetHttp.close(resolve));
   }

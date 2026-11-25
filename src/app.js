@@ -30,6 +30,7 @@ import {
 } from './auth.js';
 import {
   BUILTIN_PROXYIPS,
+  DEFAULT_WG_POOL_CONFIG,
   loadRegionExits,
   saveRegionExits,
   summarizeRegions,
@@ -38,7 +39,7 @@ import {
   saveRuntimeSettings,
 } from './regions.js';
 import { loginPage, panelPage } from './html.js';
-import { generateWarpNode, WARP_ENDPOINTS } from './warp.js';
+import { generateWarpNode, parseWireGuardConf, buildWireGuardPoolBundle, WARP_ENDPOINTS } from './warp.js';
 import { camouflage } from './camouflage.js';
 
 function json(data, init = {}) {
@@ -83,8 +84,8 @@ function hasValidOrigin(request) {
   }
 }
 
-export function createApp({ connect, platform = 'cloudflare' } = {}) {
-  const runtime = createProxyRuntime(connect);
+export function createApp({ connect, udpConnect = null, platform = 'cloudflare' } = {}) {
+  const runtime = createProxyRuntime(connect, udpConnect);
 
   async function handleFetch(request, env = {}, wsExtras = null) {
     const userID = env.UUID && isValidUUID(env.UUID) ? env.UUID.toLowerCase() : '';
@@ -159,6 +160,11 @@ export function createApp({ connect, platform = 'cloudflare' } = {}) {
       const count = Math.max(10, Math.min(Number(url.searchParams.get('count')) || 12, 50));
       const regionFilter = url.searchParams.get('region') || '';
       const subStrict = url.searchParams.get('strict') === '1' || strictRegion;
+      const isPlainHttpDocker =
+        (env.DEPLOY_PLATFORM || platform) === 'docker' &&
+        !runtimeSettings.domain &&
+        url.protocol === 'http:' &&
+        Boolean(url.port);
       const body = buildSubscription(
         {
           uuid: subUuid,
@@ -174,6 +180,7 @@ export function createApp({ connect, platform = 'cloudflare' } = {}) {
           enableFragment: runtimeSettings.enableFragment,
           includeNoTls: runtimeSettings.includeNoTls,
           upstreamProxy,
+          ...(isPlainHttpDocker ? { directPort: Number(url.port), directTls: false } : {}),
         },
         type,
       );
@@ -280,6 +287,11 @@ export function createApp({ connect, platform = 'cloudflare' } = {}) {
         const regionExits = await loadRegionExits(env);
         const count = Math.max(10, Math.min(Number(url.searchParams.get('count')) || 12, 50));
         const regionFilter = url.searchParams.get('region') || '';
+        const isPlainHttpDocker =
+          activePlatform === 'docker' &&
+          !runtimeSettings.domain &&
+          url.protocol === 'http:' &&
+          Boolean(url.port);
         const cfg = {
           uuid,
           host,
@@ -294,6 +306,7 @@ export function createApp({ connect, platform = 'cloudflare' } = {}) {
           enableFragment: runtimeSettings.enableFragment,
           includeNoTls: runtimeSettings.includeNoTls,
           upstreamProxy,
+          ...(isPlainHttpDocker ? { directPort: Number(url.port), directTls: false } : {}),
         };
         const nodesData = buildNodes(cfg);
         return json({
@@ -378,7 +391,19 @@ export function createApp({ connect, platform = 'cloudflare' } = {}) {
       if (route === '/api/warp') {
         try {
           const endpoint = url.searchParams.get('endpoint') || WARP_ENDPOINTS[0];
-          const node = await generateWarpNode({ endpoint });
+          const wssParam = url.searchParams.get('wss');
+          const wssTunnel = wssParam === null ? runtimeSettings.wgWssTunnel !== false : wssParam === '1' || wssParam === 'true';
+          const node = await generateWarpNode({
+            endpoint,
+            wssTunnel,
+            tunnel: {
+              uuid: userID,
+              host,
+              server: host,
+              port: 443,
+              wsPath: wsPath ? normalizeWsPath(wsPath) : '/?ed=2560',
+            },
+          });
           return json({
             ok: true,
             ...node,
@@ -388,6 +413,54 @@ export function createApp({ connect, platform = 'cloudflare' } = {}) {
         } catch (e) {
           return json({ ok: false, error: String(e && e.message ? e.message : e) }, { status: 502 });
         }
+      }
+
+      if (route === '/api/wg-pool') {
+        if (request.method === 'POST') {
+          const body = await request.json().catch(() => ({}));
+          if (body && body.action === 'parse') {
+            return json({ ok: true, parsed: parseWireGuardConf(body.conf || '') });
+          }
+          let settings = runtimeSettings;
+          if (body && (body.wgWssTunnel !== undefined || body.wgMultiCountry !== undefined || body.wgPoolConfig !== undefined)) {
+            const saved = await saveRuntimeSettings(env, {
+              ...(body.wgWssTunnel !== undefined ? { wgWssTunnel: Boolean(body.wgWssTunnel) } : {}),
+              ...(body.wgMultiCountry !== undefined ? { wgMultiCountry: Boolean(body.wgMultiCountry) } : {}),
+              ...(body.wgPoolConfig !== undefined ? { wgPoolConfig: body.wgPoolConfig } : {}),
+            });
+            settings = saved.settings;
+            const bundle = buildWireGuardPoolBundle({
+              poolConfig: settings.wgPoolConfig,
+              wssTunnel: settings.wgWssTunnel !== false,
+              warpProfile: body.warpProfile || null,
+              tunnel: {
+                uuid: userID,
+                host,
+                server: host,
+                port: 443,
+                wsPath: wsPath ? normalizeWsPath(wsPath) : '/?ed=2560',
+              },
+            });
+            return json({
+              ok: true,
+              backend: saved.backend,
+              settings,
+              bundle,
+            });
+          }
+        }
+        const bundle = buildWireGuardPoolBundle({
+          poolConfig: runtimeSettings.wgPoolConfig || DEFAULT_WG_POOL_CONFIG,
+          wssTunnel: runtimeSettings.wgWssTunnel !== false,
+          tunnel: {
+            uuid: userID,
+            host,
+            server: host,
+            port: 443,
+            wsPath: wsPath ? normalizeWsPath(wsPath) : '/?ed=2560',
+          },
+        });
+        return json({ ok: true, settings: runtimeSettings, bundle });
       }
 
       if (route === '/api/password' && request.method === 'POST') {

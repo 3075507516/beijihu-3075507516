@@ -54,12 +54,13 @@ npm run lint     # 代码检查
 
 ## 核心功能亮点
 
-- **VLESS / Trojan / Shadowsocks 三协议同端口内核**：WebSocket + TLS 1.3 (`ALPN: http/1.1`) 同端口自动识别 VLESS（含 0-RTT Early Data）、Trojan（SHA-224）与 **Shadowsocks (`aes-128-gcm` + `v2ray-plugin`)**，全面替代传统 SOCKS5。
-- **默认 10 个 Cloudflare 优选 IP + 12 国多节点订阅**：无需手动查找即可开箱生成基于 10 个默认优选 IP 的 12 国订阅（美国、日本、新加坡、香港、英国、埃及等），支持 `?type=all` / `vless` / `trojan` / `ss` 以及 Clash Meta / sing-box 一键导出。
-- **10 个内置可选 `PROXYIP` + 2 阶段真连接诊断**：在控制台一键批量实测 10 个内置社区 `PROXYIP` 并应用，附带详细手把手自获取 `PROXYIP` 教程与 `NAT64=true` 自动兜底，彻底解决 Cloudflare CDN 穿透（`-1ms` / `cp.cloudflare.com` 不通）问题。
-- **一键更换国家落地 IP 与纯度核验**：支持按国家绑定住宅/ISP `socks5://` / `http://` / `proxyip` 落地，配合 `LANDING_FIRST`、`STRICT_REGION` 与真实链路出口 IP/ASN 一键核验。
+- **VLESS / Trojan / Shadowsocks 三协议同端口内核**：WebSocket + TLS 1.3 (`ALPN: http/1.1`) 同端口自动识别 VLESS（含 0-RTT Early Data）、Trojan（支持 `?ed=2560` Early Data 与 SHA-224）与 **Shadowsocks (`aes-128-gcm` + `v2ray-plugin`, `mux=0`)**，并在 TCP 握手后 4.5s 无首包自动触发多级故障转移。
+- **TCP 真连接全链路修复**：严格校验 `HTTP 200/204` 与 TLS 1.2/1.3 Cloudflare 边缘握手双探针；`PROXYIP=ip:443` 在测试 `:80` 连通性时自动回退 `:80`，避免端口失配导致的“假通/-1ms”。
+- **WireGuard over HTTPS/TLS 1.3 + WebSocket（TCP 443 防 UDP 封锁）**：可将全部 WireGuard 流量封装进 TLS 1.3 + WebSocket 隧道（外观完全等同普通 443 网页访问），彻底规避运营商对原生 WireGuard UDP `2408`/`51820` 端口的阻断与 QoS 限速；Docker/Node 版内置完整 UDP-over-WSS 中继，可直接套 Cloudflare 橙云 CDN 隐藏源站 IP。
+- **WireGuard 多国落地 IP 池与 DNS 策略路由开关**：一键开启后可将 `wg-us.conf`（美国 VPS）、`wg-jp.conf`（日本 VPS）、`wg-hk.conf`（香港 VPS）、`warp.conf`（CF 自动调度）与 `direct`（国内/局域网/CDN 运维直连）自动编排进单份 `sing-box` 策略路由配置，既支持 CF CDN 隐藏本机 IP，也支持自建 VPS 固定纯净落地 IP。
+- **默认 10 个 Cloudflare 优选 IP + 10 个可用 `PROXYIP`**：开箱生成 12 国多协议订阅，在控制台一键批量实测 10 个可用 `PROXYIP` 并应用，附带详细手把手自获取教程与 `NAT64=true` 自动兜底。
 - **多平台开箱部署**：原生兼容 Cloudflare Workers、Cloudflare Pages、Docker / Docker Compose (+ Caddy)、Render、Railway、Fly.io 与 Vercel。
 
 ## 文档
 
-- [完整部署、PROXYIP 获取、更换落地 IP 与多平台指南](docs/DEPLOY.md)
+- [完整部署、TCP 真连接、WireGuard over WSS 多国落地池与多平台指南](docs/DEPLOY.md)

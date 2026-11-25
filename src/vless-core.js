@@ -9,6 +9,7 @@
 
 const WS_READY_STATE_OPEN = 1;
 const DEFAULT_DIAL_TIMEOUT_MS = 5000;
+const DEFAULT_FIRST_BYTE_TIMEOUT_MS = 4500;
 const MAX_REPLAY_BYTES = 64 * 1024;
 const DEFAULT_NAT64_PREFIX = '2602:fc59:b0:64::';
 const DEFAULT_DOH_URLS = ['https://1.1.1.1/dns-query', 'https://dns.google/dns-query'];
@@ -68,8 +69,8 @@ function stringifyUUID(arr, offset = 0) {
 }
 
 /**
- * Decode Sec-WebSocket-Protocol early data only if it looks like a VLESS packet.
- * Prevents standard WebSocket subprotocols (e.g. "chat") from corrupting the header.
+ * Decode Sec-WebSocket-Protocol early data when it looks like a VLESS, Trojan, or Shadowsocks AEAD packet.
+ * Prevents standard WebSocket subprotocols (e.g. "chat", "vless") from corrupting the header.
  */
 export function decodeEarlyData(header) {
   if (!header || typeof header !== 'string') return null;
@@ -84,8 +85,21 @@ export function decodeEarlyData(header) {
     for (let i = 0; i < binary.length; i++) {
       bytes[i] = binary.charCodeAt(i);
     }
-    if (bytes[0] !== 0) return null;
-    return bytes;
+    if (bytes[0] === 0) return bytes;
+    if (bytes.length >= 62 && bytes[56] === 0x0d && bytes[57] === 0x0a) {
+      let isHex = true;
+      for (let i = 0; i < 56; i++) {
+        const c = bytes[i];
+        const ok = (c >= 0x30 && c <= 0x39) || (c >= 0x61 && c <= 0x66) || (c >= 0x41 && c <= 0x46);
+        if (!ok) {
+          isHex = false;
+          break;
+        }
+      }
+      if (isHex) return bytes;
+    }
+    if (bytes.length >= 57) return bytes;
+    return null;
   } catch {
     return null;
   }
@@ -833,7 +847,10 @@ export async function detectProxyProtocol(
   if (bytes[0] === 0x00) {
     const vlessRes = processVlessHeader(bytes, expectedUUID);
     if (!vlessRes.hasError || vlessRes.needMore) return vlessRes;
-    if (ssSpecs.length && bytes.byteLength >= 57) {
+    if (ssSpecs.length) {
+      if (bytes.byteLength < 57) {
+        return { hasError: true, needMore: true, message: 'Waiting for Shadowsocks/VLESS header' };
+      }
       const ssRes = await probeShadowsocksHeader(bytes, ssSpecs);
       if (!ssRes.hasError || ssRes.needMore) return ssRes;
     }
@@ -1163,6 +1180,29 @@ async function resolveNat64Target(targetHost, prefix, dohUrls = DEFAULT_DOH_URLS
   return '';
 }
 
+function appendProxyCandidates(candidates, entry, targetPort, scope) {
+  const effectivePort = entry.port || targetPort;
+  const pushOne = (port) => {
+    const exists = candidates.some(
+      (c) => c.kind === 'proxyip' && c.host === entry.host && c.port === port && (c.scope || '') === (scope || ''),
+    );
+    if (!exists) {
+      candidates.push({
+        kind: 'proxyip',
+        host: entry.host,
+        port,
+        ...(scope ? { scope } : {}),
+      });
+    }
+  };
+  pushOne(effectivePort);
+  // If user forced :443 on ProxyIP but client probes HTTP port 80 (e.g. gstatic/cp.cloudflare generate_204),
+  // also try port 80 on the same ProxyIP so plain HTTP doesn't hit a TLS listener.
+  if (Number(targetPort) === 80 && Number(effectivePort) === 443) {
+    pushOne(80);
+  }
+}
+
 export function buildDialPlan({
   targetHost,
   targetPort,
@@ -1194,12 +1234,7 @@ export function buildDialPlan({
       candidates.push({ kind: 'upstream', proxy: parsedRegionUpstream, scope: 'region' });
     }
     for (const entry of regionProxyList) {
-      candidates.push({
-        kind: 'proxyip',
-        host: entry.host,
-        port: entry.port || targetPort,
-        scope: 'region',
-      });
+      appendProxyCandidates(candidates, entry, targetPort, 'region');
     }
     if (regionNat64Prefix) {
       candidates.push({ kind: 'nat64', prefix: regionNat64Prefix, host: targetHost, port: targetPort, scope: 'region' });
@@ -1215,11 +1250,7 @@ export function buildDialPlan({
 
   if (landingFirst && !socks5Relay) {
     for (const entry of proxyList) {
-      candidates.push({
-        kind: 'proxyip',
-        host: entry.host,
-        port: entry.port || targetPort,
-      });
+      appendProxyCandidates(candidates, entry, targetPort, '');
     }
   }
 
@@ -1227,11 +1258,7 @@ export function buildDialPlan({
 
   if (!landingFirst) {
     for (const entry of proxyList) {
-      candidates.push({
-        kind: 'proxyip',
-        host: entry.host,
-        port: entry.port || targetPort,
-      });
+      appendProxyCandidates(candidates, entry, targetPort, '');
     }
     if (!socks5Relay && parsedUpstream) {
       candidates.push({ kind: 'upstream', proxy: parsedUpstream });
@@ -1271,6 +1298,7 @@ export async function createResilientTcpBridge({
   strictRegion = false,
   dohUrls = DEFAULT_DOH_URLS,
   dialTimeoutMs = DEFAULT_DIAL_TIMEOUT_MS,
+  firstByteTimeoutMs = DEFAULT_FIRST_BYTE_TIMEOUT_MS,
 }) {
   const plan = buildDialPlan({
     targetHost,
@@ -1422,8 +1450,34 @@ export async function createResilientTcpBridge({
           }
 
           const reader = socket.readable.getReader();
+          const hasNextCandidate = () => candidateIndex < plan.length;
           while (!closed) {
-            const { value, done } = await reader.read();
+            let readResult;
+            if (!hasIncomingData && hasNextCandidate() && firstByteTimeoutMs > 0) {
+              let fbTimer;
+              let timedOut = false;
+              try {
+                readResult = await Promise.race([
+                  reader.read(),
+                  new Promise((resolve) => {
+                    fbTimer = setTimeout(() => {
+                      timedOut = true;
+                      resolve({ value: null, done: true, timedOut: true });
+                    }, firstByteTimeoutMs);
+                  }),
+                ]);
+              } finally {
+                if (fbTimer) clearTimeout(fbTimer);
+              }
+              if (timedOut) {
+                console.warn(`First-byte stall timeout (${candidate.kind} -> ${candidate.host || candidate.proxy?.host || ''}), failing over`);
+                reader.cancel().catch(() => {});
+                break;
+              }
+            } else {
+              readResult = await reader.read();
+            }
+            const { value, done } = readResult;
             if (done) break;
             if (!value) continue;
             const bytes = toUint8Array(value);
@@ -1704,10 +1758,19 @@ export async function probeEgressIp({
       let total = leftover ? leftover.byteLength : 0;
       const deadline = Date.now() + dialTimeoutMs;
       while (Date.now() < deadline && total < 16384) {
-        const { value, done } = await Promise.race([
-          reader.read(),
-          new Promise((resolve) => setTimeout(() => resolve({ value: null, done: true }), Math.max(200, deadline - Date.now()))),
-        ]);
+        let timer;
+        let value;
+        let done;
+        try {
+          ({ value, done } = await Promise.race([
+            reader.read(),
+            new Promise((resolve) => {
+              timer = setTimeout(() => resolve({ value: null, done: true }), Math.max(200, deadline - Date.now()));
+            }),
+          ]));
+        } finally {
+          if (timer) clearTimeout(timer);
+        }
         if (done) break;
         if (value) {
           const b = toUint8Array(value);
@@ -1787,6 +1850,430 @@ export async function probeEgressIp({
 }
 
 /**
+ * Generic bidirectional UDP relay over WebSocket for VLESS (command=2, port!=53),
+ * used for WireGuard-over-WSS (2408/51820) and arbitrary UDP traffic on Docker/Node runtimes.
+ */
+export function createVlessUdpRelay({
+  udpConnectFn,
+  server,
+  remoteAddress,
+  remotePort,
+  version = new Uint8Array([0]),
+  headerAlreadySent = false,
+}) {
+  let sentHeader = Boolean(headerAlreadySent);
+  let closed = false;
+  let udpSocket = null;
+  let writeChain = Promise.resolve();
+  let rxPending = new Uint8Array(0);
+
+  const startPromise = (async () => {
+    udpSocket = udpConnectFn({ hostname: remoteAddress, port: remotePort });
+    await udpSocket.opened;
+
+    (async () => {
+      try {
+        const reader = udpSocket.readable.getReader();
+        while (!closed) {
+          const { value, done } = await reader.read();
+          if (done) break;
+          if (!value) continue;
+          const payload = toUint8Array(value);
+          if (!payload.byteLength) continue;
+          const lenBuf = new Uint8Array([(payload.byteLength >> 8) & 0xff, payload.byteLength & 0xff]);
+          let out;
+          if (!sentHeader) {
+            sentHeader = true;
+            const vlessHeader = new Uint8Array([version[0] || 0, 0]);
+            out = new Uint8Array(vlessHeader.length + lenBuf.length + payload.byteLength);
+            out.set(vlessHeader, 0);
+            out.set(lenBuf, vlessHeader.length);
+            out.set(payload, vlessHeader.length + lenBuf.length);
+          } else {
+            out = new Uint8Array(lenBuf.length + payload.byteLength);
+            out.set(lenBuf, 0);
+            out.set(payload, lenBuf.length);
+          }
+          if (server.readyState === WS_READY_STATE_OPEN) {
+            server.send(out.buffer);
+          }
+        }
+      } catch (err) {
+        if (!closed) console.warn('VLESS UDP read error:', err?.message || err);
+      } finally {
+        closed = true;
+        if (udpSocket) {
+          try {
+            udpSocket.close();
+          } catch {
+            // ignore
+          }
+        }
+        safeCloseWebSocket(server);
+      }
+    })();
+  })();
+
+  async function write(rawChunk) {
+    const task = writeChain.then(async () => {
+      if (closed) return;
+      await startPromise;
+      const incoming = toUint8Array(rawChunk);
+      if (incoming.byteLength) {
+        const merged = new Uint8Array(rxPending.length + incoming.length);
+        merged.set(rxPending, 0);
+        merged.set(incoming, rxPending.length);
+        rxPending = merged;
+      }
+
+      const writer = udpSocket.writable.getWriter();
+      try {
+        while (rxPending.length >= 2) {
+          const pktLen = (rxPending[0] << 8) | rxPending[1];
+          if (rxPending.length < 2 + pktLen) break;
+          const dgram = rxPending.slice(2, 2 + pktLen);
+          rxPending = rxPending.subarray(2 + pktLen);
+          if (dgram.byteLength > 0) {
+            await writer.write(dgram);
+          }
+        }
+      } finally {
+        try {
+          writer.releaseLock();
+        } catch {
+          // ignore
+        }
+      }
+    });
+    writeChain = task.catch(() => {});
+    return task;
+  }
+
+  function close() {
+    closed = true;
+    if (udpSocket) {
+      try {
+        udpSocket.close();
+      } catch {
+        // ignore
+      }
+      udpSocket = null;
+    }
+  }
+
+  return { write, close };
+}
+
+/**
+ * Generic bidirectional UDP relay over WebSocket for Trojan (command=3, port!=53).
+ * Frame format: [ATYP][ADDR][PORT(2)][LEN(2)][CRLF(2)][Payload]
+ */
+export function createTrojanUdpRelay({ udpConnectFn, server, remoteAddress, remotePort }) {
+  let closed = false;
+  let udpSocket = null;
+  let writeChain = Promise.resolve();
+  let rxPending = new Uint8Array(0);
+  let lastHeaderSlice = null;
+
+  const startPromise = (async () => {
+    udpSocket = udpConnectFn({ hostname: remoteAddress, port: remotePort });
+    await udpSocket.opened;
+
+    (async () => {
+      try {
+        const reader = udpSocket.readable.getReader();
+        while (!closed) {
+          const { value, done } = await reader.read();
+          if (done) break;
+          if (!value || !lastHeaderSlice) continue;
+          const ansBytes = toUint8Array(value);
+          if (!ansBytes.byteLength) continue;
+          const out = new Uint8Array(lastHeaderSlice.length + 4 + ansBytes.length);
+          out.set(lastHeaderSlice, 0);
+          out[lastHeaderSlice.length] = (ansBytes.length >> 8) & 0xff;
+          out[lastHeaderSlice.length + 1] = ansBytes.length & 0xff;
+          out[lastHeaderSlice.length + 2] = 0x0d;
+          out[lastHeaderSlice.length + 3] = 0x0a;
+          out.set(ansBytes, lastHeaderSlice.length + 4);
+          if (server.readyState === WS_READY_STATE_OPEN) {
+            server.send(out.buffer);
+          }
+        }
+      } catch (err) {
+        if (!closed) console.warn('Trojan UDP read error:', err?.message || err);
+      } finally {
+        closed = true;
+        if (udpSocket) {
+          try {
+            udpSocket.close();
+          } catch {
+            // ignore
+          }
+        }
+        safeCloseWebSocket(server);
+      }
+    })();
+  })();
+
+  async function write(rawChunk) {
+    const task = writeChain.then(async () => {
+      if (closed) return;
+      await startPromise;
+      const incoming = toUint8Array(rawChunk);
+      if (incoming.byteLength) {
+        const merged = new Uint8Array(rxPending.length + incoming.length);
+        merged.set(rxPending, 0);
+        merged.set(incoming, rxPending.length);
+        rxPending = merged;
+      }
+
+      const writer = udpSocket.writable.getWriter();
+      try {
+        while (rxPending.length >= 8) {
+          let cursor = 0;
+          const atyp = rxPending[cursor++];
+          if (atyp === 1) cursor += 4;
+          else if (atyp === 3) {
+            if (cursor >= rxPending.length) break;
+            cursor += 1 + rxPending[cursor];
+          } else if (atyp === 4) cursor += 16;
+          else {
+            rxPending = new Uint8Array(0);
+            break;
+          }
+          const addrPortEnd = cursor + 2;
+          if (addrPortEnd + 4 > rxPending.length) break;
+          const pktLen = (rxPending[addrPortEnd] << 8) | rxPending[addrPortEnd + 1];
+          const dataStart = addrPortEnd + 4;
+          if (dataStart + pktLen > rxPending.length) break;
+          lastHeaderSlice = rxPending.slice(0, addrPortEnd);
+          const payload = rxPending.slice(dataStart, dataStart + pktLen);
+          rxPending = rxPending.subarray(dataStart + pktLen);
+          if (payload.byteLength > 0) {
+            await writer.write(payload);
+          }
+        }
+      } finally {
+        try {
+          writer.releaseLock();
+        } catch {
+          // ignore
+        }
+      }
+    });
+    writeChain = task.catch(() => {});
+    return task;
+  }
+
+  function close() {
+    closed = true;
+    if (udpSocket) {
+      try {
+        udpSocket.close();
+      } catch {
+        // ignore
+      }
+      udpSocket = null;
+    }
+  }
+
+  return { write, close };
+}
+
+function buildTlsClientHello(sniHost = 'cp.cloudflare.com') {
+  const sniBytes = new TextEncoder().encode(sniHost);
+  const sniExtPayloadLen = 2 + 1 + 2 + sniBytes.length;
+  const sniExtLen = 4 + sniExtPayloadLen;
+
+  const extraExts = Uint8Array.from([
+    // ec_point_formats (0x000b)
+    0x00, 0x0b, 0x00, 0x02, 0x01, 0x00,
+    // supported_groups (0x000a): x25519, secp256r1
+    0x00, 0x0a, 0x00, 0x06, 0x00, 0x04, 0x00, 0x1d, 0x00, 0x17,
+    // signature_algorithms (0x000d)
+    0x00, 0x0d, 0x00, 0x0a, 0x00, 0x08, 0x04, 0x03, 0x08, 0x04, 0x04, 0x01, 0x05, 0x01,
+  ]);
+  const extsTotalLen = sniExtLen + extraExts.length;
+
+  const cipherSuites = Uint8Array.from([
+    0xc0, 0x2f, // TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256
+    0xc0, 0x2b, // TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256
+    0xcc, 0xa8, // TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256
+    0xcc, 0xa9, // TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256
+    0x00, 0x9c, // TLS_RSA_WITH_AES_128_GCM_SHA256
+  ]);
+
+  const handshakeBodyLen =
+    2 + 32 + 1 + 2 + cipherSuites.length + 2 + 2 + extsTotalLen;
+  const recordLen = 4 + handshakeBodyLen;
+  const pkt = new Uint8Array(5 + recordLen);
+  let i = 0;
+
+  // TLS Record Header
+  pkt[i++] = 0x16;
+  pkt[i++] = 0x03;
+  pkt[i++] = 0x01;
+  pkt[i++] = (recordLen >> 8) & 0xff;
+  pkt[i++] = recordLen & 0xff;
+
+  // Handshake ClientHello
+  pkt[i++] = 0x01;
+  pkt[i++] = (handshakeBodyLen >> 16) & 0xff;
+  pkt[i++] = (handshakeBodyLen >> 8) & 0xff;
+  pkt[i++] = handshakeBodyLen & 0xff;
+
+  // TLS 1.2 Version
+  pkt[i++] = 0x03;
+  pkt[i++] = 0x03;
+
+  // 32 random bytes
+  const rand = new Uint8Array(32);
+  if (typeof crypto !== 'undefined' && typeof crypto.getRandomValues === 'function') {
+    crypto.getRandomValues(rand);
+  }
+  pkt.set(rand, i);
+  i += 32;
+
+  // Session ID len = 0
+  pkt[i++] = 0x00;
+
+  // Cipher Suites
+  pkt[i++] = (cipherSuites.length >> 8) & 0xff;
+  pkt[i++] = cipherSuites.length & 0xff;
+  pkt.set(cipherSuites, i);
+  i += cipherSuites.length;
+
+  // Compression methods: 1 byte [null]
+  pkt[i++] = 0x01;
+  pkt[i++] = 0x00;
+
+  // Extensions length
+  pkt[i++] = (extsTotalLen >> 8) & 0xff;
+  pkt[i++] = extsTotalLen & 0xff;
+
+  // SNI extension (0x0000)
+  pkt[i++] = 0x00;
+  pkt[i++] = 0x00;
+  pkt[i++] = (sniExtPayloadLen >> 8) & 0xff;
+  pkt[i++] = sniExtPayloadLen & 0xff;
+  const serverNameListLen = sniExtPayloadLen - 2;
+  pkt[i++] = (serverNameListLen >> 8) & 0xff;
+  pkt[i++] = serverNameListLen & 0xff;
+  pkt[i++] = 0x00; // host_name
+  pkt[i++] = (sniBytes.length >> 8) & 0xff;
+  pkt[i++] = sniBytes.length & 0xff;
+  pkt.set(sniBytes, i);
+  i += sniBytes.length;
+
+  pkt.set(extraExts, i);
+  return pkt;
+}
+
+/**
+ * Probe TLS 443 SNI passthrough for ProxyIPs that only serve TLS (no plaintext port 80).
+ * Verifies TLS ServerHello + Cloudflare certificate CN/SAN without requiring node:tls.
+ */
+export async function probeTlsProxyTarget({
+  connectFn,
+  proxyIP,
+  sniHost = 'cp.cloudflare.com',
+  dialTimeoutMs = DEFAULT_DIAL_TIMEOUT_MS,
+}) {
+  const list = parseProxyList(proxyIP);
+  const startedAt = Date.now();
+  let lastError = 'No TLS ProxyIP succeeded';
+
+  for (const entry of list) {
+    const port = entry.port || 443;
+    let socket = null;
+    try {
+      socket = await openSocketWithTimeout(connectFn, entry.host, port, dialTimeoutMs);
+      const writer = socket.writable.getWriter();
+      await writer.write(buildTlsClientHello(sniHost));
+      writer.releaseLock();
+
+      const chunks = [];
+      let total = 0;
+      const reader = socket.readable.getReader();
+      const deadline = Date.now() + dialTimeoutMs;
+      while (Date.now() < deadline && total < 8192) {
+        let timer;
+        let value;
+        let done;
+        try {
+          ({ value, done } = await Promise.race([
+            reader.read(),
+            new Promise((resolve) => {
+              timer = setTimeout(() => resolve({ value: null, done: true }), Math.max(200, deadline - Date.now()));
+            }),
+          ]));
+        } finally {
+          if (timer) clearTimeout(timer);
+        }
+        if (done) break;
+        if (value) {
+          const b = toUint8Array(value);
+          chunks.push(b);
+          total += b.byteLength;
+          if (total >= 1200) break;
+        }
+      }
+      try {
+        reader.releaseLock();
+      } catch {
+        // ignore
+      }
+
+      if (total < 10) {
+        lastError = `${entry.host}:${port} TLS returned ${total} bytes`;
+        continue;
+      }
+
+      const merged = new Uint8Array(total);
+      let off = 0;
+      for (const c of chunks) {
+        merged.set(c, off);
+        off += c.byteLength;
+      }
+
+      // Check TLS Handshake (0x16) + ServerHello (0x02)
+      if (merged[0] !== 0x16 || merged[5] !== 0x02) {
+        lastError = `${entry.host}:${port} did not return TLS ServerHello`;
+        continue;
+      }
+
+      const ascii = new TextDecoder('latin1').decode(merged).toLowerCase();
+      const isCloudflareCert = ascii.includes('cloudflare') || ascii.includes('cp.cloudflare.com');
+      if (!isCloudflareCert) {
+        lastError = `${entry.host}:${port} TLS certificate is not Cloudflare (${sniHost})`;
+        continue;
+      }
+
+      return {
+        ok: true,
+        via: 'proxyip',
+        viaTarget: `${entry.host}:${port}`,
+        statusCode: 204,
+        tlsVerified: true,
+        latencyMs: Date.now() - startedAt,
+      };
+    } catch (err) {
+      lastError = err?.message || String(err);
+    } finally {
+      if (socket) {
+        try {
+          socket.close();
+        } catch {
+          // ignore
+        }
+      }
+    }
+  }
+
+  return { ok: false, error: lastError, latencyMs: Date.now() - startedAt };
+}
+
+/**
  * Probe an HTTP target through buildDialPlan to verify real end-to-end TCP + HTTP connectivity
  * (used by True Connection diagnostics and ProxyIP validation).
  */
@@ -1801,6 +2288,7 @@ export async function probeHttpTarget({
   nat64 = '',
   landingFirst = false,
   allowDirect = true,
+  expectedStatuses = null,
   dohUrls = DEFAULT_DOH_URLS,
   dialTimeoutMs = DEFAULT_DIAL_TIMEOUT_MS,
 }) {
@@ -1814,6 +2302,11 @@ export async function probeHttpTarget({
     landingFirst,
   });
   const plan = allowDirect ? fullPlan : fullPlan.filter((c) => c.kind !== 'direct');
+  const validStatuses = Array.isArray(expectedStatuses) && expectedStatuses.length
+    ? expectedStatuses
+    : path.includes('generate_204')
+      ? [200, 204]
+      : [200, 204, 301, 302];
 
   const startedAt = Date.now();
   let lastError = 'No outbound route succeeded';
@@ -1854,10 +2347,19 @@ export async function probeHttpTarget({
       let total = leftover ? leftover.byteLength : 0;
       const deadline = Date.now() + dialTimeoutMs;
       while (Date.now() < deadline && total < 4096) {
-        const { value, done } = await Promise.race([
-          reader.read(),
-          new Promise((resolve) => setTimeout(() => resolve({ value: null, done: true }), Math.max(200, deadline - Date.now()))),
-        ]);
+        let timer;
+        let value;
+        let done;
+        try {
+          ({ value, done } = await Promise.race([
+            reader.read(),
+            new Promise((resolve) => {
+              timer = setTimeout(() => resolve({ value: null, done: true }), Math.max(200, deadline - Date.now()));
+            }),
+          ]));
+        } finally {
+          if (timer) clearTimeout(timer);
+        }
         if (done) break;
         if (value) {
           const b = toUint8Array(value);
@@ -1890,11 +2392,17 @@ export async function probeHttpTarget({
         continue;
       }
 
+      const statusCode = Number(statusMatch[1]);
+      if (!validStatuses.includes(statusCode)) {
+        lastError = `${candidate.kind} (${candidate.host || 'direct'}) returned HTTP ${statusCode}`;
+        continue;
+      }
+
       return {
         ok: true,
         via: candidate.kind,
         viaTarget: candidate.host || candidate.proxy?.host || candidate.prefix || 'direct',
-        statusCode: Number(statusMatch[1]),
+        statusCode,
         latencyMs: Date.now() - startedAt,
       };
     } catch (err) {
@@ -1916,7 +2424,7 @@ export async function probeHttpTarget({
 /**
  * Run a 2-stage True Connection diagnostic:
  *  1) Direct / global outbound to www.gstatic.com/generate_204
- *  2) Cloudflare CDN penetration to cp.cloudflare.com/generate_204 (requires working PROXYIP/Upstream/NAT64)
+ *  2) Cloudflare CDN penetration to cp.cloudflare.com (HTTP :80 with TLS :443 ProxyIP fallback)
  */
 export async function probeTrueConnection({
   connectFn,
@@ -1933,7 +2441,7 @@ export async function probeTrueConnection({
     if (!candidatePlan.length) {
       return { ok: false, error: '无效的 PROXYIP 格式，请使用 ip 或 ip:port' };
     }
-    const probe = await probeHttpTarget({
+    const httpProbe = await probeHttpTarget({
       connectFn,
       targetHost: 'cp.cloudflare.com',
       targetPort: 80,
@@ -1941,19 +2449,39 @@ export async function probeTrueConnection({
       proxyIP: testProxyIP,
       landingFirst: true,
       allowDirect: false,
+      expectedStatuses: [200, 204],
       dohUrls,
     });
-    const proxyOk = Boolean(probe.ok && probe.via === 'proxyip');
+    if (httpProbe.ok && httpProbe.via === 'proxyip') {
+      return {
+        ...httpProbe,
+        ok: true,
+        note: `PROXYIP (${httpProbe.viaTarget}) 成功穿透 Cloudflare CDN (${httpProbe.latencyMs}ms)`,
+      };
+    }
+
+    const tlsProbe = await probeTlsProxyTarget({
+      connectFn,
+      proxyIP: testProxyIP,
+      sniHost: 'cp.cloudflare.com',
+    });
+    if (tlsProbe.ok) {
+      return {
+        ...tlsProbe,
+        ok: true,
+        note: `PROXYIP (${tlsProbe.viaTarget}) 通过 TLS 443 穿透 Cloudflare CDN (${tlsProbe.latencyMs}ms)`,
+      };
+    }
+
     return {
-      ...probe,
-      ok: proxyOk,
-      note: proxyOk
-        ? `PROXYIP (${probe.viaTarget}) 成功穿透 Cloudflare CDN (${probe.latencyMs}ms)`
-        : probe.error || 'PROXYIP 未能成功穿透 Cloudflare CDN',
+      ...httpProbe,
+      ok: false,
+      error: httpProbe.error || tlsProbe.error,
+      note: httpProbe.error || tlsProbe.error || 'PROXYIP 未能成功穿透 Cloudflare CDN',
     };
   }
 
-  const [directGstatic, cfCdnCheck] = await Promise.all([
+  const [directGstatic, rawCfCdnCheck] = await Promise.all([
     probeHttpTarget({
       connectFn,
       targetHost: 'www.gstatic.com',
@@ -1964,6 +2492,7 @@ export async function probeTrueConnection({
       socks5Relay,
       nat64,
       landingFirst,
+      expectedStatuses: [200, 204],
       dohUrls,
     }),
     probeHttpTarget({
@@ -1976,9 +2505,22 @@ export async function probeTrueConnection({
       socks5Relay,
       nat64,
       landingFirst,
+      expectedStatuses: [200, 204],
       dohUrls,
     }),
   ]);
+
+  let cfCdnCheck = rawCfCdnCheck;
+  if (!cfCdnCheck.ok && proxyIP) {
+    const tlsFallback = await probeTlsProxyTarget({
+      connectFn,
+      proxyIP,
+      sniHost: 'cp.cloudflare.com',
+    });
+    if (tlsFallback.ok) {
+      cfCdnCheck = tlsFallback;
+    }
+  }
 
   return {
     ok: directGstatic.ok,
