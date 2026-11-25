@@ -4,6 +4,7 @@ import { FOX_AVATAR } from './avatar.js';
 import { sha224Hex, evpBytesToKey } from './vless-core.js';
 import { BUILTIN_PROXYIPS, POPULAR_REGIONS } from './regions.js';
 import { DEFAULT_PREFERRED, buildXrayVisionTemplate } from './nodes.js';
+import { WARP_ENDPOINTS } from './warp.js';
 
 const escapeHtml = (value) => String(value).replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;').replaceAll('\"', '&quot;').replaceAll("'", '&#39;');
 const bytesToHex = (u8) => Array.from(u8, (b) => b.toString(16).padStart(2, '0')).join('');
@@ -226,13 +227,20 @@ body.theme-light .btn-sm,body.theme-light .card>.theme-toggle{background:#fff;co
         </div>
       </div>
       <div class="meta-item">
-        <div class="meta-label">多协议订阅地址 (VLESS / Trojan / SS)</div>
+        <div class="meta-label">多协议 / 多 CDN 订阅地址 (VLESS / Trojan / SS)</div>
         <div class="meta-value" style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
           <select id="subTypeSelect" class="btn-sm" onchange="updateSubUrl()" aria-label="订阅协议类型">
             <option value="all" selected>综合 (VLESS + Trojan + SS)</option>
             <option value="vless">仅 VLESS</option>
             <option value="trojan">仅 Trojan</option>
             <option value="ss">仅 Shadowsocks</option>
+          </select>
+          <select id="subCdnSelect" class="btn-sm" onchange="onSubCdnChange()" aria-label="订阅 CDN 平台">
+            <option value="" ${!runtimeSettings.cdnMode || runtimeSettings.cdnMode === 'cloudflare' ? 'selected' : ''}>默认 CDN 策略</option>
+            <option value="cloudflare">Cloudflare</option>
+            <option value="tencent" ${runtimeSettings.cdnMode === 'tencent' ? 'selected' : ''}>腾讯云 CDN/EdgeOne</option>
+            <option value="aliyun" ${runtimeSettings.cdnMode === 'aliyun' ? 'selected' : ''}>阿里云 CDN/ESA</option>
+            <option value="all" ${runtimeSettings.cdnMode === 'all' ? 'selected' : ''}>全 CDN 融合</option>
           </select>
           <input type="text" id="subUrl" readonly value="${subPrefix}/sub/${uuid}?type=all&count=12" style="flex:1;min-width:160px;background:transparent;border:none;color:var(--text);font-size:12px;">
           <button class="btn-sm btn-primary" onclick="copyFullSub()">复制订阅</button>
@@ -277,12 +285,19 @@ body.theme-light .btn-sm,body.theme-light .card>.theme-toggle{background:#fff;co
         <span class="pill" onclick="filterProto('trojan',this)">Trojan (WS+TLS)</span>
         <span class="pill" onclick="filterProto('ss',this)">Shadowsocks (WS+TLS)</span>
       </div>
+      <div id="cdnFilterBar" class="filter-bar" style="margin-bottom:8px;">
+        <span style="font-size:12px;color:var(--muted);">按 CDN 平台筛选：</span>
+        <span class="pill active" onclick="filterCdn('ALL',this)">全部 CDN</span>
+        <span class="pill" onclick="filterCdn('cloudflare',this)">☁️ Cloudflare</span>
+        <span class="pill" onclick="filterCdn('tencent',this)">🟦 腾讯云 CDN</span>
+        <span class="pill" onclick="filterCdn('aliyun',this)">🟧 阿里云 CDN</span>
+      </div>
       <div id="regionFilterBar" class="filter-bar">
         <span style="font-size:12px;color:var(--muted);">按国家/地区筛选：</span>
         <span class="pill active" onclick="filterRegion('ALL',this)">全部</span>
       </div>
       <div id="nodeList" class="node-list">加载中…</div>
-      <p class="help-note">默认已为 VLESS / Trojan / Shadowsocks 内置 <strong>10 个 Cloudflare 优选 IP</strong> 并自动分配 12 个热门国家标签。如需切换单个国家的真实出站 IP，请前往「🌍 国家落地 IP 切换」绑定该国出口，或在上方路径加 <code>?region=JP&amp;strict=1</code>。</p>
+      <p class="help-note">默认已为 VLESS / Trojan / Shadowsocks 内置 <strong>10 个 Cloudflare 优选 IP</strong> 并自动分配 12 个热门国家标签，也可在「🇨🇳 大陆优选与 PROXYIP」切换生成 <strong>腾讯云 CDN / EdgeOne</strong> 与 <strong>阿里云 CDN / ESA</strong> 节点（自动兼容国内 CDN WAF）。如需切换单个国家的真实出站 IP，请前往「🌍 国家落地 IP 切换」绑定该国出口。</p>
     </div>
   </div>
 
@@ -363,6 +378,38 @@ body.theme-light .btn-sm,body.theme-light .card>.theme-toggle{background:#fff;co
 
     <div class="card">
       <div class="card-title">
+        <span>☁️ 多 CDN 真连接代理生成（Cloudflare / 腾讯云 CDN·EdgeOne / 阿里云 CDN·ESA）</span>
+        <button class="btn-sm btn-primary" onclick="saveChinaSettings()">💾 保存 CDN 配置并生成节点</button>
+      </div>
+      <p class="help-note" style="margin-top:0;margin-bottom:12px;">支持 VLESS / Trojan / Shadowsocks 直接生成经由 <strong>腾讯云 CDN / EdgeOne</strong> 与 <strong>阿里云 CDN / DCDN / ESA</strong> 加速的有效真连接节点。程序会自动将腾讯云与阿里云节点的 <code>Host/SNI</code> 指向下方域名，并自动移除会触发国内 CDN WAF 拦截的 <code>?ed=2560</code>（<code>Sec-WebSocket-Protocol</code> 大头），让三协议稳定握手通过。</p>
+      <div class="meta-item" style="margin-bottom:12px;">
+        <div class="meta-label">默认节点生成 CDN 模式 (CDN_MODE)</div>
+        <select id="cfgCdnMode" class="btn-sm" style="width:100%;max-width:360px;">
+          <option value="cloudflare" ${!runtimeSettings.cdnMode || runtimeSettings.cdnMode === 'cloudflare' ? 'selected' : ''}>仅 Cloudflare CDN（默认 10 优选 IP）</option>
+          <option value="tencent" ${runtimeSettings.cdnMode === 'tencent' ? 'selected' : ''}>腾讯云 CDN / EdgeOne 专用节点</option>
+          <option value="aliyun" ${runtimeSettings.cdnMode === 'aliyun' ? 'selected' : ''}>阿里云 CDN / DCDN / ESA 专用节点</option>
+          <option value="all" ${runtimeSettings.cdnMode === 'all' ? 'selected' : ''}>全平台 CDN 融合生成（CF + 腾讯云 + 阿里云）</option>
+        </select>
+      </div>
+      <div class="meta-grid" style="margin-bottom:12px;">
+        <div class="meta-item" style="border-color:rgba(59,130,246,0.4);">
+          <div class="meta-label">🟦 腾讯云 CDN / EdgeOne 加速域名 (TENCENT_CDN_DOMAIN)</div>
+          <input class="region-input" id="cfgTencentDomain" type="text" placeholder="例如 tx.yourdomain.com（回源到本服务域名）" value="${escapeHtml(runtimeSettings.tencentDomain || '')}">
+          <div class="meta-label" style="margin-top:6px;">可选腾讯云优选接入 IP / CNAME（留空则直连上方腾讯云加速域名:443）</div>
+          <textarea id="cfgTencentPreferredIPs" rows="3" placeholder="格式：IP:443#腾讯云优选01（逗号或换行分隔，留空自动直连域名）">${escapeHtml(runtimeSettings.tencentPreferredIPs || '')}</textarea>
+        </div>
+        <div class="meta-item" style="border-color:rgba(249,115,22,0.4);">
+          <div class="meta-label">🟧 阿里云 CDN / ESA / DCDN 加速域名 (ALIYUN_CDN_DOMAIN)</div>
+          <input class="region-input" id="cfgAliyunDomain" type="text" placeholder="例如 ali.yourdomain.com（回源到本服务域名）" value="${escapeHtml(runtimeSettings.aliyunDomain || '')}">
+          <div class="meta-label" style="margin-top:6px;">可选阿里云优选接入 IP / CNAME（留空则直连上方阿里云加速域名:443）</div>
+          <textarea id="cfgAliyunPreferredIPs" rows="3" placeholder="格式：IP:443#阿里云优选01（逗号或换行分隔，留空自动直连域名）">${escapeHtml(runtimeSettings.aliyunPreferredIPs || '')}</textarea>
+        </div>
+      </div>
+      <div class="help-note">💡 <strong>腾讯云 / 阿里云 CDN 控制台真连接配置要点：</strong>① 控制台开启 <strong>HTTPS (TLS 1.2/1.3)</strong> 与 <strong>WebSocket</strong> 转发；② 回源 Host 保持为你的源站域名（如 Worker/Docker 域名）；③ 若开启了 URL 参数过滤/缓存去参，请设置为「保留全部 Query/Path」，确保 <code>/region=JP</code> 正常透传。</div>
+    </div>
+
+    <div class="card">
+      <div class="card-title">
         <span>🛡️ 10 个内置可选 PROXYIP 池（一键测速并解决 Cloudflare CDN 穿透）</span>
         <div class="sub-controls">
           <button class="btn-sm" type="button" onclick="selectAllBuiltinProxyIPs(true)">全选</button>
@@ -422,9 +469,7 @@ body.theme-light .btn-sm,body.theme-light .card>.theme-toggle{background:#fff;co
     <div class="card">
       <div class="card-title">
         <span>🛡️ Cloudflare WARP WireGuard 注册与多国落地隧道</span>
-        <div class="sub-controls">
-          <button class="btn-sm btn-primary" onclick="genWarp()">⚡ 注册 / 生成 WARP 节点</button>
-        </div>
+        <span style="font-size:12px;color:var(--muted);">先选模式/避开国家 → 下方配置文件框一键注册生成</span>
       </div>
 
       <div class="meta-grid" style="margin-bottom:14px;">
@@ -434,6 +479,12 @@ body.theme-light .btn-sm,body.theme-light .card>.theme-toggle{background:#fff;co
             <span>全部 WireGuard 流量走 HTTPS/TLS 1.3 + WebSocket (TCP 443) 隧道</span>
           </label>
           <div style="font-size:12px;color:var(--muted);line-height:1.6;">开启后，导出的 <code>sing-box</code> 会把 WireGuard 套入标准 <code>VLESS + WS + TLS 1.3 (TCP 443 / alpn: http/1.1)</code> 隧道中，伪装为普通网页 HTTPS 访问，彻底解决原生 WireGuard UDP 端口被封锁的问题。</div>
+          <div style="margin-top:8px;display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+            <span style="font-size:12px;color:var(--muted);">对端接入地址 (Endpoint)：</span>
+            <select id="warpEndpointSelect" class="btn-sm" onchange="onWarpOptionChange()" aria-label="选择 WARP Endpoint">
+              ${WARP_ENDPOINTS.map((ep, idx) => `<option value="${escapeHtml(ep)}">${escapeHtml(ep)}${idx === 0 ? ' (默认域名)' : ' (优选 Anycast IP · 免 DNS)'}</option>`).join('')}
+            </select>
+          </div>
         </div>
         <div id="warpRegionSection" class="meta-item" style="border-color:rgba(99,102,241,0.45);">
           <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:8px;flex-wrap:wrap;">
@@ -451,24 +502,44 @@ body.theme-light .btn-sm,body.theme-light .card>.theme-toggle{background:#fff;co
         </div>
       </div>
 
+      <div id="warpAvoidSection" class="meta-item" style="margin-bottom:14px;border-color:rgba(245,158,11,0.45);">
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;margin-bottom:8px;">
+          <span style="font-size:13px;font-weight:600;">🚫 WARP 默认智能调度 · 避开指定国家落地 IP</span>
+          <div class="sub-controls">
+            <button class="btn-sm" type="button" onclick="clearAvoidRegions()">清空避开列表</button>
+            <button class="btn-sm btn-primary" type="button" onclick="saveAvoidRegions()">💾 保存避开国家</button>
+          </div>
+        </div>
+        <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-bottom:8px;">
+          <input class="region-input" style="margin:0;flex:1;min-width:200px;" id="warpAvoidRegionsInput" type="text" placeholder="输入需避开的两位国家代码，逗号分隔，例如：CN,HK,RU" value="${escapeHtml((runtimeSettings.warpAvoidRegions || []).join(','))}">
+        </div>
+        <div id="warpAvoidPills" class="filter-bar" style="margin-bottom:8px;"></div>
+        <div id="warpAvoidSaveMsg" class="help-note" style="margin-top:0;margin-bottom:6px;"></div>
+        <div class="help-note" style="margin-top:0;line-height:1.65;">
+          <strong>生效原理：</strong>在「🌐 WARP 默认智能调度」模式下，保存避开国家（如 <code>CN,HK</code>）后，生成的 <code>sing-box</code> 隧道路径会自动附带 <code>/avoid=CN,HK</code> 参数（自动过滤归属被避开国家的 PROXYIP，并优先通过未避开的已配置国家落地出站）。<br>
+          <strong>是否需要绑定 KV 和数据库？</strong><strong>不强制需要</strong>：未绑定 KV/D1 时可保存在当前浏览器本地与运行期内存（或环境变量 <code>WARP_AVOID_REGIONS</code>）；但<strong>如需永久保存、避免重启/重新部署丢失，并在多台设备间同步「历史记录」与「避开国家配置」，则必须绑定 Cloudflare <code>KV</code> 或 <code>D1 数据库 (DB)</code></strong>（Docker 部署挂载 <code>/data</code> 卷即可）。
+        </div>
+      </div>
+
       <div id="warpRegionPills" class="filter-bar" style="margin-bottom:12px;"></div>
 
       <div class="meta-item" style="margin-bottom:14px;">
         <div class="meta-label" style="color:var(--accent);">📘 使用说明：如何让注册的 WireGuard / WARP 节点使用多国落地 IP？</div>
         <div style="font-size:12.5px;line-height:1.75;color:var(--text);">
-          <strong>1. 原生 WARP 调度（默认）：</strong>直接点击右上角 <strong>「⚡ 注册 / 生成 WARP 节点」</strong>，即可免费申请独立 WARP 凭证（含标准 <code>.conf</code>、二维码及新版 <code>sing-box</code> JSON）。<br>
-          <strong>2. 像 VLESS 一样切换指定国家落地（美国 / 日本 / 新加坡 / 香港 / 英国 / 埃及等）：</strong>先在 <strong>「🌍 国家落地 IP 切换」</strong> 页为对应国家填好代理出口（SOCKS5/HTTP/ProxyIP），再在上方下拉框或快捷标签中点选目标国家，并保持开启 <strong>「TCP 443 HTTPS/TLS 1.3 + WS 隧道」</strong>！<br>
-          <strong>3. 切换原理与免重注册：</strong>已注册过凭证后，点选任意国家标签会<strong>直接秒切路径</strong>（如 <code>/region=JP?ed=2560</code>）并在 <code>sing-box</code> 配置中附带 <strong>「切换控制」</strong> 与该国专属 WSS 出口，无需重新向 Cloudflare 注册，也不会丢失原密钥。
+          <strong>1. 原生 WARP 调度（默认）：</strong>点击 WireGuard 标准配置文件框下方的 <strong>「⚡ 注册 / 生成 WARP 节点」</strong>，即可免费申请独立 WARP 凭证（含标准 <code>.conf</code>、<code>.zip</code>、二维码及新版 <code>sing-box</code> 1.12/1.13/1.14+ JSON），并自动存入下方历史记录。<br>
+          <strong>2. 像 VLESS 一样切换指定国家落地：</strong>先在 <strong>「🌍 国家落地 IP 切换」</strong> 页为对应国家填好代理出口（SOCKS5/HTTP/ProxyIP），再在上方下拉框或快捷标签中点选目标国家，并保持开启 <strong>「TCP 443 HTTPS/TLS 1.3 + WS 隧道」</strong>！<br>
+          <strong>3. 切换原理与免重注册：</strong>已注册或从历史载入凭证后，点选任意国家标签、调整避开国家或更换 Endpoint 会<strong>直接秒切配置</strong>，无需重新向 Cloudflare 注册，也不会丢失原密钥。
         </div>
       </div>
 
-      <div id="warpResult" style="display:none;">
+      <div id="warpResult">
         <div class="warp-result-grid">
           <div>
             <div class="meta-label">WireGuard 标准配置文件 (.conf / .zip)</div>
-            <textarea id="warpConf" rows="10" readonly></textarea>
+            <textarea id="warpConf" rows="10" readonly placeholder="点击下方「⚡ 注册 / 生成 WARP 节点」即可免费向 Cloudflare 申请全新 WireGuard 凭证，或从下方历史记录一键载入旧配置…"></textarea>
             <div class="sub-bar">
-              <button class="btn-sm btn-primary" onclick="copyWarpConf()">一键复制 .conf</button>
+              <button class="btn-sm btn-primary" onclick="genWarp()">⚡ 注册 / 生成 WARP 节点</button>
+              <button class="btn-sm" onclick="copyWarpConf()">一键复制 .conf</button>
               <button class="btn-sm" onclick="downloadWarpConf()">⬇️ 下载 .conf 文件</button>
               <button class="btn-sm" onclick="downloadWarpZip()">📦 下载 .zip 压缩包</button>
               <button class="btn-sm" onclick="copyWarpLink()">复制分享链接</button>
@@ -478,20 +549,34 @@ body.theme-light .btn-sm,body.theme-light .card>.theme-toggle{background:#fff;co
           <div class="warp-qr-card">
             <div class="meta-label">WireGuard 客户端扫码导入</div>
             <img id="warpQr" class="warp-qr" alt="WireGuard 配置二维码" style="display:none;">
-            <p id="warpQrNote" class="help-note">二维码编码标准 .conf，不含 WARP reserved 字节；如需防 UDP 封锁及国家落地切换请使用下方 sing-box 配置。</p>
+            <p id="warpQrNote" class="help-note">生成节点或载入历史后自动显示二维码（编码标准 .conf，不含 WARP reserved 字节；如需防 UDP 封锁及国家落地切换请使用下方 sing-box 配置）。</p>
           </div>
         </div>
         <div class="card" style="margin:16px 0 0;padding:14px;">
           <div class="card-title">
-            <span>新版 sing-box WireGuard 配置（支持 Android sing-box/SFA 导入、WSS 443 隧道与多国落地）</span>
+            <span>新版 sing-box WireGuard 配置（兼容 1.12 / 1.13 / 1.14+ 与 Android SFA 导入）</span>
             <div class="sub-controls">
               <button class="btn-sm" onclick="downloadWarpSingbox()">⬇️ 下载 sing-box 配置 (.json)</button>
               <button class="btn-sm btn-primary" onclick="copyText('warpSingbox')">复制 sing-box JSON</button>
             </div>
           </div>
-          <textarea id="warpSingbox" rows="18" readonly>生成 WARP 配置后显示；包含 Cloudflare WARP reserved 字节、Android TUN 入站、DoH 防泄露与多国路径切换。</textarea>
-          <p class="help-note"><strong>安卓手机 (sing-box for Android / SFA) 导入步骤：</strong>点击「⬇️ 下载 sing-box 配置 (.json)」→ 打开 <strong>sing-box (SFA)</strong> → <strong>Profiles → New → Local → Import File</strong> 选择该 <code>.json</code> 文件即可连接（内置 Android TUN <code>address</code>、DNS <code>hijack-dns</code>、WARP <code>reserved</code> 与远程 DoH）。${udpRelaySupported ? '当前运行环境支持完整 UDP-over-WSS 转发，WireGuard UDP 流量将直接通过 443 WSS TLS 1.3 隧道穿透。' : '当前处于 Cloudflare Workers/Pages 无原生 UDP Socket 环境，配置已自动附带「切换控制」选择组，支持在原生 WARP 与 TCP 443 VLESS WSS 多国落地间一键切换（防止出错断连）。'}</p>
+          <textarea id="warpSingbox" rows="18" readonly>生成 WARP 配置后显示；包含新版 typed DNS (type: https / local)、default_domain_resolver、WARP reserved 字节、Android TUN 与多国/避开国家路径切换。</textarea>
+          <p class="help-note"><strong>安卓手机 (sing-box for Android / SFA 1.12–1.14+) 导入步骤：</strong>点击「⬇️ 下载 sing-box 配置 (.json)」→ 打开 <strong>sing-box (SFA)</strong> → <strong>Profiles → New → Local → Import File</strong> 选择该 <code>.json</code> 文件即可连接。配置已升级为新版规范：<code>type: https</code> + <code>type: local</code> DNS（移除已废弃 <code>address</code>、<code>outbound: ["any"]</code> 与空 <code>direct</code> detour）、<code>route.default_domain_resolver</code>、<code>hijack-dns</code> 及 WireGuard <code>domain_resolver</code>。${udpRelaySupported ? '当前运行环境支持完整 UDP-over-WSS 转发，WireGuard UDP 流量将直接通过 443 WSS TLS 1.3 隧道穿透。' : '当前处于 Cloudflare Workers/Pages 无原生 UDP Socket 环境，配置已自动附带「切换控制」选择组，支持在原生 WARP 与 TCP 443 VLESS WSS 多国落地间一键切换（防止出错断连）。'}</p>
         </div>
+      </div>
+
+      <div class="card" style="margin:16px 0 0;padding:14px;">
+        <div class="card-title">
+          <span>🕘 WireGuard &amp; 新版 sing-box 历史记录（保存 / 删除 / 跨设备同步）</span>
+          <div class="sub-controls">
+            <span id="warpHistorySyncBadge" style="font-size:12px;color:var(--muted);">读取历史中…</span>
+            <button class="btn-sm" type="button" onclick="saveCurrentWarpToHistory()">💾 保存当前配置</button>
+            <button class="btn-sm btn-primary" type="button" onclick="syncWarpHistoryNow(true)">🔄 立即云端同步</button>
+            <button class="btn-sm" type="button" onclick="clearWarpHistoryAll()">🧹 清空历史</button>
+          </div>
+        </div>
+        <p class="help-note" style="margin-top:0;margin-bottom:10px;">每次注册新 WARP 节点会自动保存该组凭证、标准 <code>.conf</code> 与新版 <code>sing-box JSON</code>；可随时<strong>一键载入恢复</strong>、单独下载 <code>.conf</code>/<code>.json</code> 或<strong>删除</strong>。绑定 Cloudflare <code>KV</code> / <code>D1 数据库</code>（或 Docker <code>/data</code>）后自动多设备云端同步。</p>
+        <div id="warpHistoryList" class="node-list">正在加载历史记录…</div>
       </div>
     </div>
   </div>
@@ -600,9 +685,12 @@ body.theme-light .btn-sm,body.theme-light .card>.theme-toggle{background:#fff;co
         • 点击 <strong>「⬇️ 下载 .conf 文件」</strong> 或 <strong>「📦 下载 .zip 压缩包」</strong>（压缩包内固定使用符合 Android 内核 15 字符上限的 <code>bjh-warp.conf</code> 命名），在安卓官方 WireGuard App 中点击右下角 <strong>「+ → 从文件或压缩包导入」</strong> 即可；电脑端也可直接导入或微信/相机扫码。<br>
         • <em>适用提醒：</em>官方 WireGuard 客户端只走原生 UDP 2408 端口，不识别 WARP <code>reserved</code> 字节及 WebSocket TLS 伪装，在部分运营商晚高峰或高审查网络下可能被 UDP 限速/屏蔽。</p>
         <p style="margin-top:10px;"><strong>2. 安卓手机 sing-box for Android (SFA) 文件导入（强烈推荐）：</strong><br>
-        • 在注册完成后可选先切换上方 <strong>「🌍 WARP 节点落地国家/地区选择」</strong>（如日本、美国、新加坡等），再点击 <strong>「⬇️ 下载 sing-box 配置 (.json)」</strong>。<br>
-        • 打开安卓端 <strong>sing-box (SFA 1.11+)</strong> → 底部切到 <strong>Profiles</strong> → 点击 <strong>New → Type: Local → Import File</strong> 选择下载的 <code>beijihu-warp-singbox*.json</code>。<br>
-        • 该文件已自动配置好 Android TUN（无冲突 <code>interface_name</code>、<code>stack: mixed</code>、DNS <code>hijack-dns</code>、<code>wg-doh</code> 防泄露以及 WARP <code>reserved</code> 字段）。在 Cloudflare 部署下自带「切换控制」：原生 WARP 与 <code>VLESS + WS + TLS 1.3 (TCP 443)</code> 出口可随时在组内切换；在 Docker / Node VPS 上则直接实现 UDP-over-WSS 443 全套封装。</p>
+        • 在 WireGuard 文本框下方点击注册后，可选先切换上方 <strong>「🌍 WARP 节点落地国家/地区选择」</strong> 或配置 <strong>「🚫 避开指定国家落地 IP」</strong>，再点击 <strong>「⬇️ 下载 sing-box 配置 (.json)」</strong>。<br>
+        • 打开安卓端 <strong>sing-box (SFA 1.12 / 1.13 / 1.14+)</strong> → 底部切到 <strong>Profiles</strong> → 点击 <strong>New → Type: Local → Import File</strong> 选择下载的 <code>beijihu-warp-singbox*.json</code>。<br>
+        • 该文件严格按新版 <code>sing-box 1.12–1.14+</code> 架构生成：采用 Typed DNS（<code>type: https</code> + <code>type: local</code>）、<code>route.default_domain_resolver</code>、<code>hijack-dns</code>、WireGuard <code>domain_resolver</code>、无冲突 Android TUN（省略 <code>interface_name</code>、<code>stack: mixed</code>）以及 WARP <code>reserved</code> 字节；完全移除了已废弃/删除的旧版 <code>address</code>、<code>outbound: ["any"]</code> 与 <code>dns-out</code>。</p>
+        <p style="margin-top:10px;"><strong>3. 历史记录同步、避开国家与多 CDN 生成说明：</strong><br>
+        • <strong>历史记录与避开国家是否需要 KV / 数据库？</strong>未绑定 KV/D1 时可保存在当前浏览器本地与运行期内存；<strong>若需跨设备云端同步 WireGuard/sing-box 历史记录、删除记录同步或永久保存避开国家规则</strong>，建议绑定 Cloudflare <code>KV</code> 或 <code>D1 数据库 (DB)</code>（Docker 挂载 <code>/data</code> 即可）。<br>
+        • <strong>多 CDN 真连接节点（Cloudflare / 腾讯云 CDN·EdgeOne / 阿里云 CDN·ESA）：</strong>在「🇨🇳 大陆优选与 PROXYIP」填入腾讯云或阿里云加速域名（推荐把源站设为你的 Worker/Docker 域名并开启 WebSocket + HTTPS + 保留回源 Host），系统会自动为腾讯云/阿里云节点去掉易触发国内 WAF 拦截的 <code>?ed=2560</code>，生成 VLESS / Trojan / Shadowsocks 三协议真连接节点。</p>
       </div>
     </div>
 
@@ -693,14 +781,19 @@ const TEST_WS_PATH=RAW_WS_PATH.startsWith('/')?RAW_WS_PATH:('/'+RAW_WS_PATH);
 const SUB_PREFIX=${JSON.stringify(subPrefix)};
 const WARP_REGIONS=${JSON.stringify(POPULAR_REGIONS)};
 const WARP_UDP_RELAY_SUPPORTED=${JSON.stringify(Boolean(udpRelaySupported))};
+const WARP_AVOID_PRESETS=['CN','HK','MO','TW','RU','US','JP','SG','KR','DE','GB'];
+const WARP_HISTORY_STORAGE_KEY='bjh-warp-history-v1';
 let selectedWarpRegion=${JSON.stringify(runtimeSettings.warpRegion || '')};
+let avoidWarpRegions=${JSON.stringify(runtimeSettings.warpAvoidRegions || [])};
 let lastWarpProfile = null;
 let lastWarpFiles = { conf: 'bjh-warp.conf', zip: 'bjh-warp.zip', singbox: 'beijihu-warp-singbox.json' };
+let warpHistoryItems = [];
 let allNodes = [];
 let allSsNodes = [];
 let allRegions = [];
 let currentRegionFilter = 'ALL';
 let currentProtoFilter = 'ALL';
+let currentCdnFilter = 'ALL';
 
 function toggleTheme(){const light=document.body.classList.toggle('theme-light');localStorage.setItem('bjh-theme',light?'light':'dark');}
 if(localStorage.getItem('bjh-theme')==='light')document.body.classList.add('theme-light');
@@ -720,14 +813,21 @@ function switchTab(name,button){
 function updateSubUrl(){
   const count = document.getElementById('nodeCountSelect')?.value || '12';
   const subType = document.getElementById('subTypeSelect')?.value || 'all';
+  const subCdn = document.getElementById('subCdnSelect')?.value || '';
   const regionParam = currentRegionFilter !== 'ALL' ? '&region=' + encodeURIComponent(currentRegionFilter) : '';
+  const cdnParam = subCdn ? '&cdn=' + encodeURIComponent(subCdn) : '';
   const el = document.getElementById('subUrl');
-  if(el) el.value = SUB_PREFIX + '/sub/' + TEST_UUID + '?type=' + encodeURIComponent(subType) + '&count=' + count + regionParam;
+  if(el) el.value = SUB_PREFIX + '/sub/' + TEST_UUID + '?type=' + encodeURIComponent(subType) + '&count=' + count + regionParam + cdnParam;
 
   const ssUrlEl = document.getElementById('ssSubUrl');
   if(ssUrlEl){
-    ssUrlEl.value = SUB_PREFIX + '/sub/' + TEST_UUID + '?type=ss&count=' + count + regionParam;
+    ssUrlEl.value = SUB_PREFIX + '/sub/' + TEST_UUID + '?type=ss&count=' + count + regionParam + cdnParam;
   }
+}
+
+function onSubCdnChange(){
+  updateSubUrl();
+  loadNodes();
 }
 
 function onSubConfigChange(){
@@ -740,6 +840,14 @@ function filterProto(proto,button){
   document.querySelectorAll('#protoFilterBar .pill').forEach(p => p.classList.remove('active'));
   if(button) button.classList.add('active');
   renderNodes();
+}
+
+function filterCdn(cdn,button){
+  currentCdnFilter = cdn;
+  document.querySelectorAll('#cdnFilterBar .pill').forEach(p => p.classList.remove('active'));
+  if(button) button.classList.add('active');
+  renderNodes();
+  renderSsNodes();
 }
 
 function filterRegion(code,button){
@@ -786,7 +894,8 @@ async function loadNodes(){
   const container = document.getElementById('nodeList');
   container.innerHTML = '正在生成多区域 VLESS / Trojan / Shadowsocks 节点列表…';
   const count = document.getElementById('nodeCountSelect')?.value || '12';
-  const qs = new URLSearchParams({ count });
+  const subCdn = document.getElementById('subCdnSelect')?.value || '';
+  const qs = new URLSearchParams({ count, ...(subCdn ? { cdn: subCdn } : {}) });
   updateSubUrl();
   try{
     const res = await fetch('${base}/api/nodes?' + qs.toString());
@@ -808,6 +917,7 @@ async function loadNodes(){
     renderRegionGrid();
     renderBuiltinProxyIPs();
     renderWarpRegionPills();
+    renderWarpAvoidPills();
     renderNodes();
     renderSsNodes();
   }catch(e){
@@ -935,6 +1045,9 @@ function getFilteredNodes(){
   if(currentProtoFilter !== 'ALL'){
     filtered = filtered.filter(n => n.type === currentProtoFilter);
   }
+  if(currentCdnFilter !== 'ALL'){
+    filtered = filtered.filter(n => (n.cdn || 'cloudflare') === currentCdnFilter);
+  }
   if(currentRegionFilter !== 'ALL'){
     filtered = filtered.filter(n => n.region === currentRegionFilter);
   }
@@ -956,11 +1069,12 @@ function renderNodes(){
         <div class="node-name">
           <span class="status-dot dot-idle" id="dot-\${i}"></span>
           <span class="tag-badge tag-proto">\${escapeMarkup((n.type || 'vless').toUpperCase())}</span>
+          <span class="tag-badge tag-proto">\${escapeMarkup(n.cdnLabel || 'Cloudflare')}</span>
           <span class="tag-badge tag-proto">\${escapeMarkup((n.regionFlag || '') + ' ' + (n.region || ''))}</span>
           \${n.landingConfigured ? '<span class="tag-badge tag-best">🌍 ' + escapeMarkup((n.landingType || 'PROXY').toUpperCase()) + ' 落地</span>' : ''}
           <span>\${escapeMarkup(n.name)}</span>
         </div>
-        <div class="node-detail">入口: \${escapeMarkup(n.address)}:\${n.port} · TLS: \${n.tls === false ? '无(80)' : 'TLS 1.3'} · 路径: \${escapeMarkup(n.wsPath || TEST_WS_PATH)} <span id="lat-\${i}" style="margin-left:8px;color:var(--muted);"></span></div>
+        <div class="node-detail">入口: \${escapeMarkup(n.address)}:\${n.port} · SNI: \${escapeMarkup(n.sniHost || '')} · TLS: \${n.tls === false ? '无(80)' : 'TLS 1.3'} · 路径: \${escapeMarkup(n.wsPath || TEST_WS_PATH)} <span id="lat-\${i}" style="margin-left:8px;color:var(--muted);"></span></div>
       </div>
       <div class="node-actions">
         <button class="btn-sm" onclick="testTunnel(\${i})">本机测试</button>
@@ -1135,6 +1249,7 @@ async function testCandidateProxyIP(){
 
 async function saveChinaSettings(){
   const msg = document.getElementById('chinaSaveMsg');
+  const cdnMode = document.getElementById('cfgCdnMode')?.value || 'cloudflare';
   const payload = {
     domain: (document.getElementById('cfgDomain')?.value || '').trim(),
     preferredIPs: (document.getElementById('cfgPreferredIPs')?.value || '').trim(),
@@ -1142,6 +1257,11 @@ async function saveChinaSettings(){
     nat64: (document.getElementById('cfgNat64')?.value || '').trim(),
     enableFragment: Boolean(document.getElementById('cfgEnableFragment')?.checked),
     includeNoTls: Boolean(document.getElementById('cfgIncludeNoTls')?.checked),
+    cdnMode,
+    tencentDomain: (document.getElementById('cfgTencentDomain')?.value || '').trim(),
+    tencentPreferredIPs: (document.getElementById('cfgTencentPreferredIPs')?.value || '').trim(),
+    aliyunDomain: (document.getElementById('cfgAliyunDomain')?.value || '').trim(),
+    aliyunPreferredIPs: (document.getElementById('cfgAliyunPreferredIPs')?.value || '').trim(),
   };
   try{
     const res = await fetch('${base}/api/settings', {
@@ -1151,8 +1271,10 @@ async function saveChinaSettings(){
     });
     const d = await res.json();
     if(d.ok){
+      const subCdn = document.getElementById('subCdnSelect');
+      if(subCdn) subCdn.value = cdnMode === 'cloudflare' ? '' : cdnMode;
       msg.style.color = 'var(--green)';
-      msg.textContent = '已保存大陆优化配置 (存储于 ' + d.backend + ')，节点与订阅已即时刷新！';
+      msg.textContent = '已保存大陆与多 CDN 配置 (存储于 ' + d.backend + ')，节点与订阅已即时刷新！';
       showToast('配置已保存并刷新节点');
       await loadNodes();
     }else{
@@ -1259,6 +1381,9 @@ function renderSsNodes(){
   const container = document.getElementById('ssNodeList');
   if(!container) return;
   let filtered = allSsNodes;
+  if(currentCdnFilter !== 'ALL'){
+    filtered = filtered.filter(n => (n.cdn || 'cloudflare') === currentCdnFilter);
+  }
   if(currentRegionFilter !== 'ALL'){
     filtered = filtered.filter(n => n.region === currentRegionFilter);
   }
@@ -1272,11 +1397,12 @@ function renderSsNodes(){
         <div class="node-name">
           <span class="status-dot dot-idle" id="ss-dot-\${i}"></span>
           <span class="tag-badge tag-proto">SS · \${escapeMarkup((n.method || 'aes-128-gcm').toUpperCase())}</span>
+          <span class="tag-badge tag-proto">\${escapeMarkup(n.cdnLabel || 'Cloudflare')}</span>
           <span class="tag-badge tag-proto">\${escapeMarkup((n.regionFlag || '') + ' ' + (n.region || ''))}</span>
           \${n.landingConfigured ? '<span class="tag-badge tag-best">🌍 ' + escapeMarkup((n.landingType || 'PROXY').toUpperCase()) + ' 落地</span>' : ''}
           <span>\${escapeMarkup(n.name)}</span>
         </div>
-        <div class="node-detail">入口: \${escapeMarkup(n.address)}:\${n.port} · 插件: v2ray-plugin (\${n.tls === false ? 'WS 明文 80' : 'WSS TLS 1.3'}) <span id="ss-lat-\${i}" style="margin-left:8px;color:var(--muted);"></span></div>
+        <div class="node-detail">入口: \${escapeMarkup(n.address)}:\${n.port} · SNI: \${escapeMarkup(n.sniHost || '')} · 插件: v2ray-plugin (\${n.tls === false ? 'WS 明文 80' : 'WSS TLS 1.3'}) <span id="ss-lat-\${i}" style="margin-left:8px;color:var(--muted);"></span></div>
       </div>
       <div class="node-actions">
         <button class="btn-sm" onclick="testSsNode(\${i})">本机测试</button>
@@ -1450,17 +1576,108 @@ async function copyText(elemId){
 
 let warpLinkCache = '';
 
+function parseAvoidCodeList(raw){
+  const list = Array.isArray(raw) ? raw : String(raw || '').split(/[\\s,;]+/);
+  const seen = new Set();
+  const out = [];
+  for(const item of list){
+    let cc = String(item || '').trim().toUpperCase();
+    if(cc === 'UK') cc = 'GB';
+    if(!/^[A-Z]{2}$/.test(cc) || seen.has(cc)) continue;
+    seen.add(cc);
+    out.push(cc);
+  }
+  return out;
+}
+
+function renderWarpAvoidPills(){
+  const input = document.getElementById('warpAvoidRegionsInput');
+  const box = document.getElementById('warpAvoidPills');
+  if(!box) return;
+  const active = new Set(parseAvoidCodeList(input ? input.value : avoidWarpRegions));
+  avoidWarpRegions = Array.from(active);
+  const pills = ['<span style="font-size:12px;color:var(--muted);">快捷避开/排除国家代码：</span>'];
+  for(const cc of WARP_AVOID_PRESETS){
+    const on = active.has(cc) ? 'active' : '';
+    const meta = WARP_REGIONS.find((r) => r.code === cc);
+    const label = cc === 'CN' ? '🇨🇳 CN 中国' : cc === 'RU' ? '🇷🇺 RU 俄罗斯' : cc === 'MO' ? '🇲🇴 MO 澳门' : (meta ? (meta.flag + ' ' + cc + ' ' + meta.name) : cc);
+    pills.push(\`<span class="pill \${on}" onclick="toggleAvoidRegion('\${cc}')">\${escapeMarkup(label)}</span>\`);
+  }
+  box.innerHTML = pills.join('');
+}
+
+function toggleAvoidRegion(cc){
+  const input = document.getElementById('warpAvoidRegionsInput');
+  const current = parseAvoidCodeList(input ? input.value : avoidWarpRegions);
+  const next = current.includes(cc) ? current.filter((c) => c !== cc) : [...current, cc];
+  avoidWarpRegions = next;
+  if(input) input.value = next.join(',');
+  renderWarpAvoidPills();
+  updateWarpStatusBanner();
+}
+
+function clearAvoidRegions(){
+  avoidWarpRegions = [];
+  const input = document.getElementById('warpAvoidRegionsInput');
+  if(input) input.value = '';
+  renderWarpAvoidPills();
+  saveAvoidRegions();
+}
+
+async function saveAvoidRegions(){
+  const input = document.getElementById('warpAvoidRegionsInput');
+  const msg = document.getElementById('warpAvoidSaveMsg');
+  avoidWarpRegions = parseAvoidCodeList(input ? input.value : avoidWarpRegions);
+  if(input) input.value = avoidWarpRegions.join(',');
+  renderWarpAvoidPills();
+  updateWarpStatusBanner();
+  try{
+    const res = await fetch('${base}/api/settings', {
+      method: 'POST',
+      headers: {'content-type': 'application/json'},
+      body: JSON.stringify({ warpAvoidRegions: avoidWarpRegions }),
+    });
+    const d = await res.json();
+    if(d.ok){
+      if(msg){
+        msg.style.color = 'var(--green)';
+        msg.textContent = (avoidWarpRegions.length ? ('✅ 已保存避开国家: ' + avoidWarpRegions.join(', ')) : '✅ 已清空避开国家过滤') + '（存储于 ' + d.backend + '）';
+      }
+      showToast('WARP 避开国家配置已保存');
+      await rebuildWarpProfile();
+    }else if(msg){
+      msg.style.color = 'var(--red)';
+      msg.textContent = d.error || '保存失败';
+    }
+  }catch(e){
+    if(msg){
+      msg.style.color = 'var(--red)';
+      msg.textContent = '保存异常: ' + e.message;
+    }
+  }
+}
+
+document.addEventListener('input', (ev) => {
+  if(ev.target && ev.target.id === 'warpAvoidRegionsInput'){
+    renderWarpAvoidPills();
+    updateWarpStatusBanner();
+  }
+});
+
 function updateWarpStatusBanner(){
   const el = document.getElementById('warpRegionStatus');
   if(!el) return;
   const wssEnabled = document.getElementById('cfgWgWssTunnel')?.checked !== false;
   const strictEnabled = Boolean(document.getElementById('warpStrictRegion')?.checked);
+  const avoidList = parseAvoidCodeList(document.getElementById('warpAvoidRegionsInput')?.value || avoidWarpRegions);
   const meta = WARP_REGIONS.find((r) => r.code === selectedWarpRegion);
   const configuredMap = new Map(allRegions.map((r) => [r.code, r]));
   const regInfo = selectedWarpRegion ? configuredMap.get(selectedWarpRegion) : null;
   if(!meta){
-    el.style.color = 'var(--muted)';
-    el.textContent = '当前模式：Cloudflare WARP 默认就近调度' + (wssEnabled ? ' + TCP 443 WSS TLS 1.3 封装' : '（原生 UDP 2408）');
+    el.style.color = avoidList.length ? 'var(--green)' : 'var(--muted)';
+    el.textContent = '当前模式：Cloudflare WARP 默认就近调度' +
+      (avoidList.length ? (' · 🚫 避开 ' + avoidList.join(',')) : '') +
+      (wssEnabled ? ' + TCP 443 WSS TLS 1.3 封装' : '（原生 UDP 2408）');
     return;
   }
   const hasExit = Boolean(regInfo && regInfo.configured);
@@ -1488,6 +1705,273 @@ function renderWarpRegionPills(){
   const sel = document.getElementById('warpRegionSelect');
   if(sel) sel.value = selectedWarpRegion;
   updateWarpStatusBanner();
+}
+
+function readLocalWarpHistory(){
+  try{
+    const raw = localStorage.getItem(WARP_HISTORY_STORAGE_KEY);
+    if(!raw) return [];
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed : [];
+  }catch{
+    return [];
+  }
+}
+
+function writeLocalWarpHistory(items){
+  try{
+    localStorage.setItem(WARP_HISTORY_STORAGE_KEY, JSON.stringify((items || []).slice(0, 30)));
+  }catch{}
+}
+
+function buildWarpHistoryPayload(data){
+  const avoidList = parseAvoidCodeList(data.avoidRegions || avoidWarpRegions);
+  const now = new Date().toISOString();
+  const v4Short = String(data.v4 || '').split('/')[0].replace(/[^0-9a-z]/gi, '').slice(-6) || 'node';
+  const regionSuffix = data.region ? ('-' + data.region) : '';
+  return {
+    id: data.historyId || ('warp-' + Date.now().toString(36) + '-' + v4Short),
+    label: data.name || ('北极狐-WARP' + (regionSuffix || '-Cloudflare')),
+    createdAt: now,
+    updatedAt: now,
+    profile: {
+      privateKey: data.privateKey,
+      v4: data.v4,
+      v6: data.v6,
+      peerPublicKey: data.peerPublicKey,
+      reserved: data.reserved,
+      endpoint: data.endpoint,
+    },
+    options: {
+      region: data.region || '',
+      strictRegion: Boolean(document.getElementById('warpStrictRegion')?.checked),
+      wssTunnel: Boolean(data.wssTunnel),
+      avoidRegions: avoidList,
+      endpoint: data.endpoint || '',
+    },
+    wireguardConf: data.wireguardConf || data.conf || '',
+    singbox: data.singbox || '',
+    wireguardLink: data.wireguardLink || data.link || '',
+    confFileName: data.confFileName || 'bjh-warp.conf',
+    zipFileName: data.zipFileName || 'bjh-warp.zip',
+    singboxFileName: data.singboxFileName || 'beijihu-warp-singbox.json',
+  };
+}
+
+function renderWarpHistory(){
+  const container = document.getElementById('warpHistoryList');
+  if(!container) return;
+  if(!warpHistoryItems.length){
+    container.innerHTML = '<div style="color:var(--muted);padding:14px;text-align:center;">暂无 WireGuard / sing-box 历史记录；点击上方「⚡ 注册 / 生成 WARP 节点」后会自动保存。</div>';
+    return;
+  }
+  container.innerHTML = warpHistoryItems.map((item, idx) => {
+    const opts = item.options || {};
+    const timeStr = item.createdAt ? new Date(item.createdAt).toLocaleString('zh-CN', { hour12: false }) : '未知时间';
+    const regionTag = opts.region ? opts.region : 'WARP 智能';
+    const avoidTag = Array.isArray(opts.avoidRegions) && opts.avoidRegions.length ? (' · 避开 ' + opts.avoidRegions.join(',')) : '';
+    const v4Addr = (item.profile && item.profile.v4) ? item.profile.v4 : '';
+    return \`
+      <div class="node-card">
+        <div class="node-info">
+          <div class="node-name">
+            <span class="tag-badge tag-proto">WG + sing-box</span>
+            <span class="tag-badge tag-best">\${escapeMarkup(regionTag)}\${escapeMarkup(avoidTag)}</span>
+            <span>\${escapeMarkup(item.label || '北极狐-WARP')}</span>
+          </div>
+          <div class="node-detail">时间: \${escapeMarkup(timeStr)} · Endpoint: \${escapeMarkup(opts.endpoint || item.profile?.endpoint || '')} · IPv4: \${escapeMarkup(v4Addr)} · \${opts.wssTunnel !== false ? 'TCP 443 WSS' : '原生 UDP'}</div>
+        </div>
+        <div class="node-actions" style="flex-wrap:wrap;">
+          <button class="btn-sm btn-primary" type="button" onclick="loadWarpHistoryItem(\${idx})">📥 载入</button>
+          <button class="btn-sm" type="button" onclick="downloadWarpHistoryConf(\${idx})">⬇️ .conf</button>
+          <button class="btn-sm" type="button" onclick="downloadWarpHistorySingbox(\${idx})">⬇️ sing-box</button>
+          <button class="btn-sm" type="button" onclick="deleteWarpHistoryByIndex(\${idx})">🗑️ 删除</button>
+        </div>
+      </div>
+    \`;
+  }).join('');
+}
+
+async function syncWarpHistoryNow(showFeedback = false){
+  const badge = document.getElementById('warpHistorySyncBadge');
+  const localItems = readLocalWarpHistory();
+  try{
+    const res = await fetch('${base}/api/warp-history', {
+      method: 'POST',
+      headers: {'content-type': 'application/json'},
+      body: JSON.stringify({ action: 'sync', items: localItems }),
+    });
+    const d = await res.json();
+    if(d.ok){
+      warpHistoryItems = Array.isArray(d.items) ? d.items : localItems;
+      writeLocalWarpHistory(warpHistoryItems);
+      renderWarpHistory();
+      if(badge){
+        badge.style.color = d.persistent ? 'var(--green)' : 'var(--yellow)';
+        badge.textContent = d.persistent ? ('✅ 已与云端 ' + d.backend + ' 双向同步 (' + warpHistoryItems.length + ' 条)') : ('⚠️ ' + d.backend + ' (' + warpHistoryItems.length + ' 条)');
+      }
+      if(showFeedback) showToast('历史记录已双向同步（共 ' + warpHistoryItems.length + ' 条）');
+    }
+  }catch(e){
+    warpHistoryItems = localItems;
+    renderWarpHistory();
+    if(badge){
+      badge.style.color = 'var(--yellow)';
+      badge.textContent = '仅本地浏览器缓存 (' + warpHistoryItems.length + ' 条)';
+    }
+    if(showFeedback) showToast('云端同步失败，已显示本地缓存');
+  }
+}
+
+async function persistWarpHistoryRecord(entry, silent = false){
+  const mergedLocal = [entry, ...readLocalWarpHistory().filter((x) => x.id !== entry.id)].slice(0, 30);
+  warpHistoryItems = mergedLocal;
+  writeLocalWarpHistory(mergedLocal);
+  renderWarpHistory();
+  try{
+    const res = await fetch('${base}/api/warp-history', {
+      method: 'POST',
+      headers: {'content-type': 'application/json'},
+      body: JSON.stringify({ action: 'save', item: entry }),
+    });
+    const d = await res.json();
+    if(d.ok && Array.isArray(d.items)){
+      warpHistoryItems = d.items;
+      writeLocalWarpHistory(warpHistoryItems);
+      renderWarpHistory();
+      const badge = document.getElementById('warpHistorySyncBadge');
+      if(badge){
+        badge.style.color = d.persistent ? 'var(--green)' : 'var(--yellow)';
+        badge.textContent = d.persistent ? ('✅ 已与云端 ' + d.backend + ' 双向同步 (' + warpHistoryItems.length + ' 条)') : ('⚠️ ' + d.backend + ' (' + warpHistoryItems.length + ' 条)');
+      }
+      if(!silent) showToast('已保存当前 WireGuard 与 sing-box 配置到历史');
+    }
+  }catch{
+    if(!silent) showToast('已保存到本地浏览器历史');
+  }
+}
+
+async function saveCurrentWarpToHistory(){
+  if(!lastWarpProfile || !warpLinkCache){
+    showToast('请先注册/生成或载入一份 WARP 配置');
+    return;
+  }
+  const conf = document.getElementById('warpConf')?.value || '';
+  const singbox = document.getElementById('warpSingbox')?.value || '';
+  const entry = buildWarpHistoryPayload({
+    ...lastWarpProfile,
+    name: selectedWarpRegion ? ('北极狐-WARP-' + selectedWarpRegion) : '北极狐-WARP-Cloudflare',
+    region: selectedWarpRegion,
+    avoidRegions: avoidWarpRegions,
+    wssTunnel: document.getElementById('cfgWgWssTunnel')?.checked !== false,
+    wireguardConf: conf,
+    singbox,
+    wireguardLink: warpLinkCache,
+    confFileName: lastWarpFiles.conf,
+    zipFileName: lastWarpFiles.zip,
+    singboxFileName: lastWarpFiles.singbox,
+  });
+  await persistWarpHistoryRecord(entry, false);
+}
+
+async function loadWarpHistoryItem(idx){
+  const item = warpHistoryItems[idx];
+  if(!item || !item.profile) return;
+  const opts = item.options || {};
+  selectedWarpRegion = opts.region || '';
+  avoidWarpRegions = parseAvoidCodeList(opts.avoidRegions || []);
+  const avoidInput = document.getElementById('warpAvoidRegionsInput');
+  if(avoidInput) avoidInput.value = avoidWarpRegions.join(',');
+  const wssBox = document.getElementById('cfgWgWssTunnel');
+  if(wssBox && opts.wssTunnel !== undefined) wssBox.checked = Boolean(opts.wssTunnel);
+  const strictBox = document.getElementById('warpStrictRegion');
+  if(strictBox) strictBox.checked = Boolean(opts.strictRegion);
+  const epSel = document.getElementById('warpEndpointSelect');
+  if(epSel && (opts.endpoint || item.profile.endpoint)) epSel.value = opts.endpoint || item.profile.endpoint;
+
+  lastWarpProfile = { ...item.profile };
+  lastWarpFiles = {
+    conf: item.confFileName || 'bjh-warp.conf',
+    zip: item.zipFileName || 'bjh-warp.zip',
+    singbox: item.singboxFileName || 'beijihu-warp-singbox.json',
+  };
+  warpLinkCache = item.wireguardLink || '';
+  const confArea = document.getElementById('warpConf');
+  if(confArea) confArea.value = item.wireguardConf || '';
+  const sbArea = document.getElementById('warpSingbox');
+  if(sbArea) sbArea.value = item.singbox || '';
+  renderWarpAvoidPills();
+  renderWarpRegionPills();
+  // Also regenerate fresh QR/configs via server /api/warp so current tunnel settings match cleanly
+  try{
+    const res = await fetch('${base}/api/warp', {
+      method: 'POST',
+      headers: {'content-type': 'application/json'},
+      body: JSON.stringify({
+        profile: lastWarpProfile,
+        ...(epSel?.value ? { endpoint: epSel.value } : {}),
+        region: selectedWarpRegion,
+        avoidRegions: avoidWarpRegions,
+        strictRegion: Boolean(strictBox?.checked),
+        wssTunnel: wssBox?.checked !== false,
+      }),
+    });
+    const data = await res.json();
+    if(data.ok) applyWarpBundle(data);
+  }catch{}
+  showToast('已载入历史记录：' + (item.label || item.id));
+}
+
+function downloadWarpHistoryConf(idx){
+  const item = warpHistoryItems[idx];
+  if(!item || !item.wireguardConf){ showToast('该记录缺少 .conf 内容'); return; }
+  const filename = item.confFileName || 'bjh-warp.conf';
+  downloadBlob(new Blob([item.wireguardConf], { type: 'text/plain;charset=utf-8' }), filename);
+  showToast('已开始下载 ' + filename);
+}
+
+function downloadWarpHistorySingbox(idx){
+  const item = warpHistoryItems[idx];
+  if(!item || !item.singbox){ showToast('该记录缺少 sing-box 内容'); return; }
+  const filename = item.singboxFileName || 'beijihu-warp-singbox.json';
+  downloadBlob(new Blob([item.singbox], { type: 'application/json;charset=utf-8' }), filename);
+  showToast('已开始下载 ' + filename);
+}
+
+async function deleteWarpHistoryByIndex(idx){
+  const item = warpHistoryItems[idx];
+  if(!item) return;
+  warpHistoryItems = warpHistoryItems.filter((_, i) => i !== idx);
+  writeLocalWarpHistory(warpHistoryItems);
+  renderWarpHistory();
+  try{
+    const res = await fetch('${base}/api/warp-history', {
+      method: 'POST',
+      headers: {'content-type': 'application/json'},
+      body: JSON.stringify({ action: 'delete', id: item.id }),
+    });
+    const d = await res.json();
+    if(d.ok && Array.isArray(d.items)){
+      warpHistoryItems = d.items;
+      writeLocalWarpHistory(warpHistoryItems);
+      renderWarpHistory();
+    }
+  }catch{}
+  showToast('已删除并同步该条历史记录');
+}
+
+async function clearWarpHistoryAll(){
+  warpHistoryItems = [];
+  writeLocalWarpHistory([]);
+  renderWarpHistory();
+  try{
+    await fetch('${base}/api/warp-history', {
+      method: 'POST',
+      headers: {'content-type': 'application/json'},
+      body: JSON.stringify({ action: 'clear' }),
+    });
+  }catch{}
+  showToast('已清空 WireGuard 与 sing-box 历史记录');
 }
 
 function applyWarpBundle(data){
@@ -1527,12 +2011,14 @@ function applyWarpBundle(data){
 async function rebuildWarpProfile(){
   const wssTunnel = document.getElementById('cfgWgWssTunnel')?.checked !== false;
   const strictRegion = Boolean(document.getElementById('warpStrictRegion')?.checked);
+  const endpoint = document.getElementById('warpEndpointSelect')?.value || '';
+  const avoidList = parseAvoidCodeList(document.getElementById('warpAvoidRegionsInput')?.value || avoidWarpRegions);
   if(!lastWarpProfile){
     try{
       await fetch('${base}/api/settings', {
         method: 'POST',
         headers: {'content-type': 'application/json'},
-        body: JSON.stringify({ wgWssTunnel: wssTunnel, warpRegion: selectedWarpRegion }),
+        body: JSON.stringify({ wgWssTunnel: wssTunnel, warpRegion: selectedWarpRegion, warpAvoidRegions: avoidList }),
       });
     }catch{}
     updateWarpStatusBanner();
@@ -1544,7 +2030,9 @@ async function rebuildWarpProfile(){
       headers: {'content-type': 'application/json'},
       body: JSON.stringify({
         profile: lastWarpProfile,
+        ...(endpoint ? { endpoint } : {}),
         region: selectedWarpRegion,
+        avoidRegions: avoidList,
         strictRegion,
         wssTunnel,
       }),
@@ -1553,7 +2041,7 @@ async function rebuildWarpProfile(){
     if(data.ok){
       applyWarpBundle(data);
       const meta = WARP_REGIONS.find((r) => r.code === selectedWarpRegion);
-      showToast(meta ? ('已切换 WARP 落地为 ' + meta.flag + ' ' + meta.name) : '已切换为 WARP 智能调度');
+      showToast(meta ? ('已切换 WARP 落地为 ' + meta.flag + ' ' + meta.name) : '已更新 WARP sing-box 配置');
     }
   }catch(e){
     showToast('切换 WARP 落地失败: ' + e.message);
@@ -1572,9 +2060,7 @@ function onWarpOptionChange(){
 }
 
 async function genWarp(){
-  const resultDiv = document.getElementById('warpResult');
   const confArea = document.getElementById('warpConf');
-  resultDiv.style.display = 'block';
   confArea.value = '正在向 Cloudflare 申请全新 WARP 节点凭证…';
   document.getElementById('warpSingbox').value = '正在申请 WARP 配置…';
   warpLinkCache = '';
@@ -1584,15 +2070,22 @@ async function genWarp(){
   try{
     const wssEnabled = document.getElementById('cfgWgWssTunnel')?.checked !== false;
     const strictEnabled = Boolean(document.getElementById('warpStrictRegion')?.checked);
+    const endpoint = document.getElementById('warpEndpointSelect')?.value || '';
+    const avoidList = parseAvoidCodeList(document.getElementById('warpAvoidRegionsInput')?.value || avoidWarpRegions);
     const qs = new URLSearchParams({
       wss: wssEnabled ? '1' : '0',
       region: selectedWarpRegion || '',
+      avoid: avoidList.join(','),
       strict: strictEnabled ? '1' : '0',
+      ...(endpoint ? { endpoint } : {}),
     });
     const res = await fetch('${base}/api/warp?' + qs.toString());
     const data = await res.json();
     if(data.ok){
       applyWarpBundle(data);
+      const entry = buildWarpHistoryPayload(data);
+      await persistWarpHistoryRecord(entry, true);
+      showToast('已生成 WARP 与新版 sing-box 配置并保存到历史记录');
     }else{
       confArea.value = '生成失败: ' + (data.error || '未知错误');
       document.getElementById('warpSingbox').value = '生成失败，请查看上方错误信息并重试。';
@@ -1651,7 +2144,9 @@ function copyWarpLink(){
   }
 }
 
+renderWarpAvoidPills();
 renderWarpRegionPills();
+syncWarpHistoryNow(false);
 
 async function updatePassword(){
   const pass = document.getElementById('newPass').value;

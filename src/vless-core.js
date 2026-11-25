@@ -1311,6 +1311,28 @@ async function resolveHostnameIps(host, dohUrls = DEFAULT_DOH_URLS) {
   return [];
 }
 
+function normalizeAvoidRegionSet(avoidRegions) {
+  const list = Array.isArray(avoidRegions)
+    ? avoidRegions
+    : String(avoidRegions || '').split(/[\s,;]+/);
+  const set = new Set();
+  for (const item of list) {
+    let cc = String(item || '').trim().toUpperCase();
+    if (cc === 'UK') cc = 'GB';
+    if (/^[A-Z]{2}$/.test(cc)) set.add(cc);
+  }
+  return set;
+}
+
+function inferProxyHostRegion(host) {
+  const clean = String(host || '').trim().toLowerCase();
+  if (!clean) return '';
+  const match = clean.match(/(?:^|\.)proxyip\.([a-z]{2})\./i);
+  if (!match) return '';
+  const cc = match[1].toUpperCase();
+  return cc === 'UK' ? 'GB' : cc;
+}
+
 export function buildDialPlan({
   targetHost,
   targetPort,
@@ -1321,17 +1343,27 @@ export function buildDialPlan({
   regionProxyIP = '',
   regionUpstreamProxy = '',
   regionNat64 = '',
+  avoidRegions = [],
   landingFirst = false,
   strictRegion = false,
   preferProxyOverCfIp = false,
 }) {
   const candidates = [];
+  const avoidSet = normalizeAvoidRegionSet(avoidRegions);
+  const filterAvoided = (list) =>
+    avoidSet.size === 0
+      ? list
+      : list.filter((entry) => {
+          const region = inferProxyHostRegion(entry.host);
+          return !region || !avoidSet.has(region);
+        });
+
   const parsedRegionUpstream = parseUpstreamProxy(regionUpstreamProxy);
-  const regionProxyList = parseProxyList(regionProxyIP);
+  const regionProxyList = filterAvoided(parseProxyList(regionProxyIP));
   const regionNat64Prefix = normalizeNat64Prefix(regionNat64);
 
   const parsedUpstream = parseUpstreamProxy(upstreamProxy);
-  const proxyList = parseProxyList(proxyIP);
+  const proxyList = filterAvoided(parseProxyList(proxyIP));
   const nat64Prefix = normalizeNat64Prefix(nat64);
 
   const hasRegionExit = Boolean(parsedRegionUpstream || regionProxyList.length || regionNat64Prefix);
@@ -1410,6 +1442,7 @@ export async function createResilientTcpBridge({
   regionNat64 = '',
   landingFirst = false,
   strictRegion = false,
+  avoidRegions = [],
   preferProxyOverCfIp = false,
   dohUrls = DEFAULT_DOH_URLS,
   dialTimeoutMs = DEFAULT_DIAL_TIMEOUT_MS,
@@ -1425,6 +1458,7 @@ export async function createResilientTcpBridge({
     regionProxyIP,
     regionUpstreamProxy,
     regionNat64,
+    avoidRegions,
     landingFirst,
     strictRegion,
     preferProxyOverCfIp,
@@ -1866,6 +1900,7 @@ export async function probeEgressIp({
   regionNat64 = '',
   landingFirst = false,
   strictRegion = false,
+  avoidRegions = [],
   dohUrls = DEFAULT_DOH_URLS,
   dialTimeoutMs = DEFAULT_DIAL_TIMEOUT_MS,
 }) {
@@ -1881,6 +1916,7 @@ export async function probeEgressIp({
     regionProxyIP,
     regionUpstreamProxy,
     regionNat64,
+    avoidRegions,
     landingFirst,
     strictRegion,
   });

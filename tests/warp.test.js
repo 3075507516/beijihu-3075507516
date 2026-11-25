@@ -50,11 +50,26 @@ test('WARP registration produces complete WireGuard profiles, Android sing-box T
     assert.deepEqual(singbox.inbounds[0].address, ['172.19.0.1/30', 'fdfe:dcba:9876::1/126']);
     assert.equal(singbox.inbounds[0].stack, 'mixed');
     assert.equal(singbox.dns.final, 'wg-doh');
-    assert.ok(singbox.dns.rules.some((r) => Array.isArray(r.domain) && r.domain.includes('engage.cloudflareclient.com')));
+    assert.equal(singbox.dns.servers[0].tag, 'wg-doh');
+    assert.equal(singbox.dns.servers[0].type, 'https');
+    assert.equal(singbox.dns.servers[0].server, '1.1.1.1');
+    assert.equal(singbox.dns.servers[0].address, undefined);
+    assert.equal(singbox.dns.servers[1].tag, 'direct-dns');
+    assert.equal(singbox.dns.servers[1].type, 'local');
+    assert.equal(singbox.dns.servers[1].detour, undefined);
+    assert.equal(singbox.dns.servers[1].address, undefined);
+    assert.ok(
+      singbox.dns.rules.some(
+        (r) => Array.isArray(r.domain) && r.domain.includes('engage.cloudflareclient.com') && r.action === 'route' && r.server === 'direct-dns',
+      ),
+    );
+    assert.ok(!singbox.dns.rules.some((r) => 'outbound' in r));
+    assert.equal(singbox.route.default_domain_resolver, 'direct-dns');
     assert.ok(singbox.route.rules.some((r) => r.action === 'sniff'));
     assert.ok(singbox.route.rules.some((r) => r.protocol === 'dns' && r.action === 'hijack-dns'));
     assert.ok(singbox.route.rules.some((r) => r.ip_is_private === true && r.outbound === 'direct'));
     assert.equal(singbox.endpoints[0].type, 'wireguard');
+    assert.equal(singbox.endpoints[0].domain_resolver, 'direct-dns');
     assert.equal(singbox.endpoints[0].peers[0].port, 2408);
     assert.deepEqual(singbox.endpoints[0].peers[0].reserved, [0x12, 0x34, 0x56]);
     assert.equal(singbox.route.final, singbox.endpoints[0].tag);
@@ -171,6 +186,18 @@ test('buildWarpProfileBundle switches registered WARP profile between regional l
   const egSingbox = JSON.parse(egBundle.singbox);
   const egDetour = egSingbox.outbounds.find((o) => o.tag === '北极狐-WSS-TLS13-443-EG');
   assert.equal(egDetour.transport.path, '/region=EG?ed=2560');
+  assert.equal(egDetour.domain_resolver, 'direct-dns');
+  assert.equal(egDetour.flow, undefined);
+
+  const ipEndpointBundle = buildWarpProfileBundle(profile, {
+    endpoint: '162.159.192.1:2408',
+    wssTunnel: false,
+  });
+  const ipSingbox = JSON.parse(ipEndpointBundle.singbox);
+  assert.equal(ipSingbox.endpoints[0].peers[0].address, '162.159.192.1');
+  assert.equal(ipSingbox.endpoints[0].domain_resolver, undefined);
+  assert.equal(ipSingbox.dns.rules.length, 0);
+  assert.equal(ipSingbox.route.default_domain_resolver, 'direct-dns');
 
   assert.throws(() => buildWarpProfileBundle({ privateKey: '' }), /WARP 凭证不完整/);
 });
@@ -210,3 +237,252 @@ test('invalid WARP registration is rejected instead of returning a broken profil
     globalThis.fetch = originalFetch;
   }
 });
+
+import {
+  parseAvoidRegions,
+  loadWarpHistory,
+  saveWarpHistoryItem,
+  deleteWarpHistoryItem,
+  clearWarpHistory,
+  syncWarpHistory,
+} from '../src/regions.js';
+import { createApp } from '../src/app.js';
+
+function createMockKV() {
+  const store = new Map();
+  return {
+    async get(key) {
+      return store.has(key) ? store.get(key) : null;
+    },
+    async put(key, val) {
+      store.set(key, String(val));
+    },
+  };
+}
+
+function createMockD1() {
+  const rows = new Map();
+  return {
+    prepare(sql) {
+      const bound = [];
+      return {
+        bind(...args) {
+          bound.push(...args);
+          return this;
+        },
+        async run() {
+          if (/INSERT INTO settings/i.test(sql) && bound.length >= 2) {
+            rows.set(bound[0], bound[1]);
+          }
+          return { success: true };
+        },
+        async first() {
+          if (/SELECT 1/i.test(sql)) return { ok: 1 };
+          if (/SELECT value FROM settings/i.test(sql) && bound.length >= 1) {
+            return rows.has(bound[0]) ? { value: rows.get(bound[0]) } : null;
+          }
+          return null;
+        },
+      };
+    },
+  };
+}
+
+test('WARP smart routing avoidRegions filters excluded exits and embeds /avoid= path in sing-box', () => {
+  assert.deepEqual(parseAvoidRegions('cn, uk, hk, cn, invalid, jp'), ['CN', 'GB', 'HK', 'JP']);
+
+  const profile = {
+    endpoint: 'engage.cloudflareclient.com:2408',
+    v4: '172.16.0.2/32',
+    v6: '2606:4700:110:8757::2/128',
+    peerPublicKey: PEER_KEY,
+    privateKey: 'MOCK_PRIV_KEY_BASE64=',
+    reserved: [0x12, 0x34, 0x56],
+  };
+
+  const bundle = buildWarpProfileBundle(profile, {
+    wssTunnel: true,
+    udpRelaySupported: false,
+    region: '',
+    avoidRegions: ['CN', 'HK'],
+    regionExits: {
+      HK: 'socks5://hk.example:1080',
+      JP: 'socks5://jp.example:1080',
+    },
+    tunnel: {
+      uuid: 'a34b12f8-13c4-4a6b-9d32-8b7f34767c10',
+      host: 'custom.example.com',
+      port: 443,
+      wsPath: '/?ed=2560',
+    },
+  });
+
+  assert.deepEqual(bundle.avoidRegions, ['CN', 'HK']);
+  assert.deepEqual(bundle.regionInfo.avoidRegions, ['CN', 'HK']);
+  assert.deepEqual(bundle.regionInfo.nonAvoidedExits, ['JP']);
+
+  const sb = JSON.parse(bundle.singbox);
+  const selector = sb.outbounds.find((o) => o.type === 'selector');
+  assert.ok(selector);
+  // Selector defaults to non-avoided configured exit JP instead of avoided HK or direct WARP
+  assert.equal(selector.default, '北极狐-WSS-TLS13-443-JP');
+  assert.ok(!selector.outbounds.includes('北极狐-WSS-TLS13-443-HK'));
+  const smartTunnel = sb.outbounds.find((o) => o.tag === '北极狐-WSS-TLS13-443');
+  assert.ok(smartTunnel);
+  assert.equal(smartTunnel.transport.path, '/avoid=CN%2CHK?ed=2560');
+});
+
+test('WARP history save, delete, clear, and two-way sync work with KV and D1', async () => {
+  const kvEnv = { KV: createMockKV() };
+  const sampleA = {
+    id: 'warp-item-a',
+    label: 'WARP-US-1',
+    updatedAt: '2026-01-01T00:00:00.000Z',
+    profile: {
+      privateKey: 'PRIV_KEY_A=',
+      v4: '172.16.0.2/32',
+      v6: '2606:4700:110::2/128',
+      peerPublicKey: PEER_KEY,
+      reserved: [1, 2, 3],
+      endpoint: 'engage.cloudflareclient.com:2408',
+    },
+    options: { region: 'US', avoidRegions: ['CN'], wssTunnel: true },
+    wireguardConf: '[Interface]\nPrivateKey = PRIV_KEY_A=\n',
+    singbox: '{"endpoints":[]}',
+  };
+  const sampleB = {
+    ...sampleA,
+    id: 'warp-item-b',
+    label: 'WARP-JP-2',
+    updatedAt: '2026-01-02T00:00:00.000Z',
+    options: { region: 'JP', avoidRegions: ['CN', 'HK'], wssTunnel: true },
+  };
+
+  const saveRes = await saveWarpHistoryItem(kvEnv, sampleA);
+  assert.equal(saveRes.backend, 'KV');
+  assert.equal(saveRes.persistent, true);
+  assert.equal(saveRes.items.length, 1);
+
+  const syncRes = await syncWarpHistory(kvEnv, [
+    { ...sampleA, label: 'WARP-US-1-NEW', updatedAt: '2026-01-03T00:00:00.000Z' },
+    sampleB,
+  ]);
+  assert.equal(syncRes.items.length, 2);
+  assert.equal(syncRes.items[0].id, 'warp-item-a');
+  assert.equal(syncRes.items[0].label, 'WARP-US-1-NEW');
+
+  const delRes = await deleteWarpHistoryItem(kvEnv, 'warp-item-a');
+  assert.equal(delRes.items.length, 1);
+  assert.equal(delRes.items[0].id, 'warp-item-b');
+
+  const d1Env = { DB: createMockD1() };
+  await saveWarpHistoryItem(d1Env, sampleB);
+  const loadedD1 = await loadWarpHistory(d1Env);
+  assert.equal(loadedD1.backend, 'D1');
+  assert.equal(loadedD1.items.length, 1);
+
+  const cleared = await clearWarpHistory(d1Env);
+  assert.equal(cleared.items.length, 0);
+  const afterClear = await loadWarpHistory(d1Env);
+  assert.equal(afterClear.items.length, 0);
+});
+
+test('/api/warp-history enforces auth/origin checks and panel HTML renders WARP button below warpConf + avoid section + CDN inputs', async () => {
+  const app = createApp({ connect: () => { throw new Error('unused'); }, platform: 'cloudflare' });
+  const env = {
+    UUID: 'a34b12f8-13c4-4a6b-9d32-8b7f34767c10',
+    PASSWORD: 'TestStrongPassword!99',
+    KV: createMockKV(),
+  };
+
+  // Unauthenticated access rejected
+  const unauthRes = await app.handleFetch(new Request('https://panel.example.com/api/warp-history'), env);
+  assert.equal(unauthRes.status, 401);
+
+  // Authenticate via POST /login
+  const form = new FormData();
+  form.set('password', env.PASSWORD);
+  const loginRes = await app.handleFetch(
+    new Request('https://panel.example.com/login', { method: 'POST', body: form }),
+    env,
+  );
+  assert.equal(loginRes.status, 302);
+  const cookie = (loginRes.headers.get('set-cookie') || '').split(';')[0];
+  assert.ok(cookie.includes('session='));
+
+  // Cross-origin POST rejected with 403
+  const badOriginRes = await app.handleFetch(
+    new Request('https://panel.example.com/api/warp-history', {
+      method: 'POST',
+      headers: { Cookie: cookie, Origin: 'https://evil.example.net', 'Content-Type': 'application/json' },
+      body: JSON.stringify({ action: 'clear' }),
+    }),
+    env,
+  );
+  assert.equal(badOriginRes.status, 403);
+
+  // Valid save -> get -> sync -> delete cycle
+  const item = {
+    id: 'warp-http-1',
+    label: 'WARP-TEST',
+    profile: {
+      privateKey: 'PRIV_HTTP=',
+      v4: '172.16.0.9/32',
+      v6: '2606:4700:110::9/128',
+      peerPublicKey: PEER_KEY,
+      reserved: [5, 6, 7],
+    },
+    wireguardConf: '[Interface]\nPrivateKey = PRIV_HTTP=\n',
+    singbox: '{}',
+  };
+  const postSave = await app.handleFetch(
+    new Request('https://panel.example.com/api/warp-history', {
+      method: 'POST',
+      headers: { Cookie: cookie, Origin: 'https://panel.example.com', 'Content-Type': 'application/json' },
+      body: JSON.stringify({ action: 'save', item }),
+    }),
+    env,
+  );
+  assert.equal(postSave.status, 200);
+  const savedBody = await postSave.json();
+  assert.equal(savedBody.items.length, 1);
+  assert.equal(savedBody.storageConnected, true);
+
+  // Save warpAvoidRegions via /api/settings
+  const saveAvoid = await app.handleFetch(
+    new Request('https://panel.example.com/api/settings', {
+      method: 'POST',
+      headers: { Cookie: cookie, Origin: 'https://panel.example.com', 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        warpAvoidRegions: 'CN,HK,RU',
+        cdnMode: 'all',
+        tencentDomain: 'tx.cdn.example.com',
+        aliyunDomain: 'ali.cdn.example.com',
+      }),
+    }),
+    env,
+  );
+  assert.equal(saveAvoid.status, 200);
+  const avoidData = await saveAvoid.json();
+  assert.deepEqual(avoidData.settings.warpAvoidRegions, ['CN', 'HK', 'RU']);
+  assert.equal(avoidData.settings.cdnMode, 'all');
+
+  // Inspect rendered panel HTML structure
+  const panelRes = await app.handleFetch(
+    new Request('https://panel.example.com/', { headers: { Cookie: cookie } }),
+    env,
+  );
+  assert.equal(panelRes.status, 200);
+  const html = await panelRes.text();
+  const warpConfIdx = html.indexOf('id="warpConf"');
+  const genBtnIdx = html.indexOf('onclick="genWarp()"');
+  assert.ok(warpConfIdx > 0 && genBtnIdx > warpConfIdx, 'WARP register button must be positioned below textarea#warpConf');
+  assert.ok(!/<div id="warpResult"[^>]*display:none/.test(html), '#warpResult must be visible by default');
+  assert.ok(html.includes('id="warpAvoidSection"'));
+  assert.ok(html.includes('id="warpAvoidRegionsInput"'));
+  assert.ok(html.includes('id="warpHistoryList"'));
+  assert.ok(html.includes('id="cfgCdnMode"'));
+  assert.ok(html.includes('id="cfgTencentDomain"'));
+  assert.ok(html.includes('id="cfgAliyunDomain"'));
+});
+

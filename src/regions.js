@@ -246,6 +246,38 @@ export const BUILTIN_PROXYIPS = [
 
 export const DEFAULT_PROXYIP = 'proxyip.cmliussss.net,proxyip.fxxk.dedyn.io';
 
+export function parseAvoidRegions(raw) {
+  const arr = Array.isArray(raw) ? raw : String(raw || '').split(/[\s,;]+/);
+  const out = [];
+  const seen = new Set();
+  for (const item of arr) {
+    const cc = normalizeRegionCode(item);
+    if (!cc || !/^[A-Z]{2}$/.test(cc) || seen.has(cc)) continue;
+    seen.add(cc);
+    out.push(cc);
+  }
+  return out;
+}
+
+export function getProxyIpRegion(host) {
+  const clean = String(host || '').trim().toLowerCase();
+  if (!clean) return '';
+  const builtin = BUILTIN_PROXYIPS.find((p) => p.value.toLowerCase() === clean);
+  if (builtin && /^[A-Z]{2}$/.test(builtin.region)) return builtin.region;
+  const subMatch = clean.match(/(?:^|\.)proxyip\.([a-z]{2})\./i);
+  if (subMatch) {
+    const cc = normalizeRegionCode(subMatch[1]);
+    if (/^[A-Z]{2}$/.test(cc)) return cc;
+  }
+  return '';
+}
+
+export function normalizeCdnMode(mode) {
+  const m = String(mode || '').trim().toLowerCase();
+  if (m === 'tencent' || m === 'aliyun' || m === 'all') return m;
+  return 'cloudflare';
+}
+
 const memoryRuntimeSettings = {};
 const RUNTIME_SETTING_KEYS = [
   'domain',
@@ -256,6 +288,12 @@ const RUNTIME_SETTING_KEYS = [
   'includeNoTls',
   'wgWssTunnel',
   'warpRegion',
+  'warpAvoidRegions',
+  'cdnMode',
+  'tencentDomain',
+  'tencentPreferredIPs',
+  'aliyunDomain',
+  'aliyunPreferredIPs',
 ];
 
 export function sanitizeDomainInput(raw) {
@@ -282,6 +320,12 @@ export async function loadRuntimeSettings(env = {}) {
     includeNoTls: env.INCLUDE_NOTLS === 'true' || env.INCLUDE_NOTLS === '1',
     wgWssTunnel: env.WG_WSS_TUNNEL === undefined ? true : env.WG_WSS_TUNNEL === 'true' || env.WG_WSS_TUNNEL === '1',
     warpRegion: normalizeRegionCode(env.WARP_REGION || ''),
+    warpAvoidRegions: parseAvoidRegions(env.WARP_AVOID_REGIONS || ''),
+    cdnMode: normalizeCdnMode(env.CDN_MODE || 'cloudflare'),
+    tencentDomain: sanitizeDomainInput(env.TENCENT_CDN_DOMAIN || ''),
+    tencentPreferredIPs: String(env.TENCENT_CDN_IPS || '').trim(),
+    aliyunDomain: sanitizeDomainInput(env.ALIYUN_CDN_DOMAIN || ''),
+    aliyunPreferredIPs: String(env.ALIYUN_CDN_IPS || '').trim(),
   };
 
   let persisted = null;
@@ -312,10 +356,14 @@ export async function loadRuntimeSettings(env = {}) {
       if (persisted[k] !== undefined && persisted[k] !== null) {
         if (k === 'enableFragment' || k === 'includeNoTls' || k === 'wgWssTunnel') {
           base[k] = Boolean(persisted[k]);
-        } else if (k === 'domain') {
+        } else if (k === 'domain' || k === 'tencentDomain' || k === 'aliyunDomain') {
           base[k] = sanitizeDomainInput(persisted[k]);
         } else if (k === 'warpRegion') {
           base[k] = normalizeRegionCode(persisted[k]);
+        } else if (k === 'warpAvoidRegions') {
+          base[k] = parseAvoidRegions(persisted[k]);
+        } else if (k === 'cdnMode') {
+          base[k] = normalizeCdnMode(persisted[k]);
         } else {
           base[k] = String(persisted[k]).trim();
         }
@@ -334,14 +382,18 @@ export async function saveRuntimeSettings(env = {}, updates = {}) {
     if (updates[k] === undefined) continue;
     if (k === 'enableFragment' || k === 'includeNoTls' || k === 'wgWssTunnel') {
       next[k] = Boolean(updates[k]);
-    } else if (k === 'domain') {
+    } else if (k === 'domain' || k === 'tencentDomain' || k === 'aliyunDomain') {
       next[k] = sanitizeDomainInput(updates[k]);
     } else if (k === 'warpRegion') {
       next[k] = normalizeRegionCode(updates[k]);
+    } else if (k === 'warpAvoidRegions') {
+      next[k] = parseAvoidRegions(updates[k]);
+    } else if (k === 'cdnMode') {
+      next[k] = normalizeCdnMode(updates[k]);
     } else {
       next[k] = String(updates[k] ?? '').trim();
     }
-    memoryRuntimeSettings[k] = next[k];
+    memoryRuntimeSettings[k] = Array.isArray(next[k]) ? [...next[k]] : next[k];
   }
 
   const serialized = JSON.stringify(next);
@@ -371,6 +423,189 @@ export async function saveRuntimeSettings(env = {}, updates = {}) {
   }
 
   return { backend: '内存会话 (绑定 KV/D1 可永久保存)', settings: next };
+}
+
+const MAX_WARP_HISTORY = 30;
+let memoryWarpHistory = [];
+
+function sanitizeWarpHistoryEntry(raw) {
+  if (!raw || typeof raw !== 'object') return null;
+  const profile = raw.profile && typeof raw.profile === 'object' ? raw.profile : raw;
+  const privateKey = String(profile.privateKey || '').trim();
+  const v4 = String(profile.v4 || '').trim();
+  const v6 = String(profile.v6 || '').trim();
+  const peerPublicKey = String(profile.peerPublicKey || '').trim();
+  if (!privateKey || !v4 || !v6 || !peerPublicKey || privateKey.length > 128 || peerPublicKey.length > 128) {
+    return null;
+  }
+  const reservedRaw = Array.isArray(profile.reserved) ? profile.reserved : [0, 0, 0];
+  const reserved = reservedRaw.slice(0, 3).map((n) => {
+    const val = Number(n);
+    return Number.isInteger(val) && val >= 0 && val <= 255 ? val : 0;
+  });
+  while (reserved.length < 3) reserved.push(0);
+
+  const opts = raw.options && typeof raw.options === 'object' ? raw.options : {};
+  const region = normalizeRegionCode(opts.region || raw.region || '');
+  const avoidRegions = parseAvoidRegions(opts.avoidRegions || raw.avoidRegions || []);
+  const strictRegion = Boolean(opts.strictRegion ?? raw.strictRegion);
+  const wssTunnel = opts.wssTunnel === undefined ? (raw.wssTunnel === undefined ? true : Boolean(raw.wssTunnel)) : Boolean(opts.wssTunnel);
+  const endpoint = String(profile.endpoint || raw.endpoint || 'engage.cloudflareclient.com:2408').trim().slice(0, 128);
+
+  const createdAt = raw.createdAt && !Number.isNaN(Date.parse(raw.createdAt))
+    ? new Date(raw.createdAt).toISOString()
+    : new Date().toISOString();
+  const updatedAt = raw.updatedAt && !Number.isNaN(Date.parse(raw.updatedAt))
+    ? new Date(raw.updatedAt).toISOString()
+    : createdAt;
+  const rawId = String(raw.id || '').trim();
+  const id = /^[A-Za-z0-9_-]{4,64}$/.test(rawId)
+    ? rawId
+    : `warp-${Date.parse(createdAt).toString(36)}-${v4.split('/')[0].replace(/[^0-9a-z]/gi, '').slice(-6) || 'node'}`;
+  const label = String(raw.label || raw.name || (region ? `北极狐-WARP-${region}` : '北极狐-WARP-Cloudflare')).trim().slice(0, 80);
+
+  return {
+    id,
+    label,
+    createdAt,
+    updatedAt,
+    profile: {
+      privateKey,
+      v4,
+      v6,
+      peerPublicKey,
+      reserved,
+      endpoint,
+    },
+    options: {
+      region,
+      strictRegion,
+      wssTunnel,
+      avoidRegions,
+      endpoint,
+    },
+    wireguardConf: typeof raw.wireguardConf === 'string' ? raw.wireguardConf.slice(0, 8192) : '',
+    singbox: typeof raw.singbox === 'string' ? raw.singbox.slice(0, 32768) : '',
+    wireguardLink: typeof raw.wireguardLink === 'string' ? raw.wireguardLink.slice(0, 4096) : '',
+    confFileName: String(raw.confFileName || 'bjh-warp.conf').trim().slice(0, 64),
+    zipFileName: String(raw.zipFileName || 'bjh-warp.zip').trim().slice(0, 64),
+    singboxFileName: String(raw.singboxFileName || 'beijihu-warp-singbox.json').trim().slice(0, 64),
+  };
+}
+
+function mergeWarpHistoryLists(baseList = [], incomingList = []) {
+  const byId = new Map();
+  for (const list of [baseList, incomingList]) {
+    if (!Array.isArray(list)) continue;
+    for (const raw of list) {
+      const clean = sanitizeWarpHistoryEntry(raw);
+      if (!clean) continue;
+      const prev = byId.get(clean.id);
+      if (!prev || Date.parse(clean.updatedAt) >= Date.parse(prev.updatedAt)) {
+        byId.set(clean.id, clean);
+      }
+    }
+  }
+  return Array.from(byId.values())
+    .sort((a, b) => Date.parse(b.updatedAt || b.createdAt) - Date.parse(a.updatedAt || a.createdAt))
+    .slice(0, MAX_WARP_HISTORY);
+}
+
+async function persistWarpHistory(env = {}, items = []) {
+  const clean = mergeWarpHistoryLists(items, []);
+  memoryWarpHistory = clean;
+  const serialized = JSON.stringify(clean);
+
+  if (env.DB && typeof env.DB.prepare === 'function') {
+    try {
+      await env.DB.prepare(
+        'CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT)',
+      ).run();
+      await env.DB.prepare(
+        'INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value',
+      )
+        .bind('warp_history', serialized)
+        .run();
+      return { backend: 'D1', persistent: true, items: clean };
+    } catch {
+      // fall through
+    }
+  }
+
+  if (env.KV && typeof env.KV.put === 'function') {
+    try {
+      await env.KV.put('warp_history', serialized);
+      return { backend: 'KV', persistent: true, items: clean };
+    } catch {
+      // fall through
+    }
+  }
+
+  return { backend: '内存会话 (未绑定 KV/D1，仅当前会话与本地缓存)', persistent: false, items: clean };
+}
+
+export async function loadWarpHistory(env = {}) {
+  let rawList = null;
+  let backend = '内存会话 (未绑定 KV/D1)';
+  let persistent = false;
+
+  if (env.DB && typeof env.DB.prepare === 'function') {
+    try {
+      const row = await env.DB.prepare('SELECT value FROM settings WHERE key = ?')
+        .bind('warp_history')
+        .first();
+      backend = 'D1';
+      persistent = true;
+      if (row && row.value) rawList = JSON.parse(String(row.value));
+    } catch {
+      // ignore if settings table doesn't exist yet
+    }
+  }
+  if (!rawList && env.KV && typeof env.KV.get === 'function') {
+    try {
+      const raw = await env.KV.get('warp_history');
+      if (!persistent) {
+        backend = 'KV';
+        persistent = true;
+      }
+      if (raw) rawList = JSON.parse(raw);
+    } catch {
+      // ignore
+    }
+  }
+  if (!persistent && !rawList && memoryWarpHistory.length > 0) {
+    rawList = memoryWarpHistory;
+  }
+
+  const items = mergeWarpHistoryLists(Array.isArray(rawList) ? rawList : [], []);
+  return { backend, persistent, items };
+}
+
+export async function saveWarpHistoryItem(env = {}, item) {
+  const clean = sanitizeWarpHistoryEntry(item);
+  if (!clean) {
+    throw new Error('WireGuard 历史记录格式无效（缺少密钥或接口地址）');
+  }
+  const current = await loadWarpHistory(env);
+  const merged = mergeWarpHistoryLists(current.items, [clean]);
+  return persistWarpHistory(env, merged);
+}
+
+export async function deleteWarpHistoryItem(env = {}, id) {
+  const targetId = String(id || '').trim();
+  const current = await loadWarpHistory(env);
+  const filtered = current.items.filter((item) => item.id !== targetId);
+  return persistWarpHistory(env, filtered);
+}
+
+export async function clearWarpHistory(env = {}) {
+  return persistWarpHistory(env, []);
+}
+
+export async function syncWarpHistory(env = {}, clientItems = []) {
+  const current = await loadWarpHistory(env);
+  const merged = mergeWarpHistoryLists(current.items, Array.isArray(clientItems) ? clientItems : []);
+  return persistWarpHistory(env, merged);
 }
 
 /**

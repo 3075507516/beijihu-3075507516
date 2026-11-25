@@ -27,10 +27,15 @@
 
 - **`KV` 是持久化键值存储（Cloudflare KV Binding / Docker `/data/kv.json`）**：
   - **不是强制必选**！不绑定 KV，三协议代理隧道、默认 10 个优选 IP 节点生成、订阅导出（VLESS / Trojan / Shadowsocks）、环境变量落地配置（`EXIT_US` 等）、内置 10 个 `PROXYIP` 穿透、出口 IP 检测和抗探测伪装都可以正常使用。
-  - **但在以下场景强烈建议启用持久化（Cloudflare 绑定 `KV` / Docker 挂载 `/data` 卷）**：
-    1. 在网页控制台 **「🌍 落地 IP 与防检测」** 中**在线填写或切换美国、日本、新加坡、香港、英国、埃及等各国落地 IP 并永久保存**。
-    2. 在网页控制台 **「🇨🇳 大陆可用与真连接」** 中保存自定义 `DOMAIN`、`PREFERRED_IPS` 和一键选中的 `PROXYIP`。
-    3. 在网页控制台 **「⚙️ 设置」** 中**在线修改面板登录密码**。
+  - **但在以下场景强烈建议启用持久化（Cloudflare 绑定 `KV` / `D1` 数据库 / Docker 挂载 `/data` 卷）**：
+    1. 在网页控制台 **「🌍 国家落地 IP 切换」** 中**在线填写或切换美国、日本、新加坡、香港、英国、埃及等各国落地 IP 并永久保存**。
+    2. 在网页控制台 **「🇨🇳 大陆可用与真连接」** 中保存自定义 `DOMAIN`、`PREFERRED_IPS`、一键选中的 `PROXYIP`，以及 **腾讯云 CDN / 阿里云 CDN** 加速域名配置。
+    3. 在网页控制台 **「🛡️ WireGuard / WARP 隧道」** 中**跨设备云端双向同步保存与删除 WireGuard / 新版 `sing-box` 历史记录**，以及在线保存 **WARP 默认智能调度「避开指定国家落地 IP」国家代码列表**。
+    4. 在网页控制台 **「⚙️ 设置」** 中**在线修改面板登录密码**。
+
+> **关于新功能的 KV / 数据库（D1）必选说明**：
+> - **WireGuard 与新版 `sing-box` 历史记录**：**无需 KV/D1 也能在当前浏览器本地 (`localStorage`) 正常保存、载入、下载和删除**；若希望多端（手机与电脑、不同浏览器）云端同步且防清缓存丢失，建议绑定 `KV` 或 `D1` (`DB`)。
+> - **WARP 默认智能调度避开国家代码**：**不强制要求 KV/D1**。既可通过环境变量 `WARP_AVOID_REGIONS=CN,HK` 零库永久生效，也可在网页面板直接保存；若要在网页端跨重启永久留存该设置，同样建议绑定 `KV` 或 `D1`。
 
 #### 如何绑定 Cloudflare KV（二选一）
 
@@ -255,10 +260,14 @@ Docker 版运行 `server.mjs`，直接由你的 VPS 网卡发起 TCP 出站，**
    - *注意事项*：官方客户端直连 UDP 2408，不包含 WARP `reserved` 三字节识别码，也不走 WSS 443 隧道，适合海外直连或无 UDP 干扰的网络环境。
 
 2. **方式 B：安卓手机 `sing-box for Android (SFA)` 文件导入（推荐 · 抗封锁 + 多国落地）**
-   - 如需在大陆使用或切换多国落地，可先在 **「🌍 WARP 节点落地国家/地区选择」** 挑选目标国家（可复用 **「🌍 国家落地 IP 切换」** 绑定的出口，免重新注册），并保持勾选 **「全部 WireGuard 流量走 HTTPS/TLS 1.3 + WebSocket (TCP 443) 隧道」**。
+   - 如需在大陆使用或切换多国落地，可先在 **「🌍 WARP 节点落地国家/地区选择」** 挑选目标国家（可复用 **「🌍 国家落地 IP 切换」** 绑定的出口，免重新注册），也可把 **Endpoint** 切换为优选 Cloudflare Anycast IP（如 `162.159.192.1:2408` 免 DNS 解析），并保持勾选 **「全部 WireGuard 流量走 HTTPS/TLS 1.3 + WebSocket (TCP 443) 隧道」**。
    - 点击 **「⬇️ 下载 sing-box 配置 (.json)」** 保存 `beijihu-warp-singbox[-xx].json` 到手机。
-   - 打开安卓端 **sing-box (SFA 1.11+)** → 切到 **Profiles** → 点击 **New → Type: Local → Import File** 选择刚下载的 `.json` 文件，回到 Dashboard 启动 VPN 即可。
-   - **内置适配特性**：配置已自动修正并补全 `tun` 入站（省略易冲突的 `interface_name`、`address` + `stack: mixed`、`auto_route: true`）、`sniff` + `hijack-dns` 规则、`wg-doh` 远程防泄露 DNS 与 WARP `reserved` 字节。
+   - 打开安卓端 **sing-box (SFA 1.12 / 1.13 / 1.14+)** → 切到 **Profiles** → 点击 **New → Type: Local → Import File** 选择刚下载的 `.json` 文件，回到 Dashboard 启动 VPN 即可。
+   - **新版 `sing-box` 1.12–1.14+ 架构修复细节**：
+     - 全面迁移到新版 Typed DNS（`type: "https"` + `type: "local"`），彻底移除已在 1.12 弃用、1.14 删除的旧版 `address` 字段、`outbound: ["any"]` DNS 规则、以及会引发 `detour to an empty direct outbound makes no sense` 报错的 `direct` detour；
+     - 补全 `route.default_domain_resolver: "direct-dns"` 与 WireGuard/VLESS 的 `domain_resolver: "direct-dns"`，防止多 DNS 服务器与域名解析启动死锁；
+     - 客户端 `config.json` 同步移除在 `1.13.0` 删除的 `dns-out`，统一使用 `sniff` + `hijack-dns`；
+     - 保留无冲突 Android TUN（省略 `interface_name`、`address` + `stack: "mixed"`、`auto_route: true`）及 WARP `reserved` 字节。
    - **平台传输差异**：
      - 在 **Docker / Node VPS (`server.mjs`)** 部署时内置完整 `nodeUdpConnect`，WireGuard UDP 流量会直接通过 TCP 443 `VLESS + WS + TLS 1.3` `detour` 封装穿透并隐藏源站 IP；
      - 在 **Cloudflare Workers / Pages** 部署时，因边缘运行时禁止出站非 DNS UDP 套接字，导出的 `sing-box` 会自动省略会触发断连的 `wgEndpoint.detour`，改为顶层 **「切换控制」选择组**（在「原生 WARP」与「TCP 443 VLESS WSS 多国落地」之间切换，选中特定国家时默认走 TCP 443 WSS 隧道）。
@@ -277,12 +286,26 @@ Docker 版运行 `server.mjs`，直接由你的 VPS 网卡发起 TCP 出站，**
 
 ---
 
-## 七、是否需要配置自定义域名？（中国大陆重点提示）
+## 七、多 CDN 真连接接入（Cloudflare / 腾讯云 CDN & EdgeOne / 阿里云 CDN & ESA）与自定义域名
 
+### 1. 是否需要配置自定义域名？（中国大陆重点提示）
 - **海外直连环境**：可选。
 - **中国大陆使用**：**强烈建议（几乎必须）配置自定义域名**。
   - 原因：Cloudflare 分配的 `*.workers.dev`、`*.pages.dev` 在中国大陆普遍存在 DNS 污染与 TLS SNI 阻断，会直接表现为 `-1ms` 或无真连接。
-  - 配置方法：将托管在 Cloudflare 的个人域名绑定到 Worker/Pages（或指向你的 Docker 服务器），在环境变量或控制台「🇨🇳 大陆可用与真连接」填写 `DOMAIN=你的域名`，再配合默认的 **10 个优选 IP**、**10 个内置 `PROXYIP`** 与 **TLS Fragment 分片 (`10-20,10-20,tlshello`)**，即可稳定真连接。
+  - 配置方法：将个人域名接入 Cloudflare、腾讯云 CDN/EdgeOne 或阿里云 CDN/ESA 回源到本服务后，在面板「🇨🇳 大陆可用与真连接」填写对应域名并保存，即可稳定真连接。
+
+### 2. 腾讯云 CDN / EdgeOne 与阿里云 CDN / ESA 真连接配置方法
+1. **在腾讯云 / 阿里云控制台创建 CDN 或全站加速 / EdgeOne / ESA 站点**：
+   - **源站设置**：指向你的部署域名（Cloudflare Worker/Pages 自定义域名或 Docker/VPS 域名），回源协议选择 **HTTPS (443)** 并透传 `Host` 请求头；
+   - **开启 WebSocket 支持**：在腾讯云 CDN / EdgeOne / 阿里云 CDN / ESA 控制台确认打开 **WebSocket 协议代理**，并建议开启 **TLS 1.3** 与 `HTTP/1.1` 回源兼容。
+2. **在北极狐面板配置多 CDN 节点生成**：
+   - 打开 **「🇨🇳 大陆可用与真连接」→「☁️ 多 CDN 真连接接入」**：
+     - **节点生成 CDN 模式 (`CDN_MODE`)**：可选 `cloudflare`（仅 CF）、`tencent`（仅腾讯云）、`aliyun`（仅阿里云）或 **`all`（三 CDN 同时生成，可在节点页筛选与订阅 `?cdn=tencent|aliyun|all`）**；
+     - **腾讯云 CDN 加速域名 (`TENCENT_CDN_DOMAIN`)** 与可选 **腾讯云优选节点 IP (`TENCENT_CDN_IPS`)**；
+     - **阿里云 CDN / ESA 加速域名 (`ALIYUN_CDN_DOMAIN`)** 与可选 **阿里云优选节点 IP (`ALIYUN_CDN_IPS`)**。
+3. **关键兼容性说明（为什么腾讯云/阿里云节点自动去掉 `?ed=2560`？）**：
+   - Cloudflare 支持在 WebSocket 握手头 `Sec-WebSocket-Protocol` 携带 Early Data（`?ed=2560`），但**腾讯云 CDN / EdgeOne 与阿里云 CDN / ESA 的安全防护策略通常会把超大 base64 `Sec-WebSocket-Protocol` 判为畸形请求并直接阻断握手**。
+   - 本项目在为 **腾讯云 CDN** 与 **阿里云 CDN** 生成 **VLESS / Trojan / Shadowsocks** 链接及 `sing-box` / `Clash` 配置时，会**自动移除 `?ed=2560` 与 `max_early_data` / `early_data_header_name`**，同时完整保留 `WebSocket + TLS 1.3 + alpn=http/1.1` 与各自对应的 `SNI / Host`，确保国内 CDN 节点 100% 握手成功建立有效真连接。
 
 ---
 
@@ -313,6 +336,10 @@ Docker 版运行 `server.mjs`，直接由你的 VPS 网卡发起 TCP 出站，**
 | `DOH_URL` | 选填 | Cloudflare/Google DoH | 自定义 UDP DNS 解析用 DoH 地址 |
 | `EXIT_US` / `EXIT_JP` / `EXIT_SG` / `EXIT_HK` / `EXIT_GB` / `EXIT_EG` 等 | 选填 | 空 | 按国家指定独立落地出口（支持 `socks5://`、`http://`、`ip:port`、`nat64:`） |
 | `EXIT_PROXIES` | 选填 | 空 | 统一配置多国落地出口（JSON 或 `CC=值` 多行格式） |
+| `WARP_AVOID_REGIONS` | 选填 | 空 | WARP 默认智能调度要避开的两位国家代码列表（逗号分隔，如 `CN,HK,RU`） |
+| `CDN_MODE` | 选填 | `cloudflare` | 节点生成 CDN 模式：`cloudflare` / `tencent` / `aliyun` / `all` |
+| `TENCENT_CDN_DOMAIN` / `TENCENT_CDN_IPS` | 选填 | 空 | 腾讯云 CDN / EdgeOne 加速域名与优选入口 IP（生成时自动禁用 `ed=2560` 防 WAF 拦截） |
+| `ALIYUN_CDN_DOMAIN` / `ALIYUN_CDN_IPS` | 选填 | 空 | 阿里云 CDN / ESA 加速域名与优选入口 IP（生成时自动禁用 `ed=2560` 防 WAF 拦截） |
 | `PORT` / `HOST` / `DATA_DIR` / `DEPLOY_PLATFORM` | 选填 (Docker/Node) | `8787` / `0.0.0.0` / `/data` | Node.js / Docker / Render / Railway 运行参数 |
 
 ---

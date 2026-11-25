@@ -1083,6 +1083,77 @@ test('createResilientTcpBridge cleanly forwards delayed client write after heade
   assert.match(new TextDecoder().decode(sentToWs[0].slice(2)), /204 No Content/);
 });
 
+test('buildDialPlan filters avoided country ProxyIPs and regional ProxyIPs', () => {
+  const plan = buildDialPlan({
+    targetHost: 'example.com',
+    targetPort: 443,
+    regionCode: 'HK',
+    regionProxyIP: 'proxyip.hk.cmliussss.net',
+    proxyIP: 'proxyip.hk.cmliussss.net,proxyip.jp.cmliussss.net,203.0.113.20',
+    avoidRegions: ['HK', 'CN'],
+  });
+  const hosts = plan.map((c) => c.host);
+  assert.ok(!hosts.includes('proxyip.hk.cmliussss.net'));
+  assert.ok(hosts.includes('proxyip.jp.cmliussss.net'));
+  assert.ok(hosts.includes('203.0.113.20'));
+});
 
+test('vlessOverWSHandler supports clean CDN WebSocket paths without ?ed=2560 and honors /avoid=CC selection', async () => {
+  const dialedHosts = [];
+  function makePair() {
+    const handlers = {};
+    const side = {
+      accept() {},
+      addEventListener(evt, fn) {
+        handlers[evt] = fn;
+      },
+      send() {},
+      close() {},
+      emit(evt, data) {
+        if (handlers[evt]) handlers[evt](data);
+      },
+    };
+    return [side, side];
+  }
 
+  const runtime = createProxyRuntime(({ hostname }) => {
+    dialedHosts.push(hostname);
+    return {
+      opened: Promise.resolve(),
+      writable: new WritableStream({ write() {} }),
+      readable: new ReadableStream({
+        start(c) {
+          c.enqueue(new TextEncoder().encode('HTTP/1.1 204 No Content\r\n\r\n'));
+          c.close();
+        },
+      }),
+      close() {},
+    };
+  });
 
+  const pkt = buildVlessPacket(UUID, 'www.gstatic.com', 80, 'GET /generate_204 HTTP/1.1\r\nHost: www.gstatic.com\r\n\r\n');
+  const res = await runtime.vlessOverWSHandler(
+    new Request('https://tx-cdn.example.com/avoid=CN,HK', {
+      headers: { Upgrade: 'websocket' },
+    }),
+    UUID,
+    {
+      regionExits: {
+        HK: '198.51.100.10:443',
+        JP: '203.0.113.77:443',
+      },
+      proxyIP: 'proxyip.hk.cmliussss.net',
+      createWebSocketPair: makePair,
+      onServerReady({ server }) {
+        server.emit('message', { data: pkt.buffer });
+        setTimeout(() => server.emit('close', {}), 25);
+      },
+    },
+  );
+  assert.equal(res.status, 101);
+  assert.equal(res.headers.get('Sec-WebSocket-Protocol'), null);
+  await new Promise((r) => setTimeout(r, 30));
+  assert.ok(dialedHosts.includes('203.0.113.77'));
+  assert.ok(!dialedHosts.includes('198.51.100.10'));
+  assert.ok(!dialedHosts.includes('proxyip.hk.cmliussss.net'));
+});

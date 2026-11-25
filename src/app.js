@@ -34,9 +34,16 @@ import {
   saveRegionExits,
   summarizeRegions,
   normalizeRegionCode,
+  normalizeCdnMode,
+  parseAvoidRegions,
   loadRuntimeSettings,
   saveRuntimeSettings,
   checkStorageHealth,
+  loadWarpHistory,
+  saveWarpHistoryItem,
+  deleteWarpHistoryItem,
+  clearWarpHistory,
+  syncWarpHistory,
 } from './regions.js';
 import { loginPage, panelPage } from './html.js';
 import { generateWarpNode, buildWarpProfileBundle, WARP_ENDPOINTS } from './warp.js';
@@ -144,11 +151,12 @@ export function createApp({ connect, udpConnect = null, platform = 'cloudflare' 
         nat64,
         dohUrl,
         regionExits,
+        avoidRegions: runtimeSettings.warpAvoidRegions || [],
         ...(wsExtras || {}),
       });
     }
 
-    // 2) Public multi-region subscription: /sub/{uuid}?type=all&count=12&region=US,JP
+    // 2) Public multi-region subscription: /sub/{uuid}?type=all&count=12&region=US,JP&cdn=all
     const hideSub = env.HIDE_SUB === 'true' || env.HIDE_SUB === '1';
     const subPath = hideSub && adminBase ? `${adminBase}/sub/` : '/sub/';
     if (path.startsWith(subPath)) {
@@ -161,6 +169,8 @@ export function createApp({ connect, udpConnect = null, platform = 'cloudflare' 
       const count = Math.max(10, Math.min(Number(url.searchParams.get('count')) || 12, 50));
       const regionFilter = url.searchParams.get('region') || '';
       const subStrict = url.searchParams.get('strict') === '1' || strictRegion;
+      const cdnParam = url.searchParams.get('cdn');
+      const cdn = cdnParam ? normalizeCdnMode(cdnParam) : runtimeSettings.cdnMode || 'cloudflare';
       const isPlainHttpDocker =
         (env.DEPLOY_PLATFORM || platform) === 'docker' &&
         !runtimeSettings.domain &&
@@ -173,6 +183,11 @@ export function createApp({ connect, udpConnect = null, platform = 'cloudflare' 
           password: trojanPassword || subUuid,
           ssPassword: ssPassword || subUuid,
           preferred: runtimeSettings.preferredIPs,
+          cdn,
+          tencentDomain: runtimeSettings.tencentDomain,
+          tencentPreferredIPs: runtimeSettings.tencentPreferredIPs,
+          aliyunDomain: runtimeSettings.aliyunDomain,
+          aliyunPreferredIPs: runtimeSettings.aliyunPreferredIPs,
           wsPath: wsPath ? normalizeWsPath(wsPath) : '',
           count,
           region: regionFilter,
@@ -291,6 +306,8 @@ export function createApp({ connect, udpConnect = null, platform = 'cloudflare' 
         ]);
         const count = Math.max(10, Math.min(Number(url.searchParams.get('count')) || 12, 50));
         const regionFilter = url.searchParams.get('region') || '';
+        const cdnParam = url.searchParams.get('cdn');
+        const cdn = cdnParam ? normalizeCdnMode(cdnParam) : runtimeSettings.cdnMode || 'cloudflare';
         const isPlainHttpDocker =
           activePlatform === 'docker' &&
           !runtimeSettings.domain &&
@@ -302,6 +319,11 @@ export function createApp({ connect, udpConnect = null, platform = 'cloudflare' 
           password: trojanPassword || uuid,
           ssPassword: ssPassword || uuid,
           preferred: runtimeSettings.preferredIPs,
+          cdn,
+          tencentDomain: runtimeSettings.tencentDomain,
+          tencentPreferredIPs: runtimeSettings.tencentPreferredIPs,
+          aliyunDomain: runtimeSettings.aliyunDomain,
+          aliyunPreferredIPs: runtimeSettings.aliyunPreferredIPs,
           wsPath: wsPath ? normalizeWsPath(wsPath) : '',
           count,
           region: regionFilter,
@@ -317,6 +339,7 @@ export function createApp({ connect, udpConnect = null, platform = 'cloudflare' 
           ...nodesData,
           platform: activePlatform,
           host,
+          cdn,
           runtimeSettings,
           storageHealth,
           builtinProxyIPs: BUILTIN_PROXYIPS,
@@ -416,12 +439,16 @@ export function createApp({ connect, udpConnect = null, platform = 'cloudflare' 
                 ? Boolean(body.wssTunnel)
                 : runtimeSettings.wgWssTunnel !== false;
             const region = normalizeRegionCode(body?.region ?? runtimeSettings.warpRegion ?? '');
+            const avoidRegions = parseAvoidRegions(
+              body?.avoidRegions !== undefined ? body.avoidRegions : runtimeSettings.warpAvoidRegions || [],
+            );
             const warpStrict = body?.strictRegion !== undefined ? Boolean(body.strictRegion) : strictRegion;
             const endpoint = body?.endpoint || WARP_ENDPOINTS[0];
-            if (body && (body.wssTunnel !== undefined || body.region !== undefined)) {
+            if (body && (body.wssTunnel !== undefined || body.region !== undefined || body.avoidRegions !== undefined)) {
               await saveRuntimeSettings(env, {
                 ...(body.wssTunnel !== undefined ? { wgWssTunnel: wssTunnel } : {}),
                 ...(body.region !== undefined ? { warpRegion: region } : {}),
+                ...(body.avoidRegions !== undefined ? { warpAvoidRegions: avoidRegions } : {}),
               });
             }
             const node = body?.profile && body.profile.privateKey
@@ -430,6 +457,7 @@ export function createApp({ connect, udpConnect = null, platform = 'cloudflare' 
                   wssTunnel,
                   udpRelaySupported,
                   region,
+                  avoidRegions,
                   strictRegion: warpStrict,
                   regionExits,
                   tunnel,
@@ -439,6 +467,7 @@ export function createApp({ connect, udpConnect = null, platform = 'cloudflare' 
                   wssTunnel,
                   udpRelaySupported,
                   region,
+                  avoidRegions,
                   strictRegion: warpStrict,
                   regionExits,
                   tunnel,
@@ -456,6 +485,8 @@ export function createApp({ connect, udpConnect = null, platform = 'cloudflare' 
           const wssTunnel = wssParam === null ? runtimeSettings.wgWssTunnel !== false : wssParam === '1' || wssParam === 'true';
           const regionParam = url.searchParams.get('region');
           const region = normalizeRegionCode(regionParam !== null ? regionParam : runtimeSettings.warpRegion || '');
+          const avoidParam = url.searchParams.get('avoid');
+          const avoidRegions = parseAvoidRegions(avoidParam !== null ? avoidParam : runtimeSettings.warpAvoidRegions || []);
           const strictParam = url.searchParams.get('strict');
           const warpStrict = strictParam === null ? strictRegion : strictParam === '1' || strictParam === 'true';
           const node = await generateWarpNode({
@@ -463,6 +494,7 @@ export function createApp({ connect, udpConnect = null, platform = 'cloudflare' 
             wssTunnel,
             udpRelaySupported,
             region,
+            avoidRegions,
             strictRegion: warpStrict,
             regionExits,
             tunnel,
@@ -475,6 +507,42 @@ export function createApp({ connect, udpConnect = null, platform = 'cloudflare' 
           });
         } catch (e) {
           return json({ ok: false, error: String(e && e.message ? e.message : e) }, { status: 502 });
+        }
+      }
+
+      if (route === '/api/warp-history') {
+        if (request.method === 'GET') {
+          const hist = await loadWarpHistory(env);
+          return json({
+            ok: true,
+            storageConnected: Boolean(env.DB || env.KV),
+            ...hist,
+          });
+        }
+        if (request.method === 'POST') {
+          const body = await request.json().catch(() => ({}));
+          const action = String(body?.action || 'save').toLowerCase();
+          try {
+            if (action === 'delete') {
+              const id = String(body?.id || '').trim();
+              if (!id) return json({ ok: false, error: '缺少要删除的记录 ID' }, { status: 400 });
+              const res = await deleteWarpHistoryItem(env, id);
+              return json({ ok: true, storageConnected: Boolean(env.DB || env.KV), ...res });
+            }
+            if (action === 'clear') {
+              const res = await clearWarpHistory(env);
+              return json({ ok: true, storageConnected: Boolean(env.DB || env.KV), ...res });
+            }
+            if (action === 'sync') {
+              const clientItems = Array.isArray(body?.items) ? body.items : [];
+              const res = await syncWarpHistory(env, clientItems);
+              return json({ ok: true, storageConnected: Boolean(env.DB || env.KV), ...res });
+            }
+            const res = await saveWarpHistoryItem(env, body?.item || body);
+            return json({ ok: true, storageConnected: Boolean(env.DB || env.KV), ...res });
+          } catch (err) {
+            return json({ ok: false, error: String(err?.message || err) }, { status: 400 });
+          }
         }
       }
 

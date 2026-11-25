@@ -1,6 +1,13 @@
 // Generates actual client links only for working Edge WebSocket protocols:
 // VLESS over WebSocket, Trojan over WebSocket, and Shadowsocks (AEAD aes-128-gcm + v2ray-plugin WS).
-import { POPULAR_REGIONS, parseRegionExitSpec } from './regions.js';
+import {
+  POPULAR_REGIONS,
+  normalizeCdnMode,
+  normalizeRegionCode,
+  parseAvoidRegions,
+  parseRegionExitSpec,
+  sanitizeDomainInput,
+} from './regions.js';
 
 // 10 built-in Cloudflare official Anycast edge IPs for default VLESS / Trojan / Shadowsocks nodes.
 export const DEFAULT_PREFERRED = [
@@ -21,20 +28,33 @@ export const HTTP_PORTS = [80, 8080, 8880, 2052, 2082, 2086, 2095];
 export const SS_METHOD = 'aes-128-gcm';
 const DEFAULT_WS_PATH = '/?ed=2560';
 
-export function buildRegionWsPath(baseWsPath, regionCode, strictRegion = false) {
+function stripEarlyDataQuery(rawQuery) {
+  const parts = String(rawQuery || '')
+    .split('&')
+    .filter((kv) => kv && !/^ed=/i.test(kv));
+  return parts.join('&');
+}
+
+export function buildRegionWsPath(baseWsPath, regionCode, strictRegion = false, extraOpts = {}) {
+  const omitEarlyData = Boolean(extraOpts && extraOpts.omitEarlyData);
+  const avoidList = parseAvoidRegions((extraOpts && extraOpts.avoidRegions) || []);
   const normalized = normalizeWsPath(baseWsPath);
   const qIdx = normalized.indexOf('?');
   const rawPath = qIdx === -1 ? normalized : normalized.slice(0, qIdx);
   const rawQuery = qIdx === -1 ? 'ed=2560' : normalized.slice(qIdx + 1);
   let path = rawPath.replace(/\/+$/, '');
-  if (regionCode) {
-    path += `/region=${encodeURIComponent(regionCode)}`;
+  const cc = normalizeRegionCode(regionCode);
+  if (cc) {
+    path += `/region=${encodeURIComponent(cc)}`;
+  } else if (avoidList.length > 0) {
+    path += `/avoid=${encodeURIComponent(avoidList.join(','))}`;
   }
   if (strictRegion) {
     path += '/strict=1';
   }
   if (!path.startsWith('/')) path = `/${path}`;
-  return `${path}?${rawQuery}`;
+  const finalQuery = omitEarlyData ? stripEarlyDataQuery(rawQuery) : rawQuery;
+  return finalQuery ? `${path}?${finalQuery}` : path;
 }
 
 function toBase64(str) {
@@ -190,19 +210,79 @@ function resolveEndpoints(cfg) {
   return DEFAULT_PREFERRED;
 }
 
+function resolveCdnProviderConfigs(cfg) {
+  const mode = normalizeCdnMode(cfg.cdn || cfg.cdnMode || 'cloudflare');
+  const cfHost = sanitizeDomainInput(cfg.host) || cfg.host;
+  const cfEndpoints = resolveEndpoints(cfg);
+
+  const txDomain = sanitizeDomainInput(cfg.tencentDomain) || cfHost;
+  const txParsed = parsePreferred(cfg.tencentPreferredIPs || cfg.tencentPreferred || '');
+  const txEndpoints = txParsed.length
+    ? txParsed
+    : [{ addr: txDomain, port: 443, note: '腾讯云CDN/EdgeOne', tag: 'best' }];
+
+  const aliDomain = sanitizeDomainInput(cfg.aliyunDomain) || cfHost;
+  const aliParsed = parsePreferred(cfg.aliyunPreferredIPs || cfg.aliyunPreferred || '');
+  const aliEndpoints = aliParsed.length
+    ? aliParsed
+    : [{ addr: aliDomain, port: 443, note: '阿里云CDN/ESA', tag: 'best' }];
+
+  const allDefs = {
+    cloudflare: {
+      provider: 'cloudflare',
+      label: 'Cloudflare',
+      prefixTag: '',
+      host: cfHost,
+      endpoints: cfEndpoints,
+      omitEarlyData: false,
+    },
+    tencent: {
+      provider: 'tencent',
+      label: '腾讯云 CDN',
+      prefixTag: '腾讯云-',
+      host: txDomain,
+      endpoints: txEndpoints,
+      // Tencent Cloud CDN / EdgeOne WAFs often reject base64 Early Data in Sec-WebSocket-Protocol
+      omitEarlyData: true,
+    },
+    aliyun: {
+      provider: 'aliyun',
+      label: '阿里云 CDN',
+      prefixTag: '阿里云-',
+      host: aliDomain,
+      endpoints: aliEndpoints,
+      // Aliyun CDN / DCDN / ESA WAFs often reject base64 Early Data in Sec-WebSocket-Protocol
+      omitEarlyData: true,
+    },
+  };
+
+  if (mode === 'all') {
+    const list = [allDefs.cloudflare];
+    if (sanitizeDomainInput(cfg.tencentDomain) || txParsed.length || cfg.includeAllCdnFallback) {
+      list.push(allDefs.tencent);
+    }
+    if (sanitizeDomainInput(cfg.aliyunDomain) || aliParsed.length || cfg.includeAllCdnFallback) {
+      list.push(allDefs.aliyun);
+    }
+    // Always include Tencent & Aliyun when user explicitly chooses 'all' so UI preview & sub work out of the box
+    if (list.length === 1) {
+      list.push(allDefs.tencent, allDefs.aliyun);
+    }
+    return list;
+  }
+
+  return [allDefs[mode] || allDefs.cloudflare];
+}
+
 /**
  * Generate working Edge WebSocket node lists:
  *  - VLESS over WebSocket (+ 10 built-in preferred IPs by default)
  *  - Trojan over WebSocket
  *  - Shadowsocks (AEAD aes-128-gcm + v2ray-plugin WS+TLS)
+ * Supports Cloudflare, Tencent Cloud CDN/EdgeOne, and Aliyun CDN/ESA/DCDN.
  */
 export function buildNodes(cfg) {
   const uuid = cfg.uuid;
-  const host = cfg.host;
-  const baseEndpoints = resolveEndpoints(cfg);
-  const noTlsRequested =
-    Boolean(cfg.includeNoTls) && !baseEndpoints.some((e) => HTTP_PORTS.includes(Number(e.port)));
-
   const regionExits = cfg.regionExits || {};
   const strictRegion = Boolean(cfg.strictRegion);
   const enableFragment = Boolean(cfg.enableFragment);
@@ -217,224 +297,240 @@ export function buildNodes(cfg) {
     : POPULAR_REGIONS;
   const regionPool = activeRegions.length ? activeRegions : POPULAR_REGIONS;
 
-  const defaultCount = Math.max(regionPool.length, baseEndpoints.length, 10);
-  const count = Math.max(1, Math.min(Number(cfg.count) || defaultCount, 50));
+  const providers = resolveCdnProviderConfigs(cfg);
+  const trojanPassword = String(cfg.password || cfg.trojanPassword || cfg.uuid || '');
+  const ssPassword = String(cfg.ssPassword || cfg.password || cfg.trojanPassword || cfg.uuid || '');
+  const ssMethod = String(cfg.ssMethod || SS_METHOD);
 
   const vless = [];
-  for (let i = 0; i < count; i++) {
-    const p = baseEndpoints[i % baseEndpoints.length];
-    const region = regionPool[i % regionPool.length];
-    const exitRaw = regionExits[region.code] || '';
-    const exitSpec = parseRegionExitSpec(exitRaw);
-    const port = Number(p.port) || 443;
-    const tls = cfg.directTls === false && port === Number(cfg.directPort) ? false : !HTTP_PORTS.includes(port);
-    const indexStr = String(i + 1).padStart(2, '0');
-    const landingTag = exitRaw ? `独立落地:${exitSpec.kind.toUpperCase()}` : p.note;
-    const name = `北极狐-${indexStr}-${region.flag}${region.name}-${landingTag}`;
-    const nodeWsPath = buildRegionWsPath(cfg.wsPath, region.code, strictRegion && Boolean(exitRaw));
+  const trojan = [];
+  const shadowsocks = [];
 
-    vless.push({
-      type: 'vless',
-      name,
-      region: region.code,
-      regionFlag: region.flag,
-      regionName: region.name,
-      landingConfigured: Boolean(exitRaw),
-      landingType: exitSpec.kind,
-      address: p.addr,
-      port,
-      tls,
-      wsPath: nodeWsPath,
-      isBest: Boolean(exitRaw) || p.tag === 'best' || p.note.includes('优选'),
-      link: vlessLink({ uuid, address: p.addr, port, host, name, wsPath: nodeWsPath, enableFragment, tls }),
-    });
-  }
+  for (const prov of providers) {
+    const baseEndpoints = prov.endpoints;
+    const provHost = prov.host;
+    const noTlsRequested =
+      Boolean(cfg.includeNoTls) &&
+      prov.provider === 'cloudflare' &&
+      !baseEndpoints.some((e) => HTTP_PORTS.includes(Number(e.port)));
 
-  if (noTlsRequested) {
+    const defaultCount = Math.max(regionPool.length, baseEndpoints.length, 10);
+    const rawCount = Math.max(1, Math.min(Number(cfg.count) || defaultCount, 50));
+    const count = providers.length > 1 && prov.provider !== 'cloudflare'
+      ? Math.min(rawCount, Math.max(baseEndpoints.length, Math.min(6, regionPool.length)))
+      : rawCount;
+
+    const makeWsPath = (regionCode, exitRaw) =>
+      buildRegionWsPath(cfg.wsPath, regionCode, strictRegion && Boolean(exitRaw), {
+        omitEarlyData: prov.omitEarlyData,
+      });
+
     for (let i = 0; i < count; i++) {
       const p = baseEndpoints[i % baseEndpoints.length];
       const region = regionPool[i % regionPool.length];
       const exitRaw = regionExits[region.code] || '';
       const exitSpec = parseRegionExitSpec(exitRaw);
-      const indexStr = String(count + i + 1).padStart(2, '0');
-      const landingTag = exitRaw ? `独立落地:${exitSpec.kind.toUpperCase()}-80` : `${p.note}-免TLS(80)`;
-      const name = `北极狐-${indexStr}-${region.flag}${region.name}-${landingTag}`;
-      const nodeWsPath = buildRegionWsPath(cfg.wsPath, region.code, strictRegion && Boolean(exitRaw));
+      const port = Number(p.port) || 443;
+      const tls =
+        prov.provider === 'cloudflare' && cfg.directTls === false && port === Number(cfg.directPort)
+          ? false
+          : !HTTP_PORTS.includes(port);
+      const indexStr = String(i + 1).padStart(2, '0');
+      const landingTag = exitRaw ? `独立落地:${exitSpec.kind.toUpperCase()}` : p.note;
+      const nodeWsPath = makeWsPath(region.code, exitRaw);
 
+      const vlessName = `北极狐-${prov.prefixTag}${indexStr}-${region.flag}${region.name}-${landingTag}`;
       vless.push({
         type: 'vless',
-        name,
+        cdn: prov.provider,
+        cdnLabel: prov.label,
+        sniHost: provHost,
+        omitEarlyData: prov.omitEarlyData,
+        name: vlessName,
         region: region.code,
         regionFlag: region.flag,
         regionName: region.name,
         landingConfigured: Boolean(exitRaw),
         landingType: exitSpec.kind,
-        address: p.addr,
-        port: 80,
-        tls: false,
-        wsPath: nodeWsPath,
-        isBest: false,
-        link: vlessLink({ uuid, address: p.addr, port: 80, host, name, wsPath: nodeWsPath, enableFragment: false }),
-      });
-    }
-  }
-
-  const trojanPassword = String(cfg.password || cfg.trojanPassword || cfg.uuid || '');
-  const trojan = [];
-  for (let i = 0; i < count; i++) {
-    const p = baseEndpoints[i % baseEndpoints.length];
-    const region = regionPool[i % regionPool.length];
-    const exitRaw = regionExits[region.code] || '';
-    const exitSpec = parseRegionExitSpec(exitRaw);
-    const port = Number(p.port) || 443;
-    const tls = cfg.directTls === false && port === Number(cfg.directPort) ? false : !HTTP_PORTS.includes(port);
-    const indexStr = String(i + 1).padStart(2, '0');
-    const landingTag = exitRaw ? `独立落地:${exitSpec.kind.toUpperCase()}` : p.note;
-    const name = `北极狐-Trojan-${indexStr}-${region.flag}${region.name}-${landingTag}`;
-    const nodeWsPath = buildRegionWsPath(cfg.wsPath, region.code, strictRegion && Boolean(exitRaw));
-
-    trojan.push({
-      type: 'trojan',
-      name,
-      region: region.code,
-      regionFlag: region.flag,
-      regionName: region.name,
-      landingConfigured: Boolean(exitRaw),
-      landingType: exitSpec.kind,
-      address: p.addr,
-      port,
-      tls,
-      wsPath: nodeWsPath,
-      isBest: Boolean(exitRaw) || p.tag === 'best' || p.note.includes('优选'),
-      link: trojanLink({
-        password: trojanPassword,
         address: p.addr,
         port,
-        host,
-        name,
-        wsPath: nodeWsPath,
-        enableFragment,
         tls,
-      }),
-    });
-  }
+        wsPath: nodeWsPath,
+        isBest: Boolean(exitRaw) || p.tag === 'best' || p.note.includes('优选'),
+        link: vlessLink({
+          uuid,
+          address: p.addr,
+          port,
+          host: provHost,
+          name: vlessName,
+          wsPath: nodeWsPath,
+          enableFragment,
+          tls,
+        }),
+      });
 
-  if (noTlsRequested) {
-    for (let i = 0; i < count; i++) {
-      const p = baseEndpoints[i % baseEndpoints.length];
-      const region = regionPool[i % regionPool.length];
-      const exitRaw = regionExits[region.code] || '';
-      const exitSpec = parseRegionExitSpec(exitRaw);
-      const indexStr = String(count + i + 1).padStart(2, '0');
-      const landingTag = exitRaw ? `独立落地:${exitSpec.kind.toUpperCase()}-80` : `${p.note}-免TLS(80)`;
-      const name = `北极狐-Trojan-${indexStr}-${region.flag}${region.name}-${landingTag}`;
-      const nodeWsPath = buildRegionWsPath(cfg.wsPath, region.code, strictRegion && Boolean(exitRaw));
-
+      const trojanName = `北极狐-${prov.prefixTag}Trojan-${indexStr}-${region.flag}${region.name}-${landingTag}`;
       trojan.push({
         type: 'trojan',
-        name,
+        cdn: prov.provider,
+        cdnLabel: prov.label,
+        sniHost: provHost,
+        omitEarlyData: prov.omitEarlyData,
+        name: trojanName,
         region: region.code,
         regionFlag: region.flag,
         regionName: region.name,
         landingConfigured: Boolean(exitRaw),
         landingType: exitSpec.kind,
         address: p.addr,
-        port: 80,
-        tls: false,
+        port,
+        tls,
         wsPath: nodeWsPath,
-        isBest: false,
+        isBest: Boolean(exitRaw) || p.tag === 'best' || p.note.includes('优选'),
         link: trojanLink({
           password: trojanPassword,
           address: p.addr,
-          port: 80,
-          host,
-          name,
+          port,
+          host: provHost,
+          name: trojanName,
           wsPath: nodeWsPath,
-          enableFragment: false,
+          enableFragment,
+          tls,
         }),
       });
-    }
-  }
 
-  const ssPassword = String(cfg.ssPassword || cfg.password || cfg.trojanPassword || cfg.uuid || '');
-  const ssMethod = String(cfg.ssMethod || SS_METHOD);
-  const shadowsocks = [];
-  for (let i = 0; i < count; i++) {
-    const p = baseEndpoints[i % baseEndpoints.length];
-    const region = regionPool[i % regionPool.length];
-    const exitRaw = regionExits[region.code] || '';
-    const exitSpec = parseRegionExitSpec(exitRaw);
-    const port = Number(p.port) || 443;
-    const tls = cfg.directTls === false && port === Number(cfg.directPort) ? false : !HTTP_PORTS.includes(port);
-    const indexStr = String(i + 1).padStart(2, '0');
-    const landingTag = exitRaw ? `独立落地:${exitSpec.kind.toUpperCase()}` : p.note;
-    const name = `北极狐-SS-${indexStr}-${region.flag}${region.name}-${landingTag}`;
-    const nodeWsPath = buildRegionWsPath(cfg.wsPath, region.code, strictRegion && Boolean(exitRaw));
-
-    shadowsocks.push({
-      type: 'ss',
-      method: ssMethod,
-      password: ssPassword,
-      name,
-      region: region.code,
-      regionFlag: region.flag,
-      regionName: region.name,
-      landingConfigured: Boolean(exitRaw),
-      landingType: exitSpec.kind,
-      address: p.addr,
-      port,
-      tls,
-      wsPath: nodeWsPath,
-      isBest: Boolean(exitRaw) || p.tag === 'best' || p.note.includes('优选'),
-      link: shadowsocksLink({
-        method: ssMethod,
-        password: ssPassword,
-        address: p.addr,
-        port,
-        host,
-        name,
-        wsPath: nodeWsPath,
-        tls,
-      }),
-    });
-  }
-
-  if (noTlsRequested) {
-    for (let i = 0; i < count; i++) {
-      const p = baseEndpoints[i % baseEndpoints.length];
-      const region = regionPool[i % regionPool.length];
-      const exitRaw = regionExits[region.code] || '';
-      const exitSpec = parseRegionExitSpec(exitRaw);
-      const indexStr = String(count + i + 1).padStart(2, '0');
-      const landingTag = exitRaw ? `独立落地:${exitSpec.kind.toUpperCase()}-80` : `${p.note}-免TLS(80)`;
-      const name = `北极狐-SS-${indexStr}-${region.flag}${region.name}-${landingTag}`;
-      const nodeWsPath = buildRegionWsPath(cfg.wsPath, region.code, strictRegion && Boolean(exitRaw));
-
+      const ssName = `北极狐-${prov.prefixTag}SS-${indexStr}-${region.flag}${region.name}-${landingTag}`;
       shadowsocks.push({
         type: 'ss',
+        cdn: prov.provider,
+        cdnLabel: prov.label,
+        sniHost: provHost,
+        omitEarlyData: prov.omitEarlyData,
         method: ssMethod,
         password: ssPassword,
-        name,
+        name: ssName,
         region: region.code,
         regionFlag: region.flag,
         regionName: region.name,
         landingConfigured: Boolean(exitRaw),
         landingType: exitSpec.kind,
         address: p.addr,
-        port: 80,
-        tls: false,
+        port,
+        tls,
         wsPath: nodeWsPath,
-        isBest: false,
+        isBest: Boolean(exitRaw) || p.tag === 'best' || p.note.includes('优选'),
         link: shadowsocksLink({
           method: ssMethod,
           password: ssPassword,
           address: p.addr,
-          port: 80,
-          host,
-          name,
+          port,
+          host: provHost,
+          name: ssName,
           wsPath: nodeWsPath,
+          tls,
         }),
       });
+    }
+
+    if (noTlsRequested) {
+      for (let i = 0; i < count; i++) {
+        const p = baseEndpoints[i % baseEndpoints.length];
+        const region = regionPool[i % regionPool.length];
+        const exitRaw = regionExits[region.code] || '';
+        const exitSpec = parseRegionExitSpec(exitRaw);
+        const indexStr = String(count + i + 1).padStart(2, '0');
+        const landingTag = exitRaw ? `独立落地:${exitSpec.kind.toUpperCase()}-80` : `${p.note}-免TLS(80)`;
+        const nodeWsPath = makeWsPath(region.code, exitRaw);
+
+        const vlessNoTlsName = `北极狐-${prov.prefixTag}${indexStr}-${region.flag}${region.name}-${landingTag}`;
+        vless.push({
+          type: 'vless',
+          cdn: prov.provider,
+          cdnLabel: prov.label,
+          sniHost: provHost,
+          omitEarlyData: prov.omitEarlyData,
+          name: vlessNoTlsName,
+          region: region.code,
+          regionFlag: region.flag,
+          regionName: region.name,
+          landingConfigured: Boolean(exitRaw),
+          landingType: exitSpec.kind,
+          address: p.addr,
+          port: 80,
+          tls: false,
+          wsPath: nodeWsPath,
+          isBest: false,
+          link: vlessLink({
+            uuid,
+            address: p.addr,
+            port: 80,
+            host: provHost,
+            name: vlessNoTlsName,
+            wsPath: nodeWsPath,
+            enableFragment: false,
+          }),
+        });
+
+        const trojanNoTlsName = `北极狐-${prov.prefixTag}Trojan-${indexStr}-${region.flag}${region.name}-${landingTag}`;
+        trojan.push({
+          type: 'trojan',
+          cdn: prov.provider,
+          cdnLabel: prov.label,
+          sniHost: provHost,
+          omitEarlyData: prov.omitEarlyData,
+          name: trojanNoTlsName,
+          region: region.code,
+          regionFlag: region.flag,
+          regionName: region.name,
+          landingConfigured: Boolean(exitRaw),
+          landingType: exitSpec.kind,
+          address: p.addr,
+          port: 80,
+          tls: false,
+          wsPath: nodeWsPath,
+          isBest: false,
+          link: trojanLink({
+            password: trojanPassword,
+            address: p.addr,
+            port: 80,
+            host: provHost,
+            name: trojanNoTlsName,
+            wsPath: nodeWsPath,
+            enableFragment: false,
+          }),
+        });
+
+        const ssNoTlsName = `北极狐-${prov.prefixTag}SS-${indexStr}-${region.flag}${region.name}-${landingTag}`;
+        shadowsocks.push({
+          type: 'ss',
+          cdn: prov.provider,
+          cdnLabel: prov.label,
+          sniHost: provHost,
+          omitEarlyData: prov.omitEarlyData,
+          method: ssMethod,
+          password: ssPassword,
+          name: ssNoTlsName,
+          region: region.code,
+          regionFlag: region.flag,
+          regionName: region.name,
+          landingConfigured: Boolean(exitRaw),
+          landingType: exitSpec.kind,
+          address: p.addr,
+          port: 80,
+          tls: false,
+          wsPath: nodeWsPath,
+          isBest: false,
+          link: shadowsocksLink({
+            method: ssMethod,
+            password: ssPassword,
+            address: p.addr,
+            port: 80,
+            host: provHost,
+            name: ssNoTlsName,
+            wsPath: nodeWsPath,
+          }),
+        });
+      }
     }
   }
 
@@ -465,6 +561,7 @@ export function buildSingboxOutbounds(cfg) {
   const outbounds = [];
 
   for (const n of nodes.vless) {
+    const nodeHost = n.sniHost || cfg.host;
     const outbound = {
       type: 'vless',
       tag: n.name,
@@ -475,15 +572,14 @@ export function buildSingboxOutbounds(cfg) {
       transport: {
         type: 'ws',
         path: n.wsPath || normalizeWsPath(cfg.wsPath),
-        headers: { Host: cfg.host },
-        max_early_data: 2560,
-        early_data_header_name: 'Sec-WebSocket-Protocol',
+        headers: { Host: nodeHost },
+        ...(!n.omitEarlyData ? { max_early_data: 2560, early_data_header_name: 'Sec-WebSocket-Protocol' } : {}),
       },
     };
     if (n.tls !== false) {
       outbound.tls = {
         enabled: true,
-        server_name: cfg.host,
+        server_name: nodeHost,
         alpn: ['http/1.1'],
         utls: { enabled: true, fingerprint: 'chrome' },
       };
@@ -492,6 +588,7 @@ export function buildSingboxOutbounds(cfg) {
   }
 
   for (const n of nodes.trojan) {
+    const nodeHost = n.sniHost || cfg.host;
     const trojanOutbound = {
       type: 'trojan',
       tag: n.name,
@@ -501,13 +598,13 @@ export function buildSingboxOutbounds(cfg) {
       transport: {
         type: 'ws',
         path: n.wsPath || normalizeWsPath(cfg.wsPath),
-        headers: { Host: cfg.host },
+        headers: { Host: nodeHost },
       },
     };
     if (n.tls !== false) {
       trojanOutbound.tls = {
         enabled: true,
-        server_name: cfg.host,
+        server_name: nodeHost,
         alpn: ['http/1.1'],
         utls: { enabled: true, fingerprint: 'chrome' },
       };
@@ -516,6 +613,7 @@ export function buildSingboxOutbounds(cfg) {
   }
 
   for (const n of nodes.shadowsocks) {
+    const nodeHost = n.sniHost || cfg.host;
     const path = n.wsPath || normalizeWsPath(cfg.wsPath);
     outbounds.push({
       type: 'shadowsocks',
@@ -525,7 +623,7 @@ export function buildSingboxOutbounds(cfg) {
       method: n.method || SS_METHOD,
       password: n.password,
       plugin: 'v2ray-plugin',
-      plugin_opts: n.tls !== false ? `tls;mux=0;host=${cfg.host};path=${path}` : `mux=0;host=${cfg.host};path=${path}`,
+      plugin_opts: n.tls !== false ? `tls;mux=0;host=${nodeHost};path=${path}` : `mux=0;host=${nodeHost};path=${path}`,
     });
   }
 
@@ -538,6 +636,7 @@ export function buildSingboxOutbounds(cfg) {
 export function buildSingboxShadowsocksOutbounds(cfg) {
   const ssNodes = buildShadowsocksNodes(cfg);
   const outbounds = ssNodes.map((n) => {
+    const nodeHost = n.sniHost || cfg.host;
     const path = n.wsPath || normalizeWsPath(cfg.wsPath);
     return {
       type: 'shadowsocks',
@@ -547,7 +646,7 @@ export function buildSingboxShadowsocksOutbounds(cfg) {
       method: n.method || SS_METHOD,
       password: n.password,
       plugin: 'v2ray-plugin',
-      plugin_opts: n.tls !== false ? `tls;mux=0;host=${cfg.host};path=${path}` : `mux=0;host=${cfg.host};path=${path}`,
+      plugin_opts: n.tls !== false ? `tls;mux=0;host=${nodeHost};path=${path}` : `mux=0;host=${nodeHost};path=${path}`,
     };
   });
   return JSON.stringify(outbounds, null, 2);
@@ -561,6 +660,7 @@ export function buildClashShadowsocksProxies(cfg) {
   if (!ssNodes.length) return 'proxies: []';
   const lines = ['proxies:'];
   for (const n of ssNodes) {
+    const nodeHost = n.sniHost || cfg.host;
     const useTls = n.tls !== false;
     lines.push(`  - name: "${escapeYaml(n.name)}"`);
     lines.push(`    type: ss`);
@@ -573,8 +673,8 @@ export function buildClashShadowsocksProxies(cfg) {
     lines.push(`      mode: websocket`);
     lines.push(`      tls: ${useTls ? 'true' : 'false'}`);
     lines.push(`      mux: false`);
-    lines.push(`      host: ${cfg.host}`);
-    if (useTls) lines.push(`      servername: ${cfg.host}`);
+    lines.push(`      host: ${nodeHost}`);
+    if (useTls) lines.push(`      servername: ${nodeHost}`);
     lines.push(`      path: "${escapeYaml(n.wsPath || normalizeWsPath(cfg.wsPath))}"`);
     lines.push(`    udp: false`);
   }
@@ -612,8 +712,20 @@ export function buildSingboxClientConfig(cfg) {
       log: { level: 'warn' },
       dns: {
         servers: [
-          { tag: 'remote-doh', address: 'https://1.1.1.1/dns-query', detour: '🚀 北极狐-全球切换' },
+          {
+            tag: 'remote-doh',
+            type: 'https',
+            server: '1.1.1.1',
+            server_port: 443,
+            path: '/dns-query',
+            detour: '🚀 北极狐-全球切换',
+          },
+          {
+            tag: 'direct-dns',
+            type: 'local',
+          },
         ],
+        final: 'remote-doh',
         strategy: 'prefer_ipv4',
       },
       inbounds: [
@@ -637,10 +749,14 @@ export function buildSingboxClientConfig(cfg) {
         },
         ...outbounds,
         { type: 'direct', tag: 'direct' },
-        { type: 'dns', tag: 'dns-out' },
       ],
       route: {
-        rules: [{ protocol: 'dns', outbound: 'dns-out' }],
+        rules: [
+          { action: 'sniff' },
+          { protocol: 'dns', action: 'hijack-dns' },
+          { ip_is_private: true, outbound: 'direct' },
+        ],
+        default_domain_resolver: 'direct-dns',
         final: '🚀 北极狐-全球切换',
         auto_detect_interface: true,
       },
@@ -658,6 +774,7 @@ export function buildClashMetaProxies(cfg) {
   const proxies = [];
 
   for (const n of nodes.vless) {
+    const nodeHost = n.sniHost || cfg.host;
     const useTls = n.tls !== false;
     proxies.push({
       name: n.name,
@@ -667,19 +784,24 @@ export function buildClashMetaProxies(cfg) {
       uuid: cfg.uuid,
       cipher: 'auto',
       tls: useTls,
-      ...(useTls ? { 'client-fingerprint': 'chrome', servername: cfg.host, alpn: ['http/1.1'] } : {}),
+      ...(useTls ? { 'client-fingerprint': 'chrome', servername: nodeHost, alpn: ['http/1.1'] } : {}),
       network: 'ws',
       'ws-opts': {
         path: n.wsPath || normalizeWsPath(cfg.wsPath),
-        headers: { Host: cfg.host },
-        'max-early-data': 2560,
-        'early-data-header-name': 'Sec-WebSocket-Protocol',
+        headers: { Host: nodeHost },
+        ...(!n.omitEarlyData
+          ? {
+              'max-early-data': 2560,
+              'early-data-header-name': 'Sec-WebSocket-Protocol',
+            }
+          : {}),
       },
       udp: true,
     });
   }
 
   for (const n of nodes.trojan) {
+    const nodeHost = n.sniHost || cfg.host;
     const useTls = n.tls !== false;
     proxies.push({
       name: n.name,
@@ -687,17 +809,18 @@ export function buildClashMetaProxies(cfg) {
       server: n.address,
       port: n.port,
       password: cfg.password || cfg.trojanPassword || cfg.uuid,
-      ...(useTls ? { sni: cfg.host, 'client-fingerprint': 'chrome', alpn: ['http/1.1'] } : {}),
+      ...(useTls ? { sni: nodeHost, 'client-fingerprint': 'chrome', alpn: ['http/1.1'] } : {}),
       network: 'ws',
       'ws-opts': {
         path: n.wsPath || normalizeWsPath(cfg.wsPath),
-        headers: { Host: cfg.host },
+        headers: { Host: nodeHost },
       },
       udp: true,
     });
   }
 
   for (const n of nodes.shadowsocks) {
+    const nodeHost = n.sniHost || cfg.host;
     const useTls = n.tls !== false;
     proxies.push({
       name: n.name,
@@ -710,8 +833,8 @@ export function buildClashMetaProxies(cfg) {
       'plugin-opts': {
         mode: 'websocket',
         tls: useTls,
-        host: cfg.host,
-        ...(useTls ? { servername: cfg.host } : {}),
+        host: nodeHost,
+        ...(useTls ? { servername: nodeHost } : {}),
         path: n.wsPath || normalizeWsPath(cfg.wsPath),
       },
       udp: false,

@@ -158,6 +158,13 @@ test('sing-box complete client config includes local HTTP/SOCKS listeners, remot
     ],
   );
   assert.equal(config.dns.servers[0].tag, 'remote-doh');
+  assert.equal(config.dns.servers[0].type, 'https');
+  assert.equal(config.dns.servers[0].server, '1.1.1.1');
+  assert.equal(config.dns.servers[1].tag, 'direct-dns');
+  assert.equal(config.dns.servers[1].type, 'local');
+  assert.equal(config.route.default_domain_resolver, 'direct-dns');
+  assert.ok(config.route.rules.some((r) => r.protocol === 'dns' && r.action === 'hijack-dns'));
+  assert.ok(!config.outbounds.some((o) => o.type === 'dns'));
   assert.equal(config.outbounds[0].type, 'selector');
   assert.equal(config.outbounds[1].type, 'urltest');
   assert.ok(config.outbounds.filter((o) => o.type === 'vless').length >= 10);
@@ -258,4 +265,97 @@ test('buildRegionWsPath places region and strict path segments before ?ed=2560 f
   assert.equal(buildRegionWsPath('/?ed=2560', 'JP', true), '/region=JP/strict=1?ed=2560');
   assert.equal(buildRegionWsPath('/custom/ws', 'US', true), '/custom/ws/region=US/strict=1?ed=2560');
   assert.equal(buildRegionWsPath('/?ed=2560', '', false), '/?ed=2560');
+  assert.equal(buildRegionWsPath('/?ed=2560', 'JP', false, { omitEarlyData: true }), '/region=JP');
+  assert.equal(
+    buildRegionWsPath('/?ed=2560', '', false, { avoidRegions: ['CN', 'HK'] }),
+    '/avoid=CN%2CHK?ed=2560',
+  );
 });
+
+import { createApp } from '../src/app.js';
+
+test('Tencent and Aliyun CDN nodes omit ?ed=2560/max_early_data and support cdn=all filtering', async () => {
+  const cfg = {
+    uuid: UUID,
+    host: 'cf.example.com',
+    cdn: 'all',
+    tencentDomain: 'tx-cdn.example.com',
+    tencentPreferredIPs: '119.29.29.29#腾讯云上海',
+    aliyunDomain: 'ali-cdn.example.com',
+    aliyunPreferredIPs: '47.96.1.1#阿里云杭州',
+    count: 12,
+  };
+
+  const nodes = buildNodes(cfg);
+  const cfVless = nodes.vless.filter((n) => n.cdn === 'cloudflare');
+  const txVless = nodes.vless.filter((n) => n.cdn === 'tencent');
+  const aliVless = nodes.vless.filter((n) => n.cdn === 'aliyun');
+  assert.equal(cfVless.length, 12);
+  assert.equal(txVless.length, 6);
+  assert.equal(aliVless.length, 6);
+
+  assert.match(cfVless[0].wsPath, /ed=2560/);
+  assert.equal(txVless[0].sniHost, 'tx-cdn.example.com');
+  assert.equal(txVless[0].address, '119.29.29.29');
+  assert.doesNotMatch(txVless[0].wsPath, /ed=2560/);
+  assert.doesNotMatch(txVless[0].link, /ed%3D2560/);
+  assert.match(txVless[0].link, /sni=tx-cdn\.example\.com/);
+  assert.match(txVless[0].link, /alpn=http%2F1\.1/);
+
+  assert.equal(aliVless[0].sniHost, 'ali-cdn.example.com');
+  assert.equal(aliVless[0].address, '47.96.1.1');
+  assert.doesNotMatch(aliVless[0].wsPath, /ed=2560/);
+  assert.match(aliVless[0].link, /sni=ali-cdn\.example\.com/);
+
+  const txTrojan = nodes.trojan.find((n) => n.cdn === 'tencent');
+  const aliSs = nodes.shadowsocks.find((n) => n.cdn === 'aliyun');
+  assert.ok(txTrojan && aliSs);
+  assert.doesNotMatch(txTrojan.link, /ed%3D2560/);
+  assert.doesNotMatch(decodeURIComponent(aliSs.link), /ed=2560/);
+  assert.match(decodeURIComponent(aliSs.link), /host=ali-cdn\.example\.com/);
+
+  const singbox = JSON.parse(buildSingboxOutbounds(cfg));
+  const sbTxVless = singbox.find((o) => o.type === 'vless' && o.tag.includes('腾讯云'));
+  const sbCfVless = singbox.find((o) => o.type === 'vless' && !o.tag.includes('腾讯云') && !o.tag.includes('阿里云'));
+  assert.ok(sbTxVless && sbCfVless);
+  assert.equal(sbTxVless.transport.max_early_data, undefined);
+  assert.equal(sbTxVless.transport.early_data_header_name, undefined);
+  assert.equal(sbTxVless.tls.server_name, 'tx-cdn.example.com');
+  assert.equal(sbCfVless.transport.max_early_data, 2560);
+
+  const clash = buildClashMetaProxies(cfg);
+  assert.match(clash, /servername: tx-cdn\.example\.com/);
+  assert.match(clash, /servername: ali-cdn\.example\.com/);
+
+  // HTTP /sub/<uuid>?cdn=tencent and /api/nodes?cdn=aliyun
+  const app = createApp({ connect: () => { throw new Error('unused'); }, platform: 'cloudflare' });
+  const env = {
+    UUID,
+    PASSWORD: 'TestStrongPassword!99',
+    CDN_MODE: 'all',
+    TENCENT_CDN_DOMAIN: 'tx-cdn.example.com',
+    ALIYUN_CDN_DOMAIN: 'ali-cdn.example.com',
+  };
+  const txSubRes = await app.handleFetch(
+    new Request(`https://cf.example.com/sub/${UUID}?cdn=tencent&type=vless`),
+    env,
+  );
+  assert.equal(txSubRes.status, 200);
+  const txLines = decodeSubscription(await txSubRes.text()).trim().split('\n');
+  assert.equal(txLines.length, 12);
+  assert.ok(txLines.every((l) => l.includes('sni=tx-cdn.example.com') && !l.includes('ed%3D2560')));
+
+  const form = new FormData();
+  form.set('password', env.PASSWORD);
+  const loginRes = await app.handleFetch(new Request('https://cf.example.com/login', { method: 'POST', body: form }), env);
+  const cookie = (loginRes.headers.get('set-cookie') || '').split(';')[0];
+  const apiNodesRes = await app.handleFetch(
+    new Request('https://cf.example.com/api/nodes?cdn=aliyun', { headers: { Cookie: cookie } }),
+    env,
+  );
+  assert.equal(apiNodesRes.status, 200);
+  const apiPayload = await apiNodesRes.json();
+  assert.equal(apiPayload.cdn, 'aliyun');
+  assert.ok(apiPayload.vless.every((n) => n.cdn === 'aliyun' && n.omitEarlyData === true));
+});
+

@@ -22,7 +22,7 @@ import {
   maskUpstreamProxy,
   normalizeNat64Prefix,
 } from './vless-core.js';
-import { normalizeRegionCode, parseRegionExitSpec } from './regions.js';
+import { normalizeRegionCode, parseAvoidRegions, parseRegionExitSpec } from './regions.js';
 
 export {
   isValidUUID,
@@ -57,6 +57,9 @@ function extractWsOverrides(requestUrl) {
     const qRegion = url.searchParams.get('region') || url.searchParams.get('country');
     if (qRegion) out.region = normalizeRegionCode(qRegion);
 
+    const qAvoid = url.searchParams.get('avoid') || url.searchParams.get('exclude');
+    if (qAvoid) out.avoidRegions = parseAvoidRegions(qAvoid);
+
     const qStrict = url.searchParams.get('strict');
     if (qStrict === '1' || qStrict === 'true') out.strictRegion = true;
 
@@ -69,6 +72,9 @@ function extractWsOverrides(requestUrl) {
 
     const regionMatch = path.match(/\/region=([a-z]{2})/i);
     if (regionMatch && !out.region) out.region = normalizeRegionCode(regionMatch[1]);
+
+    const avoidMatch = path.match(/\/avoid=([^/]+)/i);
+    if (avoidMatch && !out.avoidRegions) out.avoidRegions = parseAvoidRegions(avoidMatch[1]);
 
     const strictMatch = path.match(/\/strict=(1|true)/i);
     if (strictMatch && out.strictRegion === undefined) out.strictRegion = true;
@@ -88,6 +94,17 @@ function extractWsOverrides(requestUrl) {
   return out;
 }
 
+function selectSmartNonAvoidedExit(regionExits = {}, avoidRegions = []) {
+  if (!regionExits || typeof regionExits !== 'object' || !avoidRegions.length) return '';
+  const avoidSet = new Set(parseAvoidRegions(avoidRegions));
+  for (const [code, spec] of Object.entries(regionExits)) {
+    const cc = normalizeRegionCode(code);
+    if (!cc || avoidSet.has(cc) || !spec) continue;
+    return spec;
+  }
+  return '';
+}
+
 export function createProxyRuntime(connectFn, udpConnectFn = null) {
   async function probeRegionEgress({
     region = '',
@@ -96,12 +113,17 @@ export function createProxyRuntime(connectFn, udpConnectFn = null) {
     upstreamProxy = '',
     socks5Relay = false,
     nat64 = '',
+    avoidRegions = [],
     landingFirst = false,
     strictRegion = false,
     dohUrl = '',
   } = {}) {
+    const cleanAvoid = parseAvoidRegions(avoidRegions);
     const cc = normalizeRegionCode(region);
-    const rawSpec = cc && regionExits ? regionExits[cc] || '' : '';
+    let rawSpec = cc && regionExits && !cleanAvoid.includes(cc) ? regionExits[cc] || '' : '';
+    if (!rawSpec && !cc && cleanAvoid.length) {
+      rawSpec = selectSmartNonAvoidedExit(regionExits, cleanAvoid);
+    }
     const regionSpec = parseRegionExitSpec(rawSpec);
     const dohUrls = dohUrl ? [dohUrl, 'https://1.1.1.1/dns-query', 'https://dns.google/dns-query'] : undefined;
 
@@ -114,6 +136,7 @@ export function createProxyRuntime(connectFn, udpConnectFn = null) {
       regionProxyIP: regionSpec.proxyIP,
       regionUpstreamProxy: regionSpec.upstreamProxy,
       regionNat64: regionSpec.nat64,
+      avoidRegions: cleanAvoid,
       landingFirst,
       strictRegion,
       dohUrls,
@@ -148,9 +171,17 @@ export function createProxyRuntime(connectFn, udpConnectFn = null) {
         ? { proxyIP: proxyOrOptions }
         : { ...(proxyOrOptions || {}) };
     const overrides = extractWsOverrides(request.url);
+    const avoidRegions = parseAvoidRegions(
+      overrides.avoidRegions?.length ? overrides.avoidRegions : baseOpts.avoidRegions || [],
+    );
     const regionCode = overrides.region || normalizeRegionCode(baseOpts.region || '');
-    const rawRegionSpec =
-      regionCode && baseOpts.regionExits ? baseOpts.regionExits[regionCode] || '' : '';
+    let rawRegionSpec =
+      regionCode && baseOpts.regionExits && !avoidRegions.includes(regionCode)
+        ? baseOpts.regionExits[regionCode] || ''
+        : '';
+    if (!rawRegionSpec && !regionCode && overrides.avoidRegions?.length) {
+      rawRegionSpec = selectSmartNonAvoidedExit(baseOpts.regionExits, avoidRegions);
+    }
     const regionSpec = parseRegionExitSpec(rawRegionSpec);
 
     const trojanPasswords =
@@ -173,6 +204,7 @@ export function createProxyRuntime(connectFn, udpConnectFn = null) {
       regionProxyIP: regionSpec.proxyIP,
       regionUpstreamProxy: regionSpec.upstreamProxy,
       regionNat64: regionSpec.nat64,
+      avoidRegions,
       landingFirst: overrides.landingFirst ?? Boolean(baseOpts.landingFirst),
       strictRegion: overrides.strictRegion ?? Boolean(baseOpts.strictRegion),
       preferProxyOverCfIp: Boolean(baseOpts.preferProxyOverCfIp),
@@ -330,6 +362,7 @@ export function createProxyRuntime(connectFn, udpConnectFn = null) {
               regionProxyIP: opts.regionProxyIP,
               regionUpstreamProxy: opts.regionUpstreamProxy,
               regionNat64: opts.regionNat64,
+              avoidRegions: opts.avoidRegions,
               landingFirst: opts.landingFirst,
               strictRegion: opts.strictRegion,
               preferProxyOverCfIp: opts.preferProxyOverCfIp,
