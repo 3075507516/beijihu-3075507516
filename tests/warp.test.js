@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { generateWarpNode, parseWireGuardConf, buildWireGuardPoolBundle } from '../src/warp.js';
+import { generateWarpNode, buildWarpProfileBundle } from '../src/warp.js';
 
 const PEER_KEY = 'bmXOC+F1FxEMF9dyiK2H5/1SUtzH0JuVo51h2wMbgyo=';
 const CLIENT_ID = Buffer.from([0x12, 0x34, 0x56, 0x78, 0x9a]).toString('base64');
@@ -81,89 +81,60 @@ test('WARP with wssTunnel=true wraps WireGuard inside HTTPS/TLS 1.3 + WebSocket 
   }
 });
 
-test('parseWireGuardConf parses VPS .conf and buildWireGuardPoolBundle produces multi-country routing + WSS encapsulation', () => {
-  const rawConf = `
-[Interface]
-PrivateKey = US_PRIV_KEY_BASE64=
-Address = 10.8.0.2/32, fd00::2/128
-MTU = 1380
+test('buildWarpProfileBundle switches registered WARP profile between regional landing countries without re-registering', () => {
+  const profile = {
+    endpoint: 'engage.cloudflareclient.com:2408',
+    v4: '172.16.0.2/32',
+    v6: '2606:4700:110:8757::2/128',
+    peerPublicKey: PEER_KEY,
+    privateKey: 'MOCK_PRIV_KEY_BASE64=',
+    reserved: [0x12, 0x34, 0x56],
+  };
 
-[Peer]
-PublicKey = US_PEER_PUB_KEY=
-Endpoint = 198.51.100.10:51820
-`;
-  const parsed = parseWireGuardConf(rawConf);
-  assert.equal(parsed.valid, true);
-  assert.equal(parsed.privateKey, 'US_PRIV_KEY_BASE64=');
-  assert.equal(parsed.publicKey, 'US_PEER_PUB_KEY=');
-  assert.equal(parsed.server, '198.51.100.10');
-  assert.equal(parsed.port, 51820);
-  assert.equal(parsed.mtu, 1380);
-
-  const bundle = buildWireGuardPoolBundle({
+  const jpBundle = buildWarpProfileBundle(profile, {
     wssTunnel: true,
-    poolConfig: {
-      directDomains: 'cn,baidu.com,cloudflare.com',
-      warpDomains: 'spotify.com',
-      finalPool: 'warp',
-      slots: [
-        {
-          code: 'US',
-          tag: 'wg-us',
-          enabled: true,
-          mode: 'vps',
-          endpoint: parsed.endpoint,
-          publicKey: parsed.publicKey,
-          privateKey: parsed.privateKey,
-          address: parsed.address,
-          mtu: parsed.mtu,
-          domains: 'openai.com,netflix.com',
-        },
-        {
-          code: 'JP',
-          tag: 'wg-jp',
-          enabled: true,
-          mode: 'vps',
-          endpoint: '203.0.113.20:51820',
-          publicKey: 'JP_PUB=',
-          privateKey: 'JP_PRIV=',
-          address: '10.9.0.2/32',
-          mtu: 1280,
-          domains: 'nicovideo.jp,dmm.co.jp',
-        },
-        {
-          code: 'HK',
-          tag: 'wg-hk',
-          enabled: true,
-          mode: 'cf',
-          endpoint: '',
-          domains: 'tvb.com,viu.tv',
-        },
-      ],
+    region: 'JP',
+    strictRegion: true,
+    regionExits: { JP: 'socks5://alice:secret@203.0.113.50:1080' },
+    tunnel: {
+      uuid: 'a34b12f8-13c4-4a6b-9d32-8b7f34767c10',
+      host: 'custom.example.com',
+      port: 443,
+      wsPath: '/?ed=2560',
     },
+  });
+
+  assert.equal(jpBundle.region, 'JP');
+  assert.equal(jpBundle.regionInfo.landingConfigured, true);
+  assert.equal(jpBundle.regionInfo.exitType, 'socks5');
+  assert.equal(jpBundle.regionInfo.strictRegion, true);
+
+  const jpSingbox = JSON.parse(jpBundle.singbox);
+  assert.equal(jpSingbox.endpoints[0].detour, '北极狐-WSS-TLS13-443-JP');
+  const detour = jpSingbox.outbounds.find((o) => o.tag === '北极狐-WSS-TLS13-443-JP');
+  assert.ok(detour);
+  assert.equal(detour.transport.path, '/region=JP/strict=1?ed=2560');
+  const selector = jpSingbox.outbounds.find((o) => o.type === 'selector');
+  assert.ok(selector);
+  assert.equal(jpSingbox.route.final, selector.tag);
+  assert.ok(selector.outbounds.includes('北极狐-WSS-TLS13-443-JP'));
+
+  const egBundle = buildWarpProfileBundle(profile, {
+    wssTunnel: true,
+    region: 'EG',
+    strictRegion: false,
     tunnel: {
       uuid: 'a34b12f8-13c4-4a6b-9d32-8b7f34767c10',
       host: 'custom.example.com',
     },
   });
+  assert.equal(egBundle.region, 'EG');
+  assert.equal(egBundle.regionInfo.landingConfigured, false);
+  const egSingbox = JSON.parse(egBundle.singbox);
+  const egDetour = egSingbox.outbounds.find((o) => o.tag === '北极狐-WSS-TLS13-443-EG');
+  assert.equal(egDetour.transport.path, '/region=EG?ed=2560');
 
-  const sb = JSON.parse(bundle.singbox);
-  const wgUs = sb.endpoints.find((e) => e.tag === 'wg-us');
-  const wgJp = sb.endpoints.find((e) => e.tag === 'wg-jp');
-  const warpEp = sb.endpoints.find((e) => e.tag === 'warp');
-  assert.ok(wgUs && wgJp && warpEp);
-  assert.equal(wgUs.detour, '北极狐-WSS-TLS13-443');
-  assert.equal(wgUs.peers[0].address, '198.51.100.10');
-  assert.equal(wgJp.peers[0].address, '203.0.113.20');
-  assert.ok(sb.outbounds.some((o) => o.tag === 'cf-wss-hk'));
-  assert.ok(sb.route.rules.some((r) => r.outbound === 'wg-us' && r.domain_suffix.includes('openai.com')));
-  assert.ok(sb.route.rules.some((r) => r.outbound === 'wg-jp' && r.domain_suffix.includes('nicovideo.jp')));
-  assert.ok(sb.route.rules.some((r) => r.outbound === 'cf-wss-hk' && r.domain_suffix.includes('tvb.com')));
-  assert.ok(sb.route.rules.some((r) => r.outbound === 'direct' && Array.isArray(r.domain_suffix) && r.domain_suffix.includes('baidu.com')));
-  assert.ok(sb.dns.rules.some((r) => r.server === 'dns-wg-us'));
-  assert.ok(bundle.confFiles.some((f) => f.filename === 'wg-us.conf' && f.configured));
-  assert.ok(bundle.confFiles.some((f) => f.filename === 'warp.conf'));
-  assert.match(bundle.wstunnelCommands, /wss:\/\/custom\.example\.com:443/);
+  assert.throws(() => buildWarpProfileBundle({ privateKey: '' }), /WARP 凭证不完整/);
 });
 
 test('invalid WARP registration is rejected instead of returning a broken profile', async () => {

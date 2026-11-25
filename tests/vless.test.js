@@ -16,11 +16,13 @@ import {
   evpBytesToKey,
   sha224Hex,
   buildDialPlan,
+  isCloudflareIp,
   createResilientTcpBridge,
   handleUdpDns,
   handleTrojanUdpDns,
   probeTrueConnection,
 } from '../src/vless-core.js';
+import { createProxyRuntime } from '../src/proxy-handler.js';
 
 const UUID = 'a34b12f8-13c4-4a6b-9d32-8b7f34767c10';
 
@@ -872,6 +874,104 @@ test('createVlessUdpRelay and createTrojanUdpRelay exchange non-53 UDP datagrams
 
   assert.equal(trojanWsSent.length, 1);
   assert.deepEqual([...trojanWsSent[0].slice(0, 12)], [1, 162, 159, 192, 1, 0x09, 0x68, 0, 4, 0x0d, 0x0a, 2]);
+});
+
+test('split Shadowsocks frame whose salt starts with ASCII hex waits for full block instead of failing Trojan check', async () => {
+  const ssSpecs = buildShadowsocksKeySpecs(['ss-unit-test-password']);
+  const partialHexSalt = new Uint8Array(40);
+  partialHexSalt[0] = 0x61; // 'a' — valid ASCII hex char
+  partialHexSalt[1] = 0xff;
+  const detected = await detectProxyProtocol(partialHexSalt, {
+    expectedUUID: UUID,
+    expectedTrojanHashes: [sha224Hex('trojan-pass')],
+    ssSpecs,
+  });
+  assert.equal(detected.hasError, true);
+  assert.equal(detected.needMore, true);
+});
+
+test('isCloudflareIp and preferProxyOverCfIp prioritize ProxyIP before direct on Cloudflare targets', () => {
+  assert.equal(isCloudflareIp('104.16.132.229'), true);
+  assert.equal(isCloudflareIp('172.67.180.33'), true);
+  assert.equal(isCloudflareIp('8.8.8.8'), false);
+
+  const plan = buildDialPlan({
+    targetHost: '104.16.132.229',
+    targetPort: 443,
+    proxyIP: '203.0.113.50:443',
+    preferProxyOverCfIp: true,
+  });
+  assert.deepEqual(
+    plan.map((c) => [c.kind, c.host, c.port]),
+    [
+      ['proxyip', '203.0.113.50', 443],
+      ['direct', '104.16.132.229', 443],
+    ],
+  );
+});
+
+test('vlessOverWSHandler omits large Sec-WebSocket-Protocol early-data echo on 101 while preserving valid short subprotocols', async () => {
+  function makePair() {
+    const handlers = {};
+    const pairSide = {
+      accept() {},
+      addEventListener(evt, fn) {
+        handlers[evt] = fn;
+      },
+      send() {},
+      close() {},
+      emit(evt, data) {
+        if (handlers[evt]) handlers[evt](data);
+      },
+    };
+    return [pairSide, pairSide];
+  }
+
+  const runtime = createProxyRuntime(() => ({
+    opened: Promise.resolve(),
+    writable: new WritableStream({ write() {} }),
+    readable: new ReadableStream({ start(c) { c.enqueue(new TextEncoder().encode('HTTP/1.1 200 OK\r\n\r\n')); c.close(); } }),
+    close() {},
+  }));
+
+  const pkt = buildVlessPacket(UUID, 'www.gstatic.com', 80, 'GET / HTTP/1.1\r\nHost: www.gstatic.com\r\n\r\n');
+  const earlyDataB64 = Buffer.from(pkt).toString('base64url');
+
+  const earlyRes = await runtime.vlessOverWSHandler(
+    new Request('https://pages.example.com/region=JP/strict=1?ed=2560', {
+      headers: {
+        Upgrade: 'websocket',
+        'sec-websocket-protocol': earlyDataB64,
+      },
+    }),
+    UUID,
+    {
+      createWebSocketPair: makePair,
+      onServerReady({ server }) {
+        setTimeout(() => server.emit('close', {}), 20);
+      },
+    },
+  );
+  assert.equal(earlyRes.status, 101);
+  assert.equal(earlyRes.headers.get('Sec-WebSocket-Protocol'), null);
+
+  const subprotoRes = await runtime.vlessOverWSHandler(
+    new Request('https://pages.example.com/?ed=2560', {
+      headers: {
+        Upgrade: 'websocket',
+        'sec-websocket-protocol': 'vless',
+      },
+    }),
+    UUID,
+    {
+      createWebSocketPair: makePair,
+      onServerReady({ server }) {
+        setTimeout(() => server.emit('close', {}), 20);
+      },
+    },
+  );
+  assert.equal(subprotoRes.status, 101);
+  assert.equal(subprotoRes.headers.get('Sec-WebSocket-Protocol'), 'vless');
 });
 
 

@@ -5,7 +5,7 @@ import { createApp } from './app.js';
 const { handleFetch } = createApp({ connect, platform: 'cloudflare' });
 
 export default {
-  async fetch(request, env) {
+  async fetch(request, env, ctx) {
     try {
       return await handleFetch(request, env);
     } catch (err) {

@@ -11,6 +11,7 @@ import {
   buildClashMetaProxies,
   buildClashShadowsocksProxies,
   buildXrayVisionTemplate,
+  buildRegionWsPath,
   shadowsocksLink,
   parsePreferred,
 } from '../src/nodes.js';
@@ -250,4 +251,11 @@ test('enableFragment emits tlshello fragment with fp=chrome and includeNoTls app
   assert.equal(noTlsNode.address, '203.0.113.10');
   assert.match(noTlsNode.link, /security=none/);
   assert.match(noTlsNode.link, /host=custom\.example\.com/);
+});
+
+test('buildRegionWsPath places region and strict path segments before ?ed=2560 for Pages/Xray compatibility', () => {
+  assert.equal(buildRegionWsPath('/?ed=2560', 'EG', false), '/region=EG?ed=2560');
+  assert.equal(buildRegionWsPath('/?ed=2560', 'JP', true), '/region=JP/strict=1?ed=2560');
+  assert.equal(buildRegionWsPath('/custom/ws', 'US', true), '/custom/ws/region=US/strict=1?ed=2560');
+  assert.equal(buildRegionWsPath('/?ed=2560', '', false), '/?ed=2560');
 });

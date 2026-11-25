@@ -21,15 +21,20 @@ export const HTTP_PORTS = [80, 8080, 8880, 2052, 2082, 2086, 2095];
 export const SS_METHOD = 'aes-128-gcm';
 const DEFAULT_WS_PATH = '/?ed=2560';
 
-function buildRegionWsPath(baseWsPath, regionCode, strictRegion = false) {
-  let path = normalizeWsPath(baseWsPath);
+export function buildRegionWsPath(baseWsPath, regionCode, strictRegion = false) {
+  const normalized = normalizeWsPath(baseWsPath);
+  const qIdx = normalized.indexOf('?');
+  const rawPath = qIdx === -1 ? normalized : normalized.slice(0, qIdx);
+  const rawQuery = qIdx === -1 ? 'ed=2560' : normalized.slice(qIdx + 1);
+  let path = rawPath.replace(/\/+$/, '');
   if (regionCode) {
-    path += (path.includes('?') ? '&' : '?') + `region=${encodeURIComponent(regionCode)}`;
+    path += `/region=${encodeURIComponent(regionCode)}`;
   }
   if (strictRegion) {
-    path += (path.includes('?') ? '&' : '?') + 'strict=1';
+    path += '/strict=1';
   }
-  return path;
+  if (!path.startsWith('/')) path = `/${path}`;
+  return `${path}?${rawQuery}`;
 }
 
 function toBase64(str) {

@@ -30,16 +30,16 @@ import {
 } from './auth.js';
 import {
   BUILTIN_PROXYIPS,
-  DEFAULT_WG_POOL_CONFIG,
   loadRegionExits,
   saveRegionExits,
   summarizeRegions,
   normalizeRegionCode,
   loadRuntimeSettings,
   saveRuntimeSettings,
+  checkStorageHealth,
 } from './regions.js';
 import { loginPage, panelPage } from './html.js';
-import { generateWarpNode, parseWireGuardConf, buildWireGuardPoolBundle, WARP_ENDPOINTS } from './warp.js';
+import { generateWarpNode, buildWarpProfileBundle, WARP_ENDPOINTS } from './warp.js';
 import { camouflage } from './camouflage.js';
 
 function json(data, init = {}) {
@@ -140,6 +140,7 @@ export function createApp({ connect, udpConnect = null, platform = 'cloudflare' 
         socks5Relay,
         landingFirst,
         strictRegion,
+        preferProxyOverCfIp: (env.DEPLOY_PLATFORM || platform) === 'cloudflare',
         nat64,
         dohUrl,
         regionExits,
@@ -284,7 +285,10 @@ export function createApp({ connect, udpConnect = null, platform = 'cloudflare' 
       if (route === '/api/nodes') {
         const uuid = url.searchParams.get('uuid') || userID;
         if (!isValidUUID(uuid)) return json({ error: 'invalid uuid' }, { status: 400 });
-        const regionExits = await loadRegionExits(env);
+        const [regionExits, storageHealth] = await Promise.all([
+          loadRegionExits(env),
+          checkStorageHealth(env, activePlatform),
+        ]);
         const count = Math.max(10, Math.min(Number(url.searchParams.get('count')) || 12, 50));
         const regionFilter = url.searchParams.get('region') || '';
         const isPlainHttpDocker =
@@ -314,6 +318,7 @@ export function createApp({ connect, udpConnect = null, platform = 'cloudflare' 
           platform: activePlatform,
           host,
           runtimeSettings,
+          storageHealth,
           builtinProxyIPs: BUILTIN_PROXYIPS,
           defaultPreferredIPs: DEFAULT_PREFERRED.map((p) => `${p.addr}:${p.port}#${p.note}`),
           regions: summarizeRegions(regionExits),
@@ -323,6 +328,11 @@ export function createApp({ connect, udpConnect = null, platform = 'cloudflare' 
           ssClash: buildClashShadowsocksProxies(cfg),
           clash: buildClashMetaProxies(cfg),
         });
+      }
+
+      if (route === '/api/storage-health') {
+        const storageHealth = await checkStorageHealth(env, activePlatform);
+        return json({ ok: true, ...storageHealth });
       }
 
       if (route === '/api/settings') {
@@ -390,19 +400,68 @@ export function createApp({ connect, udpConnect = null, platform = 'cloudflare' 
 
       if (route === '/api/warp') {
         try {
+          const regionExits = await loadRegionExits(env);
+          const tunnel = {
+            uuid: userID,
+            host,
+            server: host,
+            port: 443,
+            wsPath: wsPath ? normalizeWsPath(wsPath) : '/?ed=2560',
+          };
+          if (request.method === 'POST') {
+            const body = await request.json().catch(() => ({}));
+            const wssTunnel =
+              body && body.wssTunnel !== undefined
+                ? Boolean(body.wssTunnel)
+                : runtimeSettings.wgWssTunnel !== false;
+            const region = normalizeRegionCode(body?.region ?? runtimeSettings.warpRegion ?? '');
+            const warpStrict = body?.strictRegion !== undefined ? Boolean(body.strictRegion) : strictRegion;
+            const endpoint = body?.endpoint || WARP_ENDPOINTS[0];
+            if (body && (body.wssTunnel !== undefined || body.region !== undefined)) {
+              await saveRuntimeSettings(env, {
+                ...(body.wssTunnel !== undefined ? { wgWssTunnel: wssTunnel } : {}),
+                ...(body.region !== undefined ? { warpRegion: region } : {}),
+              });
+            }
+            const node = body?.profile && body.profile.privateKey
+              ? buildWarpProfileBundle(body.profile, {
+                  endpoint,
+                  wssTunnel,
+                  region,
+                  strictRegion: warpStrict,
+                  regionExits,
+                  tunnel,
+                })
+              : await generateWarpNode({
+                  endpoint,
+                  wssTunnel,
+                  region,
+                  strictRegion: warpStrict,
+                  regionExits,
+                  tunnel,
+                });
+            return json({
+              ok: true,
+              ...node,
+              wireguardConf: node.wireguardConf || node.conf,
+              wireguardLink: node.wireguardLink || node.link,
+            });
+          }
+
           const endpoint = url.searchParams.get('endpoint') || WARP_ENDPOINTS[0];
           const wssParam = url.searchParams.get('wss');
           const wssTunnel = wssParam === null ? runtimeSettings.wgWssTunnel !== false : wssParam === '1' || wssParam === 'true';
+          const regionParam = url.searchParams.get('region');
+          const region = normalizeRegionCode(regionParam !== null ? regionParam : runtimeSettings.warpRegion || '');
+          const strictParam = url.searchParams.get('strict');
+          const warpStrict = strictParam === null ? strictRegion : strictParam === '1' || strictParam === 'true';
           const node = await generateWarpNode({
             endpoint,
             wssTunnel,
-            tunnel: {
-              uuid: userID,
-              host,
-              server: host,
-              port: 443,
-              wsPath: wsPath ? normalizeWsPath(wsPath) : '/?ed=2560',
-            },
+            region,
+            strictRegion: warpStrict,
+            regionExits,
+            tunnel,
           });
           return json({
             ok: true,
@@ -413,54 +472,6 @@ export function createApp({ connect, udpConnect = null, platform = 'cloudflare' 
         } catch (e) {
           return json({ ok: false, error: String(e && e.message ? e.message : e) }, { status: 502 });
         }
-      }
-
-      if (route === '/api/wg-pool') {
-        if (request.method === 'POST') {
-          const body = await request.json().catch(() => ({}));
-          if (body && body.action === 'parse') {
-            return json({ ok: true, parsed: parseWireGuardConf(body.conf || '') });
-          }
-          let settings = runtimeSettings;
-          if (body && (body.wgWssTunnel !== undefined || body.wgMultiCountry !== undefined || body.wgPoolConfig !== undefined)) {
-            const saved = await saveRuntimeSettings(env, {
-              ...(body.wgWssTunnel !== undefined ? { wgWssTunnel: Boolean(body.wgWssTunnel) } : {}),
-              ...(body.wgMultiCountry !== undefined ? { wgMultiCountry: Boolean(body.wgMultiCountry) } : {}),
-              ...(body.wgPoolConfig !== undefined ? { wgPoolConfig: body.wgPoolConfig } : {}),
-            });
-            settings = saved.settings;
-            const bundle = buildWireGuardPoolBundle({
-              poolConfig: settings.wgPoolConfig,
-              wssTunnel: settings.wgWssTunnel !== false,
-              warpProfile: body.warpProfile || null,
-              tunnel: {
-                uuid: userID,
-                host,
-                server: host,
-                port: 443,
-                wsPath: wsPath ? normalizeWsPath(wsPath) : '/?ed=2560',
-              },
-            });
-            return json({
-              ok: true,
-              backend: saved.backend,
-              settings,
-              bundle,
-            });
-          }
-        }
-        const bundle = buildWireGuardPoolBundle({
-          poolConfig: runtimeSettings.wgPoolConfig || DEFAULT_WG_POOL_CONFIG,
-          wssTunnel: runtimeSettings.wgWssTunnel !== false,
-          tunnel: {
-            uuid: userID,
-            host,
-            server: host,
-            port: 443,
-            wsPath: wsPath ? normalizeWsPath(wsPath) : '/?ed=2560',
-          },
-        });
-        return json({ ok: true, settings: runtimeSettings, bundle });
       }
 
       if (route === '/api/password' && request.method === 'POST') {
@@ -478,7 +489,10 @@ export function createApp({ connect, udpConnect = null, platform = 'cloudflare' 
 
     if (route === '/' || route === '') {
       if (await isAuthed(request, env)) {
-        const regionExits = await loadRegionExits(env);
+        const [regionExits, storageHealth] = await Promise.all([
+          loadRegionExits(env),
+          checkStorageHealth(env, activePlatform),
+        ]);
         return html(
           panelPage({
             uuid: userID,
@@ -491,6 +505,7 @@ export function createApp({ connect, udpConnect = null, platform = 'cloudflare' 
             base,
             subPrefix: hideSub && base ? base : '',
             runtimeSettings,
+            storageHealth,
             platform: activePlatform,
             antiDetection: {
               adminPathSet: Boolean(base),

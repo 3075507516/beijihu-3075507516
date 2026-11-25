@@ -70,6 +70,9 @@ function extractWsOverrides(requestUrl) {
     const regionMatch = path.match(/\/region=([a-z]{2})/i);
     if (regionMatch && !out.region) out.region = normalizeRegionCode(regionMatch[1]);
 
+    const strictMatch = path.match(/\/strict=(1|true)/i);
+    if (strictMatch && out.strictRegion === undefined) out.strictRegion = true;
+
     const socksMatch = path.match(/\/socks5=([^/]+)/i);
     if (socksMatch && !out.upstreamProxy) {
       out.upstreamProxy = socksMatch[1].includes('://') ? socksMatch[1] : `socks5://${socksMatch[1]}`;
@@ -172,6 +175,7 @@ export function createProxyRuntime(connectFn, udpConnectFn = null) {
       regionNat64: regionSpec.nat64,
       landingFirst: overrides.landingFirst ?? Boolean(baseOpts.landingFirst),
       strictRegion: overrides.strictRegion ?? Boolean(baseOpts.strictRegion),
+      preferProxyOverCfIp: Boolean(baseOpts.preferProxyOverCfIp),
       dohUrls: baseOpts.dohUrl
         ? [baseOpts.dohUrl, 'https://1.1.1.1/dns-query', 'https://dns.google/dns-query']
         : undefined,
@@ -328,6 +332,7 @@ export function createProxyRuntime(connectFn, udpConnectFn = null) {
               regionNat64: opts.regionNat64,
               landingFirst: opts.landingFirst,
               strictRegion: opts.strictRegion,
+              preferProxyOverCfIp: opts.preferProxyOverCfIp,
               dohUrls: opts.dohUrls,
             });
             if (!tcpBridge) {
@@ -361,9 +366,11 @@ export function createProxyRuntime(connectFn, udpConnectFn = null) {
     })();
 
     const responseHeaders = new Headers();
-    if (earlyDataHeader) {
+    if (earlyDataHeader && !earlyData) {
       const firstProto = earlyDataHeader.split(',')[0].trim();
-      if (firstProto) responseHeaders.set('Sec-WebSocket-Protocol', firstProto);
+      if (firstProto && firstProto.length <= 32 && /^[a-zA-Z0-9._-]+$/.test(firstProto)) {
+        responseHeaders.set('Sec-WebSocket-Protocol', firstProto);
+      }
     }
 
     if (typeof baseOpts.onServerReady === 'function') {

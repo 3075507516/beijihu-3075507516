@@ -3,12 +3,16 @@
 //   - _worker.js        -> Cloudflare Pages (advanced mode) / dashboard upload
 //   - dist/worker.js    -> Cloudflare Workers dashboard upload
 import { build } from 'esbuild';
-import { mkdir } from 'node:fs/promises';
+import { mkdir, writeFile } from 'node:fs/promises';
 
 await import('./embed-avatar.mjs');
 
 await mkdir('dist', { recursive: true });
 await mkdir('public', { recursive: true });
+
+const pagesRoutes = JSON.stringify({ version: 1, include: ['/*'], exclude: [] }, null, 2) + '\n';
+await writeFile('_routes.json', pagesRoutes);
+await writeFile('public/_routes.json', pagesRoutes);
 
 const common = {
   entryPoints: ['src/index.js'],
@@ -25,4 +29,4 @@ await build({ ...common, outfile: '_worker.js' });
 await build({ ...common, outfile: 'public/_worker.js' });
 await build({ ...common, outfile: 'dist/worker.js' });
 
-console.log('Built _worker.js, public/_worker.js and dist/worker.js');
+console.log('Built _worker.js, public/_worker.js, _routes.json and dist/worker.js');

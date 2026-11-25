@@ -19,10 +19,10 @@ const zipFile = 'beijihu-pages.zip';
 // Including both _worker.js and index.html guarantees Pages activates Functions
 // without throwing static 404s when serving root.
 try {
-  execSync(`zip -q -9 ${zipFile} _worker.js index.html`, { stdio: 'inherit' });
+  execSync(`zip -q -9 ${zipFile} _worker.js _routes.json index.html`, { stdio: 'inherit' });
 } catch {
   execSync(
-    `python3 -c "import zipfile; z=zipfile.ZipFile('${zipFile}', 'w', zipfile.ZIP_DEFLATED); z.write('_worker.js'); z.write('index.html'); z.close()"`,
+    `python3 -c "import zipfile; z=zipfile.ZipFile('${zipFile}', 'w', zipfile.ZIP_DEFLATED); z.write('_worker.js'); z.write('_routes.json'); z.write('index.html'); z.close()"`,
     { stdio: 'inherit' },
   );
 }

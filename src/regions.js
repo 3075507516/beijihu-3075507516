@@ -246,141 +246,6 @@ export const BUILTIN_PROXYIPS = [
 
 export const DEFAULT_PROXYIP = 'proxyip.cmliussss.net,proxyip.fxxk.dedyn.io';
 
-export const DEFAULT_WG_POOL_CONFIG = {
-  directDomains: 'cn,baidu.com,qq.com,weixin.qq.com,taobao.com,jd.com,bilibili.com,163.com,126.com,alicdn.com,cloud.tencent.com,cloudflare.com,dash.cloudflare.com',
-  warpDomains: '',
-  finalPool: 'warp',
-  slots: [
-    {
-      code: 'US',
-      tag: 'wg-us',
-      label: '美国 VPS (wg-us.conf)',
-      enabled: true,
-      mode: 'vps',
-      endpoint: '',
-      publicKey: '',
-      privateKey: '',
-      presharedKey: '',
-      address: '10.8.0.2/32',
-      mtu: 1280,
-      domains: 'openai.com,chatgpt.com,oaistatic.com,oaiusercontent.com,anthropic.com,claude.ai,gemini.google.com,netflix.com,hulu.com,disneyplus.com',
-    },
-    {
-      code: 'JP',
-      tag: 'wg-jp',
-      label: '日本 VPS (wg-jp.conf)',
-      enabled: true,
-      mode: 'vps',
-      endpoint: '',
-      publicKey: '',
-      privateKey: '',
-      presharedKey: '',
-      address: '10.9.0.2/32',
-      mtu: 1280,
-      domains: 'nicovideo.jp,dmm.co.jp,abema.tv,nintendo.co.jp,line.me,pixiv.net,sony.jp',
-    },
-    {
-      code: 'HK',
-      tag: 'wg-hk',
-      label: '香港 VPS (wg-hk.conf)',
-      enabled: true,
-      mode: 'vps',
-      endpoint: '',
-      publicKey: '',
-      privateKey: '',
-      presharedKey: '',
-      address: '10.10.0.2/32',
-      mtu: 1280,
-      domains: 'tvb.com,viu.tv,now.com,hktvmall.com,gov.hk,cathaypacific.com',
-    },
-    {
-      code: 'SG',
-      tag: 'wg-sg',
-      label: '新加坡 VPS (wg-sg.conf)',
-      enabled: false,
-      mode: 'vps',
-      endpoint: '',
-      publicKey: '',
-      privateKey: '',
-      presharedKey: '',
-      address: '10.11.0.2/32',
-      mtu: 1280,
-      domains: 'grab.com,shopee.sg,dbs.com',
-    },
-    {
-      code: 'GB',
-      tag: 'wg-gb',
-      label: '英国 VPS (wg-gb.conf)',
-      enabled: false,
-      mode: 'vps',
-      endpoint: '',
-      publicKey: '',
-      privateKey: '',
-      presharedKey: '',
-      address: '10.12.0.2/32',
-      mtu: 1280,
-      domains: 'bbc.co.uk,bbc.com,channel4.com',
-    },
-  ],
-};
-
-function sanitizeWgPoolConfig(raw) {
-  let parsed = raw;
-  if (typeof raw === 'string') {
-    const trimmed = raw.trim();
-    if (!trimmed) return JSON.stringify(DEFAULT_WG_POOL_CONFIG);
-    try {
-      parsed = JSON.parse(trimmed);
-    } catch {
-      return JSON.stringify(DEFAULT_WG_POOL_CONFIG);
-    }
-  }
-  if (!parsed || typeof parsed !== 'object') {
-    return JSON.stringify(DEFAULT_WG_POOL_CONFIG);
-  }
-  const slotMap = new Map(DEFAULT_WG_POOL_CONFIG.slots.map((s) => [s.code, { ...s }]));
-  if (Array.isArray(parsed.slots)) {
-    for (const item of parsed.slots) {
-      if (!item || typeof item !== 'object') continue;
-      const code = normalizeRegionCode(item.code);
-      if (!code || !getRegionMeta(code)) continue;
-      const baseSlot = slotMap.get(code) || {
-        code,
-        tag: `wg-${code.toLowerCase()}`,
-        label: `${getRegionMeta(code).name} VPS (wg-${code.toLowerCase()}.conf)`,
-        enabled: false,
-        mode: 'vps',
-        endpoint: '',
-        publicKey: '',
-        privateKey: '',
-        presharedKey: '',
-        address: '10.16.0.2/32',
-        mtu: 1280,
-        domains: '',
-      };
-      slotMap.set(code, {
-        ...baseSlot,
-        enabled: item.enabled !== undefined ? Boolean(item.enabled) : baseSlot.enabled,
-        mode: item.mode === 'cf' ? 'cf' : 'vps',
-        endpoint: String(item.endpoint || '').trim(),
-        publicKey: String(item.publicKey || '').trim(),
-        privateKey: String(item.privateKey || '').trim(),
-        presharedKey: String(item.presharedKey || '').trim(),
-        address: String(item.address || baseSlot.address).trim(),
-        mtu: Math.max(1200, Math.min(1500, Number(item.mtu) || baseSlot.mtu || 1280)),
-        domains: String(item.domains ?? baseSlot.domains ?? '').trim(),
-      });
-    }
-  }
-  const safe = {
-    directDomains: String(parsed.directDomains ?? DEFAULT_WG_POOL_CONFIG.directDomains).trim(),
-    warpDomains: String(parsed.warpDomains ?? DEFAULT_WG_POOL_CONFIG.warpDomains).trim(),
-    finalPool: String(parsed.finalPool || 'warp').trim(),
-    slots: Array.from(slotMap.values()),
-  };
-  return JSON.stringify(safe);
-}
-
 const memoryRuntimeSettings = {};
 const RUNTIME_SETTING_KEYS = [
   'domain',
@@ -390,8 +255,7 @@ const RUNTIME_SETTING_KEYS = [
   'enableFragment',
   'includeNoTls',
   'wgWssTunnel',
-  'wgMultiCountry',
-  'wgPoolConfig',
+  'warpRegion',
 ];
 
 export function sanitizeDomainInput(raw) {
@@ -417,8 +281,7 @@ export async function loadRuntimeSettings(env = {}) {
     enableFragment: env.ENABLE_FRAGMENT === 'true' || env.ENABLE_FRAGMENT === '1',
     includeNoTls: env.INCLUDE_NOTLS === 'true' || env.INCLUDE_NOTLS === '1',
     wgWssTunnel: env.WG_WSS_TUNNEL === undefined ? true : env.WG_WSS_TUNNEL === 'true' || env.WG_WSS_TUNNEL === '1',
-    wgMultiCountry: env.WG_MULTI_COUNTRY === 'true' || env.WG_MULTI_COUNTRY === '1',
-    wgPoolConfig: sanitizeWgPoolConfig(env.WG_POOL_CONFIG || DEFAULT_WG_POOL_CONFIG),
+    warpRegion: normalizeRegionCode(env.WARP_REGION || ''),
   };
 
   let persisted = null;
@@ -447,12 +310,12 @@ export async function loadRuntimeSettings(env = {}) {
   if (persisted && typeof persisted === 'object') {
     for (const k of RUNTIME_SETTING_KEYS) {
       if (persisted[k] !== undefined && persisted[k] !== null) {
-        if (k === 'enableFragment' || k === 'includeNoTls' || k === 'wgWssTunnel' || k === 'wgMultiCountry') {
+        if (k === 'enableFragment' || k === 'includeNoTls' || k === 'wgWssTunnel') {
           base[k] = Boolean(persisted[k]);
         } else if (k === 'domain') {
           base[k] = sanitizeDomainInput(persisted[k]);
-        } else if (k === 'wgPoolConfig') {
-          base[k] = sanitizeWgPoolConfig(persisted[k]);
+        } else if (k === 'warpRegion') {
+          base[k] = normalizeRegionCode(persisted[k]);
         } else {
           base[k] = String(persisted[k]).trim();
         }
@@ -469,12 +332,12 @@ export async function saveRuntimeSettings(env = {}, updates = {}) {
 
   for (const k of RUNTIME_SETTING_KEYS) {
     if (updates[k] === undefined) continue;
-    if (k === 'enableFragment' || k === 'includeNoTls' || k === 'wgWssTunnel' || k === 'wgMultiCountry') {
+    if (k === 'enableFragment' || k === 'includeNoTls' || k === 'wgWssTunnel') {
       next[k] = Boolean(updates[k]);
     } else if (k === 'domain') {
       next[k] = sanitizeDomainInput(updates[k]);
-    } else if (k === 'wgPoolConfig') {
-      next[k] = sanitizeWgPoolConfig(updates[k]);
+    } else if (k === 'warpRegion') {
+      next[k] = normalizeRegionCode(updates[k]);
     } else {
       next[k] = String(updates[k] ?? '').trim();
     }
@@ -508,5 +371,91 @@ export async function saveRuntimeSettings(env = {}, updates = {}) {
   }
 
   return { backend: '内存会话 (绑定 KV/D1 可永久保存)', settings: next };
+}
+
+/**
+ * Perform real, live connection probes against KV and D1 database bindings.
+ */
+export async function checkStorageHealth(env = {}, platform = 'cloudflare') {
+  const isDiskKv = Boolean(env.KV_FILE || env.DATA_DIR || platform === 'docker');
+
+  const checkKv = async () => {
+    if (!env.KV || typeof env.KV.get !== 'function') {
+      return {
+        bound: false,
+        ok: false,
+        state: 'unbound',
+        kind: isDiskKv ? '磁盘 KV' : 'KV 存储',
+        latencyMs: null,
+        label: '未绑定（使用环境变量/内存）',
+      };
+    }
+    const startedAt = Date.now();
+    try {
+      await env.KV.get('__health_check__');
+      const latencyMs = Math.max(0, Date.now() - startedAt);
+      return {
+        bound: true,
+        ok: true,
+        state: 'connected',
+        kind: isDiskKv ? '磁盘 KV' : 'KV 存储',
+        latencyMs,
+        label: `${isDiskKv ? '磁盘 KV' : 'KV'} 已连接 (${latencyMs}ms)`,
+      };
+    } catch (err) {
+      return {
+        bound: true,
+        ok: false,
+        state: 'error',
+        kind: isDiskKv ? '磁盘 KV' : 'KV 存储',
+        latencyMs: Math.max(0, Date.now() - startedAt),
+        error: String(err?.message || err),
+        label: `KV 连接异常: ${String(err?.message || err).slice(0, 60)}`,
+      };
+    }
+  };
+
+  const checkDb = async () => {
+    if (!env.DB || typeof env.DB.prepare !== 'function') {
+      return {
+        bound: false,
+        ok: false,
+        state: 'unbound',
+        kind: 'D1 数据库',
+        latencyMs: null,
+        label: '未绑定（可选）',
+      };
+    }
+    const startedAt = Date.now();
+    try {
+      await env.DB.prepare('SELECT 1 AS ok').first();
+      const latencyMs = Math.max(0, Date.now() - startedAt);
+      return {
+        bound: true,
+        ok: true,
+        state: 'connected',
+        kind: 'D1 数据库',
+        latencyMs,
+        label: `D1 数据库已连接 (${latencyMs}ms)`,
+      };
+    } catch (err) {
+      return {
+        bound: true,
+        ok: false,
+        state: 'error',
+        kind: 'D1 数据库',
+        latencyMs: Math.max(0, Date.now() - startedAt),
+        error: String(err?.message || err),
+        label: `数据库连接异常: ${String(err?.message || err).slice(0, 60)}`,
+      };
+    }
+  };
+
+  const [kv, db] = await Promise.all([checkKv(), checkDb()]);
+  return {
+    kv,
+    db,
+    checkedAt: new Date().toISOString(),
+  };
 }
 

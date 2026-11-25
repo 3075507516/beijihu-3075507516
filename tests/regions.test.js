@@ -13,6 +13,7 @@ import {
   loadRuntimeSettings,
   saveRuntimeSettings,
   sanitizeDomainInput,
+  checkStorageHealth,
 } from '../src/regions.js';
 import { camouflage } from '../src/camouflage.js';
 import {
@@ -172,20 +173,47 @@ test('loadRuntimeSettings and saveRuntimeSettings merge env defaults with KV per
 
   const wgSaved = await saveRuntimeSettings(mockEnv, {
     wgWssTunnel: true,
-    wgMultiCountry: true,
-    wgPoolConfig: {
-      directDomains: 'cn,baidu.com',
-      finalPool: 'wg-us',
-      slots: [{ code: 'US', enabled: true, endpoint: '198.51.100.10:51820', publicKey: 'PUB', privateKey: 'PRIV' }],
-    },
+    warpRegion: 'uk',
   });
   const wgReloaded = await loadRuntimeSettings(mockEnv);
   assert.equal(wgSaved.backend, 'KV');
   assert.equal(wgReloaded.wgWssTunnel, true);
-  assert.equal(wgReloaded.wgMultiCountry, true);
-  const parsedPool = JSON.parse(wgReloaded.wgPoolConfig);
-  assert.equal(parsedPool.finalPool, 'wg-us');
-  assert.equal(parsedPool.slots.find((s) => s.code === 'US').endpoint, '198.51.100.10:51820');
+  assert.equal(wgReloaded.warpRegion, 'GB');
+
+  const healthyCf = await checkStorageHealth(
+    {
+      KV: mockEnv.KV,
+      DB: {
+        prepare() {
+          return { async first() { return { ok: 1 }; } };
+        },
+      },
+    },
+    'cloudflare',
+  );
+  assert.equal(healthyCf.kv.bound, true);
+  assert.equal(healthyCf.kv.ok, true);
+  assert.equal(healthyCf.kv.state, 'connected');
+  assert.match(healthyCf.kv.label, /KV 已连接/);
+  assert.equal(healthyCf.db.bound, true);
+  assert.equal(healthyCf.db.ok, true);
+  assert.equal(healthyCf.db.state, 'connected');
+  assert.match(healthyCf.db.label, /D1 数据库已连接/);
+
+  const dockerHealth = await checkStorageHealth({ KV: mockEnv.KV }, 'docker');
+  assert.equal(dockerHealth.kv.state, 'connected');
+  assert.match(dockerHealth.kv.label, /磁盘 KV 已连接/);
+  assert.equal(dockerHealth.db.bound, false);
+  assert.equal(dockerHealth.db.state, 'unbound');
+
+  const errorHealth = await checkStorageHealth({
+    KV: { async get() { throw new Error('KV timeout'); } },
+    DB: { prepare() { return { async first() { throw new Error('D1 read failed'); } }; } },
+  });
+  assert.equal(errorHealth.kv.state, 'error');
+  assert.match(errorHealth.kv.label, /KV timeout/);
+  assert.equal(errorHealth.db.state, 'error');
+  assert.match(errorHealth.db.label, /D1 read failed/);
 });
 
 

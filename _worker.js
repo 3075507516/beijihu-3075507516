@@ -763,7 +763,7 @@ async function probeShadowsocksHeader(input, ssSpecs = []) {
     }
     const payloadLen = (lenBuf[0] << 8 | lenBuf[1]) & 16383;
     if (payloadLen === 0 || (lenBuf[0] & 192) !== 0) {
-      return { hasError: true, message: "Invalid Shadowsocks payload length" };
+      continue;
     }
     if (bytes.byteLength < keyLen + 18 + payloadLen + 16) {
       return { hasError: true, needMore: true, message: "Incomplete Shadowsocks first block" };
@@ -779,7 +779,7 @@ async function probeShadowsocksHeader(input, ssSpecs = []) {
         )
       );
     } catch {
-      return { hasError: true, message: "Shadowsocks AEAD payload verification failed" };
+      continue;
     }
     incrementNonceLE(rxNonce);
     const addrParsed = parseSocks5AddressHeader(firstPlain);
@@ -836,7 +836,10 @@ async function detectProxyProtocol(input, { expectedUUID = "", expectedTrojanHas
     if (looksHex) {
       const trojanRes = processTrojanHeader(bytes, expectedTrojanHashes);
       if (!trojanRes.hasError || trojanRes.needMore) return trojanRes;
-      if (ssSpecs.length && bytes.byteLength >= 57) {
+      if (ssSpecs.length) {
+        if (bytes.byteLength < 57) {
+          return { hasError: true, needMore: true, message: "Waiting for Shadowsocks/Trojan header" };
+        }
         const ssRes = await probeShadowsocksHeader(bytes, ssSpecs);
         if (!ssRes.hasError || ssRes.needMore) return ssRes;
       }
@@ -1138,6 +1141,79 @@ function appendProxyCandidates(candidates, entry, targetPort, scope) {
     pushOne(80);
   }
 }
+var CF_IPV4_CIDRS = [
+  [16777216, 4294967040],
+  // 1.0.0.0/24
+  [16843008, 4294967040],
+  // 1.1.1.0/24
+  [1729491968, 4294966272],
+  // 103.21.244.0/22
+  [1729546240, 4294966272],
+  // 103.22.200.0/22
+  [1730085888, 4294966272],
+  // 103.31.4.0/22
+  [1745879040, 4293918720],
+  // 104.16.0.0/12
+  [1822605312, 4294950912],
+  // 108.162.192.0/18
+  [2197833728, 4294966272],
+  // 131.0.72.0/22
+  [2372222976, 4294950912],
+  // 141.101.64.0/18
+  [2728263680, 4294836224],
+  // 162.158.0.0/15
+  [2889875456, 4294443008],
+  // 172.64.0.0/13
+  [2918526976, 4294963200],
+  // 173.245.48.0/20
+  [3161612288, 4294963200],
+  // 188.114.96.0/20
+  [3193827328, 4294963200],
+  // 190.93.240.0/20
+  [3320508416, 4294966272],
+  // 197.234.240.0/22
+  [3324608512, 4294934528]
+  // 198.41.128.0/17
+];
+function isCloudflareIp(host) {
+  if (!host || typeof host !== "string") return false;
+  const parts = host.trim().split(".");
+  if (parts.length !== 4) return false;
+  const nums = parts.map(Number);
+  if (nums.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) return false;
+  const ipNum = (nums[0] << 24 | nums[1] << 16 | nums[2] << 8 | nums[3]) >>> 0;
+  return CF_IPV4_CIDRS.some(([base, mask]) => (ipNum & mask) >>> 0 === base >>> 0);
+}
+var dohHostCache = /* @__PURE__ */ new Map();
+var DOH_CACHE_TTL_MS = 6e4;
+async function resolveHostnameIps(host, dohUrls = DEFAULT_DOH_URLS) {
+  if (!host || /^\d{1,3}(?:\.\d{1,3}){3}$/.test(host) || host.includes(":")) return [];
+  const key = host.toLowerCase();
+  const cached = dohHostCache.get(key);
+  if (cached && cached.expiresAt > Date.now()) {
+    return cached.ips;
+  }
+  for (const dohUrl of dohUrls) {
+    try {
+      const url = new URL(dohUrl);
+      url.searchParams.set("name", host);
+      url.searchParams.set("type", "A");
+      const res = await fetch(url.toString(), {
+        headers: { accept: "application/dns-json" },
+        signal: typeof AbortSignal !== "undefined" && AbortSignal.timeout ? AbortSignal.timeout(1200) : void 0
+      });
+      if (!res.ok) continue;
+      const data = await res.json();
+      const ips = Array.isArray(data.Answer) ? data.Answer.filter((a) => a.type === 1 && typeof a.data === "string" && /^\d{1,3}(?:\.\d{1,3}){3}$/.test(a.data)).map((a) => a.data).slice(0, 4) : [];
+      if (ips.length) {
+        dohHostCache.set(key, { ips, expiresAt: Date.now() + DOH_CACHE_TTL_MS });
+        return ips;
+      }
+    } catch {
+    }
+  }
+  return [];
+}
 function buildDialPlan({
   targetHost,
   targetPort,
@@ -1149,7 +1225,8 @@ function buildDialPlan({
   regionUpstreamProxy = "",
   regionNat64 = "",
   landingFirst = false,
-  strictRegion = false
+  strictRegion = false,
+  preferProxyOverCfIp = false
 }) {
   const candidates = [];
   const parsedRegionUpstream = parseUpstreamProxy(regionUpstreamProxy);
@@ -1159,6 +1236,7 @@ function buildDialPlan({
   const proxyList = parseProxyList(proxyIP);
   const nat64Prefix = normalizeNat64Prefix(nat64);
   const hasRegionExit = Boolean(parsedRegionUpstream || regionProxyList.length || regionNat64Prefix);
+  const skipDirectFirst = Boolean(landingFirst) || Boolean(preferProxyOverCfIp && isCloudflareIp(targetHost) && (proxyList.length || parsedUpstream || nat64Prefix));
   if (hasRegionExit) {
     if (parsedRegionUpstream) {
       candidates.push({ kind: "upstream", proxy: parsedRegionUpstream, scope: "region" });
@@ -1173,16 +1251,16 @@ function buildDialPlan({
       return candidates;
     }
   }
-  if ((socks5Relay || landingFirst) && parsedUpstream) {
+  if ((socks5Relay || skipDirectFirst) && parsedUpstream) {
     candidates.push({ kind: "upstream", proxy: parsedUpstream });
   }
-  if (landingFirst && !socks5Relay) {
+  if (skipDirectFirst && !socks5Relay) {
     for (const entry of proxyList) {
       appendProxyCandidates(candidates, entry, targetPort, "");
     }
   }
   candidates.push({ kind: "direct", host: targetHost, port: targetPort });
-  if (!landingFirst) {
+  if (!skipDirectFirst) {
     for (const entry of proxyList) {
       appendProxyCandidates(candidates, entry, targetPort, "");
     }
@@ -1213,6 +1291,7 @@ async function createResilientTcpBridge({
   regionNat64 = "",
   landingFirst = false,
   strictRegion = false,
+  preferProxyOverCfIp = false,
   dohUrls = DEFAULT_DOH_URLS,
   dialTimeoutMs = DEFAULT_DIAL_TIMEOUT_MS,
   firstByteTimeoutMs = DEFAULT_FIRST_BYTE_TIMEOUT_MS
@@ -1228,7 +1307,8 @@ async function createResilientTcpBridge({
     regionUpstreamProxy,
     regionNat64,
     landingFirst,
-    strictRegion
+    strictRegion,
+    preferProxyOverCfIp
   });
   let activeSocket = null;
   let hasIncomingData = false;
@@ -1256,21 +1336,22 @@ async function createResilientTcpBridge({
     }
     return out;
   }
-  async function dialCandidate(candidate) {
+  const expandedProxyHosts = /* @__PURE__ */ new Set();
+  async function dialCandidate(candidate, stepDialTimeoutMs) {
     if (candidate.kind === "direct" || candidate.kind === "proxyip") {
-      const socket = await openSocketWithTimeout(connectFn, candidate.host, candidate.port, dialTimeoutMs);
+      const socket = await openSocketWithTimeout(connectFn, candidate.host, candidate.port, stepDialTimeoutMs);
       return { socket, leftover: null };
     }
     if (candidate.kind === "upstream") {
       if (candidate.proxy.type === "http") {
-        return dialHttpConnect(connectFn, candidate.proxy, targetHost, targetPort, dialTimeoutMs);
+        return dialHttpConnect(connectFn, candidate.proxy, targetHost, targetPort, stepDialTimeoutMs);
       }
-      return dialSocks5(connectFn, candidate.proxy, targetHost, targetPort, dialTimeoutMs);
+      return dialSocks5(connectFn, candidate.proxy, targetHost, targetPort, stepDialTimeoutMs);
     }
     if (candidate.kind === "nat64") {
       const v6Host = await resolveNat64Target(candidate.host, candidate.prefix, dohUrls);
       if (!v6Host) throw new Error("NAT64 DNS resolution failed");
-      const socket = await openSocketWithTimeout(connectFn, v6Host, candidate.port, dialTimeoutMs);
+      const socket = await openSocketWithTimeout(connectFn, v6Host, candidate.port, stepDialTimeoutMs);
       return { socket, leftover: null };
     }
     throw new Error("Unknown dial candidate");
@@ -1313,12 +1394,36 @@ async function createResilientTcpBridge({
     });
     return task;
   }
+  async function maybeExpandProxyHost(candidate) {
+    if (candidate.kind !== "proxyip" || candidate.expanded || /^\d{1,3}(?:\.\d{1,3}){3}$/.test(candidate.host) || candidate.host.includes(":")) {
+      return;
+    }
+    const cacheKey = `${candidate.host.toLowerCase()}:${candidate.port}`;
+    if (expandedProxyHosts.has(cacheKey)) return;
+    expandedProxyHosts.add(cacheKey);
+    const ips = await resolveHostnameIps(candidate.host, dohUrls);
+    if (!ips.length) return;
+    const extra = ips.map((ip) => ({
+      kind: "proxyip",
+      host: ip,
+      port: candidate.port,
+      expanded: true,
+      ...candidate.scope ? { scope: candidate.scope } : {}
+    }));
+    plan.splice(candidateIndex, 0, ...extra);
+  }
   async function connectNext() {
     while (!closed && candidateIndex < plan.length) {
       const candidate = plan[candidateIndex++];
+      if (candidate.kind === "proxyip") {
+        await maybeExpandProxyHost(candidate);
+      }
+      const hasMore = candidateIndex < plan.length;
+      const stepDialTimeoutMs = hasMore ? Math.min(dialTimeoutMs, 3e3) : dialTimeoutMs;
+      const stepFirstByteTimeoutMs = hasMore && firstByteTimeoutMs > 0 ? Math.min(firstByteTimeoutMs, 2200) : firstByteTimeoutMs;
       let dialed;
       try {
-        dialed = await dialCandidate(candidate);
+        dialed = await dialCandidate(candidate, stepDialTimeoutMs);
       } catch (err) {
         console.warn(`Dial candidate failed (${candidate.kind}):`, err?.message || err);
         continue;
@@ -1351,7 +1456,7 @@ async function createResilientTcpBridge({
           const hasNextCandidate = () => candidateIndex < plan.length;
           while (!closed) {
             let readResult;
-            if (!hasIncomingData && hasNextCandidate() && firstByteTimeoutMs > 0) {
+            if (!hasIncomingData && hasNextCandidate() && stepFirstByteTimeoutMs > 0) {
               let fbTimer;
               let timedOut = false;
               try {
@@ -1361,7 +1466,7 @@ async function createResilientTcpBridge({
                     fbTimer = setTimeout(() => {
                       timedOut = true;
                       resolve({ value: null, done: true, timedOut: true });
-                    }, firstByteTimeoutMs);
+                    }, stepFirstByteTimeoutMs);
                   })
                 ]);
               } finally {
@@ -2501,139 +2606,6 @@ var BUILTIN_PROXYIPS = [
   { id: "aliyun", value: "proxyip.aliyun.fxxk.dedyn.io", label: "\u2601\uFE0F \u963F\u91CC\u4E91\u4E13\u7EBF \xB7 fxxk", region: "CLOUD", note: "\u963F\u91CC\u4E91 BGP \u4F18\u5316\u7A7F\u900F" }
 ];
 var DEFAULT_PROXYIP = "proxyip.cmliussss.net,proxyip.fxxk.dedyn.io";
-var DEFAULT_WG_POOL_CONFIG = {
-  directDomains: "cn,baidu.com,qq.com,weixin.qq.com,taobao.com,jd.com,bilibili.com,163.com,126.com,alicdn.com,cloud.tencent.com,cloudflare.com,dash.cloudflare.com",
-  warpDomains: "",
-  finalPool: "warp",
-  slots: [
-    {
-      code: "US",
-      tag: "wg-us",
-      label: "\u7F8E\u56FD VPS (wg-us.conf)",
-      enabled: true,
-      mode: "vps",
-      endpoint: "",
-      publicKey: "",
-      privateKey: "",
-      presharedKey: "",
-      address: "10.8.0.2/32",
-      mtu: 1280,
-      domains: "openai.com,chatgpt.com,oaistatic.com,oaiusercontent.com,anthropic.com,claude.ai,gemini.google.com,netflix.com,hulu.com,disneyplus.com"
-    },
-    {
-      code: "JP",
-      tag: "wg-jp",
-      label: "\u65E5\u672C VPS (wg-jp.conf)",
-      enabled: true,
-      mode: "vps",
-      endpoint: "",
-      publicKey: "",
-      privateKey: "",
-      presharedKey: "",
-      address: "10.9.0.2/32",
-      mtu: 1280,
-      domains: "nicovideo.jp,dmm.co.jp,abema.tv,nintendo.co.jp,line.me,pixiv.net,sony.jp"
-    },
-    {
-      code: "HK",
-      tag: "wg-hk",
-      label: "\u9999\u6E2F VPS (wg-hk.conf)",
-      enabled: true,
-      mode: "vps",
-      endpoint: "",
-      publicKey: "",
-      privateKey: "",
-      presharedKey: "",
-      address: "10.10.0.2/32",
-      mtu: 1280,
-      domains: "tvb.com,viu.tv,now.com,hktvmall.com,gov.hk,cathaypacific.com"
-    },
-    {
-      code: "SG",
-      tag: "wg-sg",
-      label: "\u65B0\u52A0\u5761 VPS (wg-sg.conf)",
-      enabled: false,
-      mode: "vps",
-      endpoint: "",
-      publicKey: "",
-      privateKey: "",
-      presharedKey: "",
-      address: "10.11.0.2/32",
-      mtu: 1280,
-      domains: "grab.com,shopee.sg,dbs.com"
-    },
-    {
-      code: "GB",
-      tag: "wg-gb",
-      label: "\u82F1\u56FD VPS (wg-gb.conf)",
-      enabled: false,
-      mode: "vps",
-      endpoint: "",
-      publicKey: "",
-      privateKey: "",
-      presharedKey: "",
-      address: "10.12.0.2/32",
-      mtu: 1280,
-      domains: "bbc.co.uk,bbc.com,channel4.com"
-    }
-  ]
-};
-function sanitizeWgPoolConfig(raw) {
-  let parsed = raw;
-  if (typeof raw === "string") {
-    const trimmed = raw.trim();
-    if (!trimmed) return JSON.stringify(DEFAULT_WG_POOL_CONFIG);
-    try {
-      parsed = JSON.parse(trimmed);
-    } catch {
-      return JSON.stringify(DEFAULT_WG_POOL_CONFIG);
-    }
-  }
-  if (!parsed || typeof parsed !== "object") {
-    return JSON.stringify(DEFAULT_WG_POOL_CONFIG);
-  }
-  const slotMap = new Map(DEFAULT_WG_POOL_CONFIG.slots.map((s) => [s.code, { ...s }]));
-  if (Array.isArray(parsed.slots)) {
-    for (const item of parsed.slots) {
-      if (!item || typeof item !== "object") continue;
-      const code = normalizeRegionCode(item.code);
-      if (!code || !getRegionMeta(code)) continue;
-      const baseSlot = slotMap.get(code) || {
-        code,
-        tag: `wg-${code.toLowerCase()}`,
-        label: `${getRegionMeta(code).name} VPS (wg-${code.toLowerCase()}.conf)`,
-        enabled: false,
-        mode: "vps",
-        endpoint: "",
-        publicKey: "",
-        privateKey: "",
-        presharedKey: "",
-        address: "10.16.0.2/32",
-        mtu: 1280,
-        domains: ""
-      };
-      slotMap.set(code, {
-        ...baseSlot,
-        enabled: item.enabled !== void 0 ? Boolean(item.enabled) : baseSlot.enabled,
-        mode: item.mode === "cf" ? "cf" : "vps",
-        endpoint: String(item.endpoint || "").trim(),
-        publicKey: String(item.publicKey || "").trim(),
-        privateKey: String(item.privateKey || "").trim(),
-        presharedKey: String(item.presharedKey || "").trim(),
-        address: String(item.address || baseSlot.address).trim(),
-        mtu: Math.max(1200, Math.min(1500, Number(item.mtu) || baseSlot.mtu || 1280)),
-        domains: String(item.domains ?? baseSlot.domains ?? "").trim()
-      });
-    }
-  }
-  const safe = {
-    directDomains: String(parsed.directDomains ?? DEFAULT_WG_POOL_CONFIG.directDomains).trim(),
-    warpDomains: String(parsed.warpDomains ?? DEFAULT_WG_POOL_CONFIG.warpDomains).trim(),
-    finalPool: String(parsed.finalPool || "warp").trim(),
-    slots: Array.from(slotMap.values())
-  };
-  return JSON.stringify(safe);
-}
 var memoryRuntimeSettings = {};
 var RUNTIME_SETTING_KEYS = [
   "domain",
@@ -2643,8 +2615,7 @@ var RUNTIME_SETTING_KEYS = [
   "enableFragment",
   "includeNoTls",
   "wgWssTunnel",
-  "wgMultiCountry",
-  "wgPoolConfig"
+  "warpRegion"
 ];
 function sanitizeDomainInput(raw) {
   const s = String(raw || "").trim();
@@ -2668,8 +2639,7 @@ async function loadRuntimeSettings(env = {}) {
     enableFragment: env.ENABLE_FRAGMENT === "true" || env.ENABLE_FRAGMENT === "1",
     includeNoTls: env.INCLUDE_NOTLS === "true" || env.INCLUDE_NOTLS === "1",
     wgWssTunnel: env.WG_WSS_TUNNEL === void 0 ? true : env.WG_WSS_TUNNEL === "true" || env.WG_WSS_TUNNEL === "1",
-    wgMultiCountry: env.WG_MULTI_COUNTRY === "true" || env.WG_MULTI_COUNTRY === "1",
-    wgPoolConfig: sanitizeWgPoolConfig(env.WG_POOL_CONFIG || DEFAULT_WG_POOL_CONFIG)
+    warpRegion: normalizeRegionCode(env.WARP_REGION || "")
   };
   let persisted = null;
   if (env.DB && typeof env.DB.prepare === "function") {
@@ -2692,12 +2662,12 @@ async function loadRuntimeSettings(env = {}) {
   if (persisted && typeof persisted === "object") {
     for (const k of RUNTIME_SETTING_KEYS) {
       if (persisted[k] !== void 0 && persisted[k] !== null) {
-        if (k === "enableFragment" || k === "includeNoTls" || k === "wgWssTunnel" || k === "wgMultiCountry") {
+        if (k === "enableFragment" || k === "includeNoTls" || k === "wgWssTunnel") {
           base[k] = Boolean(persisted[k]);
         } else if (k === "domain") {
           base[k] = sanitizeDomainInput(persisted[k]);
-        } else if (k === "wgPoolConfig") {
-          base[k] = sanitizeWgPoolConfig(persisted[k]);
+        } else if (k === "warpRegion") {
+          base[k] = normalizeRegionCode(persisted[k]);
         } else {
           base[k] = String(persisted[k]).trim();
         }
@@ -2711,12 +2681,12 @@ async function saveRuntimeSettings(env = {}, updates = {}) {
   const next = { ...current };
   for (const k of RUNTIME_SETTING_KEYS) {
     if (updates[k] === void 0) continue;
-    if (k === "enableFragment" || k === "includeNoTls" || k === "wgWssTunnel" || k === "wgMultiCountry") {
+    if (k === "enableFragment" || k === "includeNoTls" || k === "wgWssTunnel") {
       next[k] = Boolean(updates[k]);
     } else if (k === "domain") {
       next[k] = sanitizeDomainInput(updates[k]);
-    } else if (k === "wgPoolConfig") {
-      next[k] = sanitizeWgPoolConfig(updates[k]);
+    } else if (k === "warpRegion") {
+      next[k] = normalizeRegionCode(updates[k]);
     } else {
       next[k] = String(updates[k] ?? "").trim();
     }
@@ -2743,6 +2713,85 @@ async function saveRuntimeSettings(env = {}, updates = {}) {
     }
   }
   return { backend: "\u5185\u5B58\u4F1A\u8BDD (\u7ED1\u5B9A KV/D1 \u53EF\u6C38\u4E45\u4FDD\u5B58)", settings: next };
+}
+async function checkStorageHealth(env = {}, platform = "cloudflare") {
+  const isDiskKv = Boolean(env.KV_FILE || env.DATA_DIR || platform === "docker");
+  const checkKv = async () => {
+    if (!env.KV || typeof env.KV.get !== "function") {
+      return {
+        bound: false,
+        ok: false,
+        state: "unbound",
+        kind: isDiskKv ? "\u78C1\u76D8 KV" : "KV \u5B58\u50A8",
+        latencyMs: null,
+        label: "\u672A\u7ED1\u5B9A\uFF08\u4F7F\u7528\u73AF\u5883\u53D8\u91CF/\u5185\u5B58\uFF09"
+      };
+    }
+    const startedAt = Date.now();
+    try {
+      await env.KV.get("__health_check__");
+      const latencyMs = Math.max(0, Date.now() - startedAt);
+      return {
+        bound: true,
+        ok: true,
+        state: "connected",
+        kind: isDiskKv ? "\u78C1\u76D8 KV" : "KV \u5B58\u50A8",
+        latencyMs,
+        label: `${isDiskKv ? "\u78C1\u76D8 KV" : "KV"} \u5DF2\u8FDE\u63A5 (${latencyMs}ms)`
+      };
+    } catch (err) {
+      return {
+        bound: true,
+        ok: false,
+        state: "error",
+        kind: isDiskKv ? "\u78C1\u76D8 KV" : "KV \u5B58\u50A8",
+        latencyMs: Math.max(0, Date.now() - startedAt),
+        error: String(err?.message || err),
+        label: `KV \u8FDE\u63A5\u5F02\u5E38: ${String(err?.message || err).slice(0, 60)}`
+      };
+    }
+  };
+  const checkDb = async () => {
+    if (!env.DB || typeof env.DB.prepare !== "function") {
+      return {
+        bound: false,
+        ok: false,
+        state: "unbound",
+        kind: "D1 \u6570\u636E\u5E93",
+        latencyMs: null,
+        label: "\u672A\u7ED1\u5B9A\uFF08\u53EF\u9009\uFF09"
+      };
+    }
+    const startedAt = Date.now();
+    try {
+      await env.DB.prepare("SELECT 1 AS ok").first();
+      const latencyMs = Math.max(0, Date.now() - startedAt);
+      return {
+        bound: true,
+        ok: true,
+        state: "connected",
+        kind: "D1 \u6570\u636E\u5E93",
+        latencyMs,
+        label: `D1 \u6570\u636E\u5E93\u5DF2\u8FDE\u63A5 (${latencyMs}ms)`
+      };
+    } catch (err) {
+      return {
+        bound: true,
+        ok: false,
+        state: "error",
+        kind: "D1 \u6570\u636E\u5E93",
+        latencyMs: Math.max(0, Date.now() - startedAt),
+        error: String(err?.message || err),
+        label: `\u6570\u636E\u5E93\u8FDE\u63A5\u5F02\u5E38: ${String(err?.message || err).slice(0, 60)}`
+      };
+    }
+  };
+  const [kv, db] = await Promise.all([checkKv(), checkDb()]);
+  return {
+    kv,
+    db,
+    checkedAt: (/* @__PURE__ */ new Date()).toISOString()
+  };
 }
 
 // src/proxy-handler.js
@@ -2771,6 +2820,8 @@ function extractWsOverrides(requestUrl) {
     if (proxyMatch && !out.proxyIP) out.proxyIP = proxyMatch[1];
     const regionMatch = path.match(/\/region=([a-z]{2})/i);
     if (regionMatch && !out.region) out.region = normalizeRegionCode(regionMatch[1]);
+    const strictMatch = path.match(/\/strict=(1|true)/i);
+    if (strictMatch && out.strictRegion === void 0) out.strictRegion = true;
     const socksMatch = path.match(/\/socks5=([^/]+)/i);
     if (socksMatch && !out.upstreamProxy) {
       out.upstreamProxy = socksMatch[1].includes("://") ? socksMatch[1] : `socks5://${socksMatch[1]}`;
@@ -2854,6 +2905,7 @@ function createProxyRuntime(connectFn, udpConnectFn = null) {
       regionNat64: regionSpec.nat64,
       landingFirst: overrides.landingFirst ?? Boolean(baseOpts.landingFirst),
       strictRegion: overrides.strictRegion ?? Boolean(baseOpts.strictRegion),
+      preferProxyOverCfIp: Boolean(baseOpts.preferProxyOverCfIp),
       dohUrls: baseOpts.dohUrl ? [baseOpts.dohUrl, "https://1.1.1.1/dns-query", "https://dns.google/dns-query"] : void 0
     };
     const wsPair = typeof baseOpts.createWebSocketPair === "function" ? baseOpts.createWebSocketPair() : new WebSocketPair();
@@ -2989,6 +3041,7 @@ function createProxyRuntime(connectFn, udpConnectFn = null) {
               regionNat64: opts.regionNat64,
               landingFirst: opts.landingFirst,
               strictRegion: opts.strictRegion,
+              preferProxyOverCfIp: opts.preferProxyOverCfIp,
               dohUrls: opts.dohUrls
             });
             if (!tcpBridge) {
@@ -3021,9 +3074,11 @@ function createProxyRuntime(connectFn, udpConnectFn = null) {
       }
     })();
     const responseHeaders = new Headers();
-    if (earlyDataHeader) {
+    if (earlyDataHeader && !earlyData) {
       const firstProto = earlyDataHeader.split(",")[0].trim();
-      if (firstProto) responseHeaders.set("Sec-WebSocket-Protocol", firstProto);
+      if (firstProto && firstProto.length <= 32 && /^[a-zA-Z0-9._-]+$/.test(firstProto)) {
+        responseHeaders.set("Sec-WebSocket-Protocol", firstProto);
+      }
     }
     if (typeof baseOpts.onServerReady === "function") {
       baseOpts.onServerReady({ client, server, responseHeaders });
@@ -3059,14 +3114,19 @@ var HTTP_PORTS = [80, 8080, 8880, 2052, 2082, 2086, 2095];
 var SS_METHOD = "aes-128-gcm";
 var DEFAULT_WS_PATH = "/?ed=2560";
 function buildRegionWsPath(baseWsPath, regionCode, strictRegion = false) {
-  let path = normalizeWsPath(baseWsPath);
+  const normalized = normalizeWsPath(baseWsPath);
+  const qIdx = normalized.indexOf("?");
+  const rawPath = qIdx === -1 ? normalized : normalized.slice(0, qIdx);
+  const rawQuery = qIdx === -1 ? "ed=2560" : normalized.slice(qIdx + 1);
+  let path = rawPath.replace(/\/+$/, "");
   if (regionCode) {
-    path += (path.includes("?") ? "&" : "?") + `region=${encodeURIComponent(regionCode)}`;
+    path += `/region=${encodeURIComponent(regionCode)}`;
   }
   if (strictRegion) {
-    path += (path.includes("?") ? "&" : "?") + "strict=1";
+    path += "/strict=1";
   }
-  return path;
+  if (!path.startsWith("/")) path = `/${path}`;
+  return `${path}?${rawQuery}`;
 }
 function toBase64(str) {
   if (typeof btoa === "function") {
@@ -4015,12 +4075,15 @@ generateUuid();
 </body>
 </html>`;
 }
-function panelPage({ uuid, trojanPassword = "", ssPassword = "", host, reqHost = "", wsPath = "", passwordBackend, base = "", subPrefix = "", runtimeSettings = {}, antiDetection = {}, platform = "cloudflare" }) {
+function panelPage({ uuid, trojanPassword = "", ssPassword = "", host, reqHost = "", wsPath = "", passwordBackend, base = "", subPrefix = "", runtimeSettings = {}, storageHealth = {}, antiDetection = {}, platform = "cloudflare" }) {
   const effectiveHost = String(host || reqHost || "");
   const isDefaultWorkersDomain = /\.(?:workers\.dev|pages\.dev)$/i.test(effectiveHost);
   const isLocalHost = /^(?:localhost|127\.0\.0\.1|0\.0\.0\.0)$/i.test(effectiveHost);
   const domainAdvice = isDefaultWorkersDomain ? "\u26A0\uFE0F \u5F53\u524D\u4F7F\u7528\u9ED8\u8BA4 *.workers.dev / *.pages.dev \u57DF\u540D\uFF0C\u5728\u4E2D\u56FD\u5927\u9646\u51E0\u4E4E\u5168\u7F51\u88AB DNS \u6C61\u67D3\u4E0E SNI \u963B\u65AD\uFF01\u5982\u9700\u5927\u9646\u53EF\u7528\uFF0C\u8BF7\u52A1\u5FC5\u7ED1\u5B9A\u81EA\u5B9A\u4E49\u57DF\u540D\u5E76\u914D\u5408\u4F18\u9009 IP\u3002" : isLocalHost ? "\u2139\uFE0F \u5F53\u524D\u4E3A\u672C\u5730\u8C03\u8BD5\u57DF\u540D\u3002\u6B63\u5F0F\u4E0A\u7EBF\u5230\u5927\u9646\u7F51\u7EDC\u4F7F\u7528\u524D\uFF0C\u8BF7\u7ED1\u5B9A\u81EA\u5B9A\u4E49\u57DF\u540D\u5E76\u914D\u7F6E\u4F18\u9009\u5165\u53E3\u3002" : "\u2705 \u5DF2\u7ED1\u5B9A\u81EA\u5B9A\u4E49\u57DF\u540D (" + effectiveHost + ")\uFF0C\u907F\u514D\u4E86 *.workers.dev \u9ED1\u540D\u5355 SNI\uFF1B\u642D\u914D\u4E0B\u65B9\u4F18\u9009\u5165\u53E3\u53EF\u8FDB\u4E00\u6B65\u63D0\u5347\u5927\u9646\u8FDE\u901A\u6027\u4E0E\u901F\u5EA6\u3002";
   const defaultPreferredText = DEFAULT_PREFERRED.map((p) => `${p.addr}:${p.port}#${p.note}`).join("\n");
+  const kvHealth = storageHealth?.kv || { bound: false, ok: false, state: "unbound", kind: "KV \u5B58\u50A8", label: "\u672A\u7ED1\u5B9A\uFF08\u4F7F\u7528\u73AF\u5883\u53D8\u91CF/\u5185\u5B58\uFF09" };
+  const dbHealth = storageHealth?.db || { bound: false, ok: false, state: "unbound", kind: "D1 \u6570\u636E\u5E93", label: "\u672A\u7ED1\u5B9A\uFF08\u53EF\u9009\uFF09" };
+  const healthDotClass = (h) => h?.state === "connected" ? "dot-ok" : h?.state === "error" ? "dot-err" : "dot-idle";
   return `<!doctype html>
 <html lang="zh-CN">
 <head>
@@ -4116,7 +4179,10 @@ body.theme-light .btn-sm,body.theme-light .card>.theme-toggle{background:#fff;co
   <div class="card">
     <div class="card-title">
       <span>\u{1F511} \u5F53\u524D\u73AF\u5883\u4FE1\u606F (${escapeHtml(String(platform).toUpperCase())})</span>
-      <span style="font-size:12px;color:var(--muted);">\u5B58\u50A8\u540E\u7AEF: ${passwordBackend}</span>
+      <div class="sub-controls">
+        <span style="font-size:12px;color:var(--muted);">\u5B58\u50A8\u540E\u7AEF: ${escapeHtml(passwordBackend)}</span>
+        <button class="btn-sm" type="button" onclick="refreshStorageHealth()">\u{1F504} \u5237\u65B0\u5B58\u50A8\u72B6\u6001</button>
+      </div>
     </div>
     <div class="meta-grid">
       <div class="meta-item">
@@ -4126,6 +4192,21 @@ body.theme-light .btn-sm,body.theme-light .card>.theme-toggle{background:#fff;co
       <div class="meta-item">
         <div class="meta-label">\u7ED1\u5B9A\u57DF\u540D (SNI / Host)</div>
         <div class="meta-value">${escapeHtml(host)}</div>
+      </div>
+      <div class="meta-item">
+        <div class="meta-label">KV / \u6570\u636E\u5E93\u771F\u5B9E\u8FDE\u63A5\u72B6\u6001</div>
+        <div class="meta-value" style="font-family:inherit;display:flex;flex-direction:column;gap:6px;">
+          <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+            <span class="status-dot ${healthDotClass(kvHealth)}" id="kvStatusDot" style="margin-right:2px;"></span>
+            <span style="font-weight:600;font-size:12px;">KV\uFF1A</span>
+            <span id="kvStatusText" style="font-size:12px;color:${kvHealth.state === "connected" ? "var(--green)" : kvHealth.state === "error" ? "var(--red)" : "var(--muted)"};">${escapeHtml(kvHealth.label)}</span>
+          </div>
+          <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+            <span class="status-dot ${healthDotClass(dbHealth)}" id="dbStatusDot" style="margin-right:2px;"></span>
+            <span style="font-weight:600;font-size:12px;">\u6570\u636E\u5E93\uFF1A</span>
+            <span id="dbStatusText" style="font-size:12px;color:${dbHealth.state === "connected" ? "var(--green)" : dbHealth.state === "error" ? "var(--red)" : "var(--muted)"};">${escapeHtml(dbHealth.label)}</span>
+          </div>
+        </div>
       </div>
       <div class="meta-item">
         <div class="meta-label">\u591A\u534F\u8BAE\u8BA2\u9605\u5730\u5740 (VLESS / Trojan / SS)</div>
@@ -4319,91 +4400,51 @@ body.theme-light .btn-sm,body.theme-light .card>.theme-toggle{background:#fff;co
     </div>
   </div>
 
-  <!-- TAB 2: WIREGUARD -->
+  <!-- TAB 2: WIREGUARD / WARP -->
   <div id="tab-wireguard" class="tab-content" style="display:none;">
     <div class="card">
       <div class="card-title">
-        <span>\u{1F6E1}\uFE0F WireGuard over HTTPS/TLS 1.3 + WebSocket (TCP 443) \u96A7\u9053\u4E0E\u591A\u56FD\u843D\u5730\u6C60</span>
+        <span>\u{1F6E1}\uFE0F Cloudflare WARP WireGuard \u6CE8\u518C\u4E0E\u591A\u56FD\u843D\u5730\u96A7\u9053</span>
         <div class="sub-controls">
-          <button class="btn-sm" type="button" onclick="saveWgPoolBundle()">\u{1F4BE} \u4FDD\u5B58\u5E76\u751F\u6210\u5B8C\u6574\u914D\u7F6E</button>
-          <button class="btn-sm btn-primary" onclick="genWarp()">\u6CE8\u518C Cloudflare WARP \u51ED\u8BC1</button>
+          <button class="btn-sm btn-primary" onclick="genWarp()">\u26A1 \u6CE8\u518C / \u751F\u6210 WARP \u8282\u70B9</button>
         </div>
       </div>
 
       <div class="meta-grid" style="margin-bottom:14px;">
         <div class="meta-item" style="border-color:rgba(16,185,129,0.4);">
           <label style="display:flex;align-items:center;gap:8px;font-size:13px;font-weight:600;color:var(--text);cursor:pointer;margin-bottom:6px;">
-            <input type="checkbox" id="cfgWgWssTunnel" ${runtimeSettings.wgWssTunnel !== false ? "checked" : ""} onchange="onWgModeToggle()" style="width:auto;">
+            <input type="checkbox" id="cfgWgWssTunnel" ${runtimeSettings.wgWssTunnel !== false ? "checked" : ""} onchange="onWarpOptionChange()" style="width:auto;">
             <span>\u5168\u90E8 WireGuard \u6D41\u91CF\u8D70 HTTPS/TLS 1.3 + WebSocket (TCP 443) \u96A7\u9053</span>
           </label>
-          <div style="font-size:12px;color:var(--muted);line-height:1.6;">\u5F00\u542F\u540E\uFF0CWireGuard \u6D41\u91CF\u901A\u8FC7 <code>sing-box</code> Detour \u5957\u5165\u6807\u51C6 VLESS + WS + TLS 1.3 (<code>TCP 443</code> / <code>alpn: http/1.1</code>) \u96A7\u9053\uFF0C\u907F\u514D\u539F\u751F UDP \u7AEF\u53E3 (2408/51820) \u88AB QoS \u6216\u963B\u65AD\u3002\u670D\u52A1\u7AEF\u8FD0\u884C\u5728 Docker / Node VPS (<code>server.mjs</code>) \u65F6\u652F\u6301\u5B8C\u6574 UDP-over-WSS \u4E2D\u7EE7\uFF0C\u5957 Cloudflare CDN \u6A59\u4E91\u5373\u53EF\u9690\u85CF\u672C\u673A\u6E90\u7AD9 IP\uFF1B\u7EAF Workers \u73AF\u5883\u53EF\u4F7F\u7528\u4E0B\u65B9 CF Edge WSS \u5730\u57DF\u56DE\u9000\u3002</div>
+          <div style="font-size:12px;color:var(--muted);line-height:1.6;">\u5F00\u542F\u540E\uFF0C\u5BFC\u51FA\u7684 <code>sing-box</code> \u4F1A\u628A WireGuard \u5957\u5165\u6807\u51C6 <code>VLESS + WS + TLS 1.3 (TCP 443 / alpn: http/1.1)</code> \u96A7\u9053\u4E2D\uFF0C\u4F2A\u88C5\u4E3A\u666E\u901A\u7F51\u9875 HTTPS \u8BBF\u95EE\uFF0C\u5F7B\u5E95\u89E3\u51B3\u539F\u751F WireGuard UDP \u7AEF\u53E3\u88AB\u5C01\u9501\u7684\u95EE\u9898\u3002</div>
         </div>
-        <div class="meta-item" style="border-color:rgba(99,102,241,0.45);">
-          <label style="display:flex;align-items:center;gap:8px;font-size:13px;font-weight:600;color:var(--text);cursor:pointer;margin-bottom:6px;">
-            <input type="checkbox" id="cfgWgMultiCountry" ${runtimeSettings.wgMultiCountry ? "checked" : ""} onchange="onWgModeToggle()" style="width:auto;">
-            <span>\u5F00\u542F\u591A\u56FD WireGuard \u843D\u5730 IP \u6C60\u4E0E DNS \u7B56\u7565\u8DEF\u7531</span>
-          </label>
-          <div style="font-size:12px;color:var(--muted);line-height:1.6;">\u6253\u5F00\u5F00\u5173\u540E\uFF0C\u4E0D\u518D\u628A\u5355\u4E00 WARP \u8282\u70B9\u5F53\u6210\u56FA\u5B9A\u56FD\u5BB6\u51FA\u53E3\uFF0C\u800C\u662F\u5C06 <code>wg-us.conf</code>\uFF08\u7F8E\u56FD VPS\uFF09\u3001<code>wg-jp.conf</code>\uFF08\u65E5\u672C VPS\uFF09\u3001<code>wg-hk.conf</code>\uFF08\u9999\u6E2F VPS\uFF09\u3001<code>warp.conf</code>\uFF08CF \u8C03\u5EA6\uFF09\u4E0E <code>direct</code>\uFF08\u56FD\u5185/CDN \u8FD0\u7EF4\u76F4\u8FDE\uFF09\u7EC4\u6210\u51FA\u53E3\u6C60\uFF0C\u518D\u7528 DNS + \u7B56\u7565\u8DEF\u7531\u628A\u6307\u5B9A\u57DF\u540D\u7CBE\u786E\u9001\u5165\u5BF9\u5E94\u56FD\u5BB6\u8282\u70B9\u3002</div>
-        </div>
-      </div>
-
-      <div id="wgMultiCountrySection" style="display:${runtimeSettings.wgMultiCountry ? "block" : "none"};margin-bottom:18px;padding:16px;border:1px solid var(--border);border-radius:12px;background:rgba(15,23,42,0.35);">
-        <div class="card-title" style="margin-bottom:10px;">
-          <span>\u{1F310} \u591A\u56FD WireGuard \u51FA\u53E3\u6C60\u4E0E DNS \u7B56\u7565\u8DEF\u7531\u63A7\u5236\u53F0</span>
-          <div class="sub-controls">
-            <button class="btn-sm btn-primary" type="button" onclick="saveWgPoolBundle()">\u2699\uFE0F \u4FDD\u5B58\u6C60\u8BBE\u7F6E\u5E76\u751F\u6210 sing-box / .conf \u5957\u4EF6</button>
-          </div>
-        </div>
-        <div class="meta-grid" style="margin-bottom:12px;">
-          <div class="meta-item">
-            <div class="meta-label">\u76F4\u8FDE\u5206\u6D41\u57DF\u540D (direct\uFF1A\u56FD\u5185\u57DF\u540D\u3001\u672C\u5730\u4E1A\u52A1\u3001CF \u8FD0\u7EF4)</div>
-            <textarea id="wgDirectDomains" rows="2" placeholder="cn,baidu.com,qq.com,cloudflare.com"></textarea>
-          </div>
-          <div class="meta-item">
-            <div class="meta-label">WARP \u4E13\u5C5E\u57DF\u540D (warp.conf\uFF1ACloudflare \u81EA\u52A8\u8C03\u5EA6\u51FA\u53E3\uFF0C\u7559\u7A7A\u4F5C\u9ED8\u8BA4\u515C\u5E95)</div>
-            <textarea id="wgWarpDomains" rows="2" placeholder="\u4F8B\u5982 spotify.com,twimg.com\uFF08\u53EF\u9009\uFF09"></textarea>
-          </div>
-          <div class="meta-item">
-            <div class="meta-label">\u672A\u547D\u4E2D\u89C4\u5219\u7684\u9ED8\u8BA4\u6700\u7EC8\u51FA\u53E3 (route.final)</div>
-            <select id="wgFinalPool" class="btn-sm" style="width:100%;">
-              <option value="warp">warp.conf (Cloudflare WARP \u8C03\u5EA6)</option>
-              <option value="wg-us">wg-us (\u7F8E\u56FD\u56FA\u5B9A VPS / \u5730\u57DF\u6C60)</option>
-              <option value="wg-jp">wg-jp (\u65E5\u672C\u56FA\u5B9A VPS / \u5730\u57DF\u6C60)</option>
-              <option value="wg-hk">wg-hk (\u9999\u6E2F\u56FA\u5B9A VPS / \u5730\u57DF\u6C60)</option>
-              <option value="wg-sg">wg-sg (\u65B0\u52A0\u5761\u56FA\u5B9A VPS / \u5730\u57DF\u6C60)</option>
-              <option value="wg-gb">wg-gb (\u82F1\u56FD\u56FA\u5B9A VPS / \u5730\u57DF\u6C60)</option>
+        <div id="warpRegionSection" class="meta-item" style="border-color:rgba(99,102,241,0.45);">
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:8px;flex-wrap:wrap;">
+            <span style="font-size:13px;font-weight:600;">\u{1F30D} WARP \u8282\u70B9\u843D\u5730\u56FD\u5BB6/\u5730\u533A\u9009\u62E9</span>
+            <select id="warpRegionSelect" class="btn-sm" onchange="selectWarpRegion(this.value)" aria-label="\u9009\u62E9 WARP \u843D\u5730\u56FD\u5BB6">
+              <option value="">\u{1F310} WARP \u9ED8\u8BA4\u667A\u80FD\u8C03\u5EA6 (Cloudflare)</option>
+              ${POPULAR_REGIONS.map((r) => `<option value="${r.code}" ${runtimeSettings.warpRegion === r.code ? "selected" : ""}>${r.flag} ${escapeHtml(r.name)} (${r.code})</option>`).join("")}
             </select>
-            <div class="help-note">\u90E8\u7F72\u5728 CF \u540E\u9762\u53EF\u9690\u85CF\u6E90\u7AD9 IP\uFF1B\u6709\u81EA\u5EFA VPS \u65F6\u7C98\u8D34\u5BF9\u5E94\u56FD\u522B .conf \u5373\u53EF\u9501\u5B9A\u56FA\u5B9A\u539F\u751F IP\u3002</div>
           </div>
-        </div>
-        <div id="wgPoolSlotsGrid" class="region-grid" style="margin-bottom:14px;"></div>
-        <div id="wgPoolSaveMsg" class="help-note" style="margin-bottom:10px;"></div>
-
-        <div id="wgPoolOutputWrap" style="display:none;">
-          <div class="card" style="margin:12px 0 0;padding:14px;">
-            <div class="card-title">
-              <span>\u{1F4E6} \u591A\u56FD WireGuard + WSS TLS 1.3 (443) \u5B8C\u6574 sing-box \u914D\u7F6E (JSON)</span>
-              <div class="sub-controls">
-                <button class="btn-sm" type="button" onclick="downloadWgPoolJson()">\u2B07\uFE0F \u4E0B\u8F7D sing-box-wg-pool.json</button>
-                <button class="btn-sm btn-primary" type="button" onclick="copyText('wgPoolSingbox')">\u590D\u5236\u5B8C\u6574 JSON</button>
-              </div>
-            </div>
-            <textarea id="wgPoolSingbox" rows="14" readonly></textarea>
-            <p class="help-note">\u5DF2\u5305\u542B\uFF1A<code>wg-us</code> / <code>wg-jp</code> / <code>wg-hk</code> / <code>warp</code> \u72EC\u7ACB DNS \u9632\u6CC4\u9732\u6620\u5C04\u3001<code>route.rules</code> \u7B56\u7565\u8DEF\u7531\u4EE5\u53CA\u53EF\u9009\u7684 <code>\u5317\u6781\u72D0-WSS-TLS13-443</code> TCP 443 \u96A7\u9053\u5C01\u88C5\u3002</p>
-          </div>
-          <div class="card" style="margin:12px 0 0;padding:14px;">
-            <div class="card-title">
-              <span>\u{1F5C2}\uFE0F \u5206\u56FD\u522B .conf \u6587\u4EF6\u9884\u89C8\u4E0E wstunnel TCP 443 \u5C01\u88C5\u547D\u4EE4</span>
-              <button class="btn-sm" type="button" onclick="copyText('wgPoolWstunnel')">\u590D\u5236 wstunnel \u547D\u4EE4</button>
-            </div>
-            <div id="wgPoolConfDownloads" class="sub-bar" style="margin-bottom:10px;"></div>
-            <textarea id="wgPoolConfPreview" rows="8" readonly style="margin-bottom:10px;"></textarea>
-            <textarea id="wgPoolWstunnel" rows="6" readonly></textarea>
-          </div>
+          <label style="display:flex;align-items:center;gap:8px;font-size:12.5px;color:var(--text);cursor:pointer;margin-bottom:8px;">
+            <input type="checkbox" id="warpStrictRegion" onchange="onWarpOptionChange()" style="width:auto;">
+            <span>\u4E25\u683C\u9501\u533A\uFF1A\u4EC5\u8D70\u6240\u9009\u56FD\u5BB6\u843D\u5730\u51FA\u53E3\uFF0C\u4E0D\u901A\u65F6\u4E0D\u56DE\u9000\u5230\u5176\u5B83\u5730\u533A\uFF08\u9632\u6B62 IP \u6F02\u79FB\uFF09</span>
+          </label>
+          <div id="warpRegionStatus" class="help-note" style="margin-top:0;font-size:12px;"></div>
         </div>
       </div>
 
-      <p style="font-size:13px;color:var(--muted);margin-bottom:14px;">\u70B9\u51FB\u53F3\u4E0A\u89D2\u300C\u6CE8\u518C Cloudflare WARP \u51ED\u8BC1\u300D\u53EF\u514D\u5BC6\u7533\u8BF7\u72EC\u7ACB WARP \u51ED\u8BC1\u5E76\u81EA\u52A8\u5E26\u5165\u4E0A\u65B9\u7684 <code>warp.conf</code> \u6C60\uFF1B\u5F00\u542F\u4E0A\u65B9 TCP 443 WSS \u96A7\u9053\u5F00\u5173\u65F6\uFF0C\u5BFC\u51FA\u7684 sing-box endpoint \u4F1A\u81EA\u52A8\u9644\u5E26 <code>detour</code> \u8D70 HTTPS/TLS 1.3 + WebSocket \u96A7\u9053\u3002</p>
+      <div id="warpRegionPills" class="filter-bar" style="margin-bottom:12px;"></div>
+
+      <div class="meta-item" style="margin-bottom:14px;">
+        <div class="meta-label" style="color:var(--accent);">\u{1F4D8} \u4F7F\u7528\u8BF4\u660E\uFF1A\u5982\u4F55\u8BA9\u6CE8\u518C\u7684 WireGuard / WARP \u8282\u70B9\u4F7F\u7528\u591A\u56FD\u843D\u5730 IP\uFF1F</div>
+        <div style="font-size:12.5px;line-height:1.75;color:var(--text);">
+          <strong>1. \u539F\u751F WARP \u8C03\u5EA6\uFF08\u9ED8\u8BA4\uFF09\uFF1A</strong>\u76F4\u63A5\u70B9\u51FB\u53F3\u4E0A\u89D2 <strong>\u300C\u26A1 \u6CE8\u518C / \u751F\u6210 WARP \u8282\u70B9\u300D</strong>\uFF0C\u5373\u53EF\u514D\u8D39\u7533\u8BF7\u72EC\u7ACB WARP \u51ED\u8BC1\uFF08\u542B\u6807\u51C6 <code>.conf</code>\u3001\u4E8C\u7EF4\u7801\u53CA\u65B0\u7248 <code>sing-box</code> JSON\uFF09\u3002<br>
+          <strong>2. \u50CF VLESS \u4E00\u6837\u5207\u6362\u6307\u5B9A\u56FD\u5BB6\u843D\u5730\uFF08\u7F8E\u56FD / \u65E5\u672C / \u65B0\u52A0\u5761 / \u9999\u6E2F / \u82F1\u56FD / \u57C3\u53CA\u7B49\uFF09\uFF1A</strong>\u5148\u5728 <strong>\u300C\u{1F30D} \u56FD\u5BB6\u843D\u5730 IP \u5207\u6362\u300D</strong> \u9875\u4E3A\u5BF9\u5E94\u56FD\u5BB6\u586B\u597D\u4EE3\u7406\u51FA\u53E3\uFF08SOCKS5/HTTP/ProxyIP\uFF09\uFF0C\u518D\u5728\u4E0A\u65B9\u4E0B\u62C9\u6846\u6216\u5FEB\u6377\u6807\u7B7E\u4E2D\u70B9\u9009\u76EE\u6807\u56FD\u5BB6\uFF0C\u5E76\u4FDD\u6301\u5F00\u542F <strong>\u300CTCP 443 HTTPS/TLS 1.3 + WS \u96A7\u9053\u300D</strong>\uFF01<br>
+          <strong>3. \u5207\u6362\u539F\u7406\u4E0E\u514D\u91CD\u6CE8\u518C\uFF1A</strong>\u5DF2\u6CE8\u518C\u8FC7\u51ED\u8BC1\u540E\uFF0C\u70B9\u9009\u4EFB\u610F\u56FD\u5BB6\u6807\u7B7E\u4F1A<strong>\u76F4\u63A5\u79D2\u5207\u8DEF\u5F84</strong>\uFF08\u5982 <code>/region=JP?ed=2560</code>\uFF09\u5E76\u5728 <code>sing-box</code> \u914D\u7F6E\u4E2D\u9644\u5E26 <strong>\u300C\u5207\u6362\u63A7\u5236\u300D</strong> \u4E0E\u8BE5\u56FD\u4E13\u5C5E WSS \u51FA\u53E3\uFF0C\u65E0\u9700\u91CD\u65B0\u5411 Cloudflare \u6CE8\u518C\uFF0C\u4E5F\u4E0D\u4F1A\u4E22\u5931\u539F\u5BC6\u94A5\u3002
+        </div>
+      </div>
+
       <div id="warpResult" style="display:none;">
         <div class="warp-result-grid">
           <div>
@@ -4417,12 +4458,12 @@ body.theme-light .btn-sm,body.theme-light .card>.theme-toggle{background:#fff;co
           <div class="warp-qr-card">
             <div class="meta-label">WireGuard \u5BA2\u6237\u7AEF\u626B\u7801\u5BFC\u5165</div>
             <img id="warpQr" class="warp-qr" alt="WireGuard \u914D\u7F6E\u4E8C\u7EF4\u7801" style="display:none;">
-            <p id="warpQrNote" class="help-note">\u4E8C\u7EF4\u7801\u7F16\u7801\u6807\u51C6 .conf\uFF0C\u4E0D\u542B WARP reserved \u5B57\u8282\uFF1B\u5982\u9700\u9632 UDP \u5C01\u9501\u8BF7\u4F7F\u7528\u4E0B\u65B9 sing-box WSS TCP 443 \u914D\u7F6E\u3002</p>
+            <p id="warpQrNote" class="help-note">\u4E8C\u7EF4\u7801\u7F16\u7801\u6807\u51C6 .conf\uFF0C\u4E0D\u542B WARP reserved \u5B57\u8282\uFF1B\u5982\u9700\u9632 UDP \u5C01\u9501\u53CA\u56FD\u5BB6\u843D\u5730\u5207\u6362\u8BF7\u4F7F\u7528\u4E0B\u65B9 sing-box \u914D\u7F6E\u3002</p>
           </div>
         </div>
         <div class="card" style="margin:16px 0 0;padding:14px;">
-          <div class="card-title"><span>\u65B0\u7248 sing-box WireGuard endpoint \u914D\u7F6E\uFF08\u652F\u6301 WSS TLS 1.3 443 \u96A7\u9053\u5C01\u88C5\uFF09</span><button class="btn-sm btn-primary" onclick="copyText('warpSingbox')">\u590D\u5236 sing-box JSON</button></div>
-          <textarea id="warpSingbox" rows="18" readonly>\u751F\u6210 WARP \u914D\u7F6E\u540E\u663E\u793A\uFF1B\u5305\u542B Cloudflare WARP reserved \u5B57\u8282\u4E0E\u53EF\u9009 TCP 443 WSS detour\u3002</textarea>
+          <div class="card-title"><span>\u65B0\u7248 sing-box WireGuard endpoint \u914D\u7F6E\uFF08\u652F\u6301 WSS TLS 1.3 443 \u96A7\u9053 + \u591A\u56FD\u843D\u5730\u5207\u6362\uFF09</span><button class="btn-sm btn-primary" onclick="copyText('warpSingbox')">\u590D\u5236 sing-box JSON</button></div>
+          <textarea id="warpSingbox" rows="18" readonly>\u751F\u6210 WARP \u914D\u7F6E\u540E\u663E\u793A\uFF1B\u5305\u542B Cloudflare WARP reserved \u5B57\u8282\u3001TCP 443 WSS detour \u4E0E\u56FD\u5BB6\u8DEF\u5F84\u5207\u6362\u3002</textarea>
           <p class="help-note">\u4FDD\u5B58\u4E3A\u72EC\u7ACB\u7684 config.json \u540E\u8FD0\u884C sing-box 1.11+\uFF08\u652F\u6301 endpoint \u4E0E TCP 443 VLESS WSS detour\uFF09\uFF1B\u65E7\u7248 wireguard outbound \u5C06\u5728 sing-box 1.13 \u79FB\u9664\u3002</p>
         </div>
       </div>
@@ -4516,12 +4557,12 @@ body.theme-light .btn-sm,body.theme-light .card>.theme-toggle{background:#fff;co
       <div style="font-size:13px;line-height:1.85;color:var(--text);">
         <p><strong>\u{1F680} \u591A\u5E73\u53F0\u90E8\u7F72\u652F\u6301\u4E00\u89C8\uFF1A</strong><br>
         \u2022 <strong>Cloudflare Workers</strong>\uFF08<code>wrangler.toml</code> + <code>npm run deploy</code>\uFF09\uFF1A\u539F\u751F\u652F\u6301 VLESS / Trojan / Shadowsocks \u4E09\u534F\u8BAE WS+TLS\u3001KV/D1 \u6301\u4E45\u5316\u4E0E <code>PROXYIP</code> \u7A7F\u900F\u3002<br>
-        \u2022 <strong>Cloudflare Pages</strong>\uFF08\u6784\u5EFA <code>npm run build</code> \u2192 \u8F93\u51FA\u76EE\u5F55 <code>public</code>\uFF0C\u542B <code>public/_worker.js</code>\uFF09\uFF1A\u4E0E Workers \u5B8C\u5168\u4E00\u81F4\u7684\u4E09\u534F\u8BAE\u80FD\u529B\uFF0C\u53EF\u5728 CDN TLS 1.3 \u4E4B\u4E0A\u76F4\u63A5\u901A\u8FC7 <code>_worker.js</code> \u8F6C\u53D1\u3002<br>
-        \u2022 <strong>Docker / Docker Compose (+ Caddy \u81EA\u52A8 HTTPS)</strong>\uFF1A\u91C7\u7528\u8F7B\u91CF\u7EA7\u539F\u751F <code>node server.mjs</code>\uFF08<code>Dockerfile</code>\u3001<code>docker-compose.yml</code>\u3001<code>docker-compose.caddy.yml</code>\uFF09\uFF0C\u5B8C\u6574\u652F\u6301 VLESS / Trojan / Shadowsocks over WebSocket\uFF0C\u6302\u8F7D <code>/data</code> \u5377\u6301\u4E45\u5316\u914D\u7F6E\uFF1B\u82E5\u4E0D\u7528 CF CDN \u76F4\u8FDE VPS\uFF0C\u53EF\u5C06 <code>PREFERRED_IPS=direct</code>\u3002<br>
-        \u2022 <strong>Vercel</strong>\uFF08<code>vercel.json</code> + <code>api/index.js</code>\uFF09\uFF1A\u53EF\u4E00\u952E\u90E8\u7F72\u63A7\u5236\u9762\u677F\u3001<code>/sub/&lt;UUID&gt;</code> \u8BA2\u9605\u4E2D\u5FC3\u3001WARP \u6CE8\u518C\u4E0E\u771F\u8FDE\u63A5/\u51FA\u53E3 IP \u68C0\u6D4B\u63A5\u53E3\uFF1B\u56E0 Vercel \u65E0\u670D\u52A1\u5668\u51FD\u6570\u5E73\u53F0\u4E0D\u5F00\u653E\u5165\u7AD9\u957F\u671F WebSocket \u5347\u7EA7\uFF0C\u5EFA\u8BAE\u5728\u9762\u677F <code>DOMAIN</code> \u586B\u5199\u4F60\u7ED1\u5B9A\u7684 Cloudflare Workers/Docker \u57DF\u540D\u5171\u540C\u4F7F\u7528\u3002<br>
+        \u2022 <strong>Cloudflare Pages</strong>\uFF08\u6784\u5EFA <code>npm run build</code> \u2192 \u8F93\u51FA\u76EE\u5F55 <code>public</code>\uFF0C\u542B <code>public/_worker.js</code> \u4E0E <code>public/_routes.json</code>\uFF09\uFF1A\u5DF2\u4FEE\u590D <code>Sec-WebSocket-Protocol</code> \u5927\u5934\u56DE\u663E\u4E0E static \u8DEF\u7531\u62E6\u622A\u95EE\u9898\uFF0C\u4E0E Workers \u4EAB\u6709\u5B8C\u5168\u4E00\u81F4\u7684 VLESS / Trojan / Shadowsocks \u4E09\u534F\u8BAE\u771F\u8FDE\u63A5\u80FD\u529B\u3002</p>
+        <p style="margin-top:8px;">\u2022 <strong>Docker / Docker Compose (+ Caddy \u81EA\u52A8 HTTPS)</strong>\uFF1A\u91C7\u7528\u8F7B\u91CF\u7EA7\u539F\u751F <code>node server.mjs</code>\uFF08<code>Dockerfile</code>\u3001<code>docker-compose.yml</code>\u3001<code>docker-compose.caddy.yml</code>\uFF09\uFF0C\u5B8C\u6574\u652F\u6301\u4E09\u534F\u8BAE WebSocket\uFF0C\u6302\u8F7D <code>/data</code> \u5377\u6301\u4E45\u5316\u914D\u7F6E\uFF1B\u82E5\u4E0D\u7528 CF CDN \u76F4\u8FDE VPS\uFF0C\u53EF\u5C06 <code>PREFERRED_IPS=direct</code>\u3002<br>
+        \u2022 <strong>Vercel</strong>\uFF08<code>vercel.json</code> + <code>api/index.js</code>\uFF09\uFF1A\u53EF\u4E00\u952E\u90E8\u7F72\u63A7\u5236\u9762\u677F\u3001<code>/sub/&lt;UUID&gt;</code> \u8BA2\u9605\u4E2D\u5FC3\u3001WARP \u6CE8\u518C\u4E0E\u771F\u8FDE\u63A5/\u51FA\u53E3 IP \u68C0\u6D4B\u63A5\u53E3\uFF1B\u56E0 Vercel \u65E0\u670D\u52A1\u5668\u51FD\u6570\u5E73\u53F0\u4E0D\u5F00\u653E\u5165\u7AD9\u957F\u671F WebSocket \u5347\u7EA7\uFF0C\u5EFA\u8BAE\u5728\u9762\u677F <code>DOMAIN</code> \u586B\u5199\u4F60\u7ED1\u5B9A\u7684 Cloudflare Workers/Pages \u6216 Docker \u57DF\u540D\u5171\u540C\u4F7F\u7528\u3002<br>
         \u2022 <strong>Render / Railway / Fly.io / Zeabur / Node VPS</strong>\uFF1A\u5DF2\u5185\u7F6E <code>render.yaml</code>\u3001<code>railway.json</code>\u3001<code>fly.toml</code>\uFF0C\u5747\u76F4\u63A5\u8FD0\u884C <code>node server.mjs</code>\uFF08\u7AEF\u53E3\u9ED8\u8BA4 <code>8787</code>\uFF09\u3002</p>
-        <p style="margin-top:8px;"><strong>\u{1F510} \u4E09\u534F\u8BAE + \u6297\u5C01\u9501\u67B6\u6784\uFF1A</strong>\u5165\u7AD9\u540C\u7AEF\u53E3\u81EA\u52A8\u8BC6\u522B <strong>VLESS</strong>\u3001<strong>Trojan</strong>\uFF08SHA-224\uFF09\u4E0E <strong>Shadowsocks</strong>\uFF08AEAD <code>aes-128-gcm</code> + <code>v2ray-plugin</code>\uFF09\uFF0C\u56FA\u5B9A <code>alpn=http/1.1</code>\uFF0C\u5168\u90E8\u6D41\u91CF\u8D70 HTTPS/TLS 1.3 + WebSocket \u96A7\u9053\uFF0C\u907F\u514D\u539F\u751F WireGuard UDP \u7AEF\u53E3\u88AB\u5C01\u9501\u7684\u95EE\u9898\u3002</p>
-        <p style="margin-top:8px;"><strong>\u5FC5\u914D\u4E0E\u5B58\u50A8\u8BF4\u660E\uFF1A</strong>\u90E8\u7F72\u65F6<strong>\u5FC5\u987B\u914D\u7F6E</strong> <code>UUID</code> \u4E0E <code>PASSWORD</code>\uFF08Secret\uFF09\uFF1BCloudflare \u73AF\u5883\u4E0D\u7ED1\u5B9A <code>KV</code> \u4E5F\u53EF\u8FD0\u884C\u5168\u90E8\u4EE3\u7406\u4E0E 10 \u4E2A\u4F18\u9009 IP \u8282\u70B9\uFF0C\u7ED1\u5B9A <code>KV</code>\uFF08\u6216 Docker \u6302\u8F7D <code>/data</code>\uFF09\u540E\u53EF\u5728\u7EBF\u4FEE\u6539\u5BC6\u7801\u4E0E\u6301\u4E45\u5316\u4FDD\u5B58\u5927\u9646\u4F18\u9009\u3001PROXYIP \u4E0E\u5404\u56FD\u843D\u5730 IP\u3002</p>
+        <p style="margin-top:8px;"><strong>\u{1F510} \u4E09\u534F\u8BAE\u771F\u8FDE\u63A5\u4E0E\u6297\u5C01\u9501\u5185\u6838\uFF1A</strong>\u540C\u7AEF\u53E3\u81EA\u52A8\u8BC6\u522B <strong>VLESS</strong>\uFF080-RTT Early Data\uFF09\u3001<strong>Trojan</strong>\uFF08SHA-224\uFF09\u4E0E <strong>Shadowsocks</strong>\uFF08AEAD <code>aes-128-gcm</code> + <code>v2ray-plugin</code> \u5206\u7247\u4FDD\u62A4\uFF09\uFF0C\u5185\u7F6E <code>PROXYIP</code> DoH \u591A IP \u6C60\u5C55\u5F00\u4E0E Cloudflare IPv4 \u76F4\u8FDE\u5FEB\u901F\u5207\u7EBF\uFF1BWARP \u9009\u533A\u652F\u6301 <strong>HTTPS/TLS 1.3 + WebSocket 443</strong> \u5C01\u88C5\u4E0E\u4E00\u952E\u5207\u6362 12 \u56FD\u843D\u5730 IP\u3002</p>
+        <p style="margin-top:8px;"><strong>\u5FC5\u914D\u4E0E KV/\u6570\u636E\u5E93\u6307\u793A\u706F\u8BF4\u660E\uFF1A</strong>\u90E8\u7F72\u65F6<strong>\u5FC5\u987B\u914D\u7F6E</strong> <code>UUID</code> \u4E0E <code>PASSWORD</code>\uFF08Secret\uFF09\uFF1B\u9876\u90E8\u72B6\u6001\u6307\u793A\u706F\u4F1A\u5B9E\u65F6\u63A2\u6D4B <code>KV</code> \u4E0E <code>D1 \u6570\u636E\u5E93</code> \u662F\u5426\u771F\u6B63\u8FDE\u901A\uFF08\u7EFF\u8272\u4EE3\u8868\u53EF\u7528\uFF0C\u7070\u8272\u8868\u793A\u672A\u7ED1\u5B9A\u53EF\u514D\u5E93\u8FD0\u884C\uFF0C\u7ED1\u5B9A\u540E\u53EF\u6C38\u4E45\u4FDD\u5B58\u6539\u5BC6\u3001\u4F18\u9009\u914D\u7F6E\u4E0E\u56FD\u5BB6\u843D\u5730 IP\uFF09\u3002</p>
       </div>
     </div>
   </div>
@@ -4558,16 +4599,8 @@ const DEFAULT_PREFERRED_TEXT=${JSON.stringify(defaultPreferredText)};
 const RAW_WS_PATH=${JSON.stringify(wsPath || "/?ed=2560")};
 const TEST_WS_PATH=RAW_WS_PATH.startsWith('/')?RAW_WS_PATH:('/'+RAW_WS_PATH);
 const SUB_PREFIX=${JSON.stringify(subPrefix)};
-const INITIAL_WG_POOL_CONFIG=${JSON.stringify(
-    (() => {
-      try {
-        return runtimeSettings.wgPoolConfig ? JSON.parse(runtimeSettings.wgPoolConfig) : DEFAULT_WG_POOL_CONFIG;
-      } catch {
-        return DEFAULT_WG_POOL_CONFIG;
-      }
-    })()
-  )};
-let wgPoolState = INITIAL_WG_POOL_CONFIG;
+const WARP_REGIONS=${JSON.stringify(POPULAR_REGIONS)};
+let selectedWarpRegion=${JSON.stringify(runtimeSettings.warpRegion || "")};
 let lastWarpProfile = null;
 let allNodes = [];
 let allSsNodes = [];
@@ -4624,6 +4657,37 @@ function filterRegion(code,button){
   renderSsNodes();
 }
 
+function applyStorageHealth(health){
+  if(!health || typeof health !== 'object') return;
+  const setIndicator = (dotId, textId, item) => {
+    const dot = document.getElementById(dotId);
+    const txt = document.getElementById(textId);
+    if(!item) return;
+    if(dot){
+      dot.className = 'status-dot ' + (item.state === 'connected' ? 'dot-ok' : item.state === 'error' ? 'dot-err' : 'dot-idle');
+    }
+    if(txt){
+      txt.textContent = item.label || '\u672A\u77E5\u72B6\u6001';
+      txt.style.color = item.state === 'connected' ? 'var(--green)' : item.state === 'error' ? 'var(--red)' : 'var(--muted)';
+    }
+  };
+  setIndicator('kvStatusDot', 'kvStatusText', health.kv);
+  setIndicator('dbStatusDot', 'dbStatusText', health.db);
+}
+
+async function refreshStorageHealth(){
+  try{
+    const res = await fetch('${base}/api/storage-health');
+    const data = await res.json();
+    if(data && data.ok){
+      applyStorageHealth(data);
+      showToast('KV / \u6570\u636E\u5E93\u72B6\u6001\u5DF2\u5237\u65B0');
+    }
+  }catch(e){
+    showToast('\u5B58\u50A8\u72B6\u6001\u63A2\u6D4B\u5931\u8D25: ' + e.message);
+  }
+}
+
 async function loadNodes(){
   const container = document.getElementById('nodeList');
   container.innerHTML = '\u6B63\u5728\u751F\u6210\u591A\u533A\u57DF VLESS / Trojan / Shadowsocks \u8282\u70B9\u5217\u8868\u2026';
@@ -4636,6 +4700,7 @@ async function loadNodes(){
     allNodes = [...(data.items || []), ...(data.trojan || []), ...(data.shadowsocks || [])];
     allSsNodes = data.shadowsocks || [];
     allRegions = data.regions || [];
+    if(data.storageHealth) applyStorageHealth(data.storageHealth);
     const badge = document.getElementById('nodeCountBadge');
     if(badge) badge.textContent = String(allNodes.length);
     const ssBadge = document.getElementById('ssCountBadge');
@@ -4648,6 +4713,7 @@ async function loadNodes(){
     renderRegionFilters();
     renderRegionGrid();
     renderBuiltinProxyIPs();
+    renderWarpRegionPills();
     renderNodes();
     renderSsNodes();
   }catch(e){
@@ -5196,6 +5262,123 @@ async function copyText(elemId){
 }
 
 let warpLinkCache = '';
+
+function updateWarpStatusBanner(){
+  const el = document.getElementById('warpRegionStatus');
+  if(!el) return;
+  const wssEnabled = document.getElementById('cfgWgWssTunnel')?.checked !== false;
+  const strictEnabled = Boolean(document.getElementById('warpStrictRegion')?.checked);
+  const meta = WARP_REGIONS.find((r) => r.code === selectedWarpRegion);
+  const configuredMap = new Map(allRegions.map((r) => [r.code, r]));
+  const regInfo = selectedWarpRegion ? configuredMap.get(selectedWarpRegion) : null;
+  if(!meta){
+    el.style.color = 'var(--muted)';
+    el.textContent = '\u5F53\u524D\u6A21\u5F0F\uFF1ACloudflare WARP \u9ED8\u8BA4\u5C31\u8FD1\u8C03\u5EA6' + (wssEnabled ? ' + TCP 443 WSS TLS 1.3 \u5C01\u88C5' : '\uFF08\u539F\u751F UDP 2408\uFF09');
+    return;
+  }
+  const hasExit = Boolean(regInfo && regInfo.configured);
+  el.style.color = hasExit ? 'var(--green)' : 'var(--yellow)';
+  el.textContent = '\u5DF2\u9009\u843D\u5730\uFF1A' + meta.flag + ' ' + meta.name + ' (' + meta.code + ') \xB7 ' +
+    (hasExit ? ('\u5DF2\u590D\u7528 ' + regInfo.exitType.toUpperCase() + ' \u72EC\u7ACB\u843D\u5730') : '\u672A\u7ED1\u5B9A\u72EC\u7ACB\u843D\u5730\uFF08\u53EF\u524D\u5F80\u300C\u{1F30D} \u56FD\u5BB6\u843D\u5730 IP \u5207\u6362\u300D\u7ED1\u5B9A\uFF09') +
+    (strictEnabled ? ' \xB7 \u4E25\u683C\u9501\u533A' : '') +
+    (wssEnabled ? ' \xB7 WSS 443 \u96A7\u9053' : '');
+}
+
+function renderWarpRegionPills(){
+  const container = document.getElementById('warpRegionPills');
+  if(!container) return;
+  const configuredSet = new Set(allRegions.filter((r) => r.configured).map((r) => r.code));
+  const pills = [
+    '<span style="font-size:12px;color:var(--muted);">WARP \u5FEB\u6377\u5207\u6362\u56FD\u5BB6\uFF1A</span>',
+    \`<span class="pill \${selectedWarpRegion===''?'active':''}" onclick="selectWarpRegion('')">\u{1F310} WARP \u81EA\u52A8</span>\`
+  ];
+  for(const r of WARP_REGIONS){
+    const active = selectedWarpRegion === r.code ? 'active' : '';
+    const mark = configuredSet.has(r.code) ? ' \xB7 \u5DF2\u914D\u843D\u5730' : '';
+    pills.push(\`<span class="pill \${active}" onclick="selectWarpRegion('\${r.code}')">\${r.flag} \${escapeMarkup(r.name)}\${mark}</span>\`);
+  }
+  container.innerHTML = pills.join('');
+  const sel = document.getElementById('warpRegionSelect');
+  if(sel) sel.value = selectedWarpRegion;
+  updateWarpStatusBanner();
+}
+
+function applyWarpBundle(data){
+  lastWarpProfile = {
+    endpoint: data.endpoint,
+    v4: data.v4,
+    v6: data.v6,
+    peerPublicKey: data.peerPublicKey,
+    privateKey: data.privateKey,
+    reserved: data.reserved,
+  };
+  const confArea = document.getElementById('warpConf');
+  const conf = data.wireguardConf || data.conf || '';
+  if(confArea) confArea.value = conf || '\u751F\u6210\u54CD\u5E94\u4E2D\u7F3A\u5C11 WireGuard \u914D\u7F6E\uFF0C\u8BF7\u91CD\u8BD5\u3002';
+  const sbArea = document.getElementById('warpSingbox');
+  if(sbArea) sbArea.value = data.singbox || '\u54CD\u5E94\u4E2D\u7F3A\u5C11\u65B0\u7248 sing-box \u914D\u7F6E\u3002';
+  warpLinkCache = data.wireguardLink || data.link || '';
+  const qr = document.getElementById('warpQr');
+  const note = document.getElementById('warpQrNote');
+  if(data.qrSvg && qr){
+    qr.src = 'data:image/svg+xml;charset=utf-8,' + encodeURIComponent(data.qrSvg);
+    qr.style.display = 'block';
+    if(note) note.innerText = '\u4E8C\u7EF4\u7801\u7F16\u7801\u6807\u51C6 .conf\uFF0C\u4E0D\u542B WARP reserved \u5B57\u8282\uFF1B\u5982\u9700 TCP 443 WSS \u6297\u5C01\u9501\u4E0E\u591A\u56FD\u843D\u5730\u5207\u6362\u8BF7\u4F7F\u7528\u4E0B\u65B9 sing-box \u914D\u7F6E\u3002';
+  }else if(qr){
+    qr.removeAttribute('src');
+    qr.style.display = 'none';
+    if(note) note.innerText = '\u4E8C\u7EF4\u7801\u751F\u6210\u5931\u8D25\uFF0C\u8BF7\u590D\u5236 .conf \u6587\u4EF6\u5BFC\u5165\u3002';
+  }
+  updateWarpStatusBanner();
+}
+
+async function rebuildWarpProfile(){
+  const wssTunnel = document.getElementById('cfgWgWssTunnel')?.checked !== false;
+  const strictRegion = Boolean(document.getElementById('warpStrictRegion')?.checked);
+  if(!lastWarpProfile){
+    try{
+      await fetch('${base}/api/settings', {
+        method: 'POST',
+        headers: {'content-type': 'application/json'},
+        body: JSON.stringify({ wgWssTunnel: wssTunnel, warpRegion: selectedWarpRegion }),
+      });
+    }catch{}
+    updateWarpStatusBanner();
+    return;
+  }
+  try{
+    const res = await fetch('${base}/api/warp', {
+      method: 'POST',
+      headers: {'content-type': 'application/json'},
+      body: JSON.stringify({
+        profile: lastWarpProfile,
+        region: selectedWarpRegion,
+        strictRegion,
+        wssTunnel,
+      }),
+    });
+    const data = await res.json();
+    if(data.ok){
+      applyWarpBundle(data);
+      const meta = WARP_REGIONS.find((r) => r.code === selectedWarpRegion);
+      showToast(meta ? ('\u5DF2\u5207\u6362 WARP \u843D\u5730\u4E3A ' + meta.flag + ' ' + meta.name) : '\u5DF2\u5207\u6362\u4E3A WARP \u667A\u80FD\u8C03\u5EA6');
+    }
+  }catch(e){
+    showToast('\u5207\u6362 WARP \u843D\u5730\u5931\u8D25: ' + e.message);
+  }
+}
+
+function selectWarpRegion(code){
+  selectedWarpRegion = code || '';
+  renderWarpRegionPills();
+  rebuildWarpProfile();
+}
+
+function onWarpOptionChange(){
+  updateWarpStatusBanner();
+  rebuildWarpProfile();
+}
+
 async function genWarp(){
   const resultDiv = document.getElementById('warpResult');
   const confArea = document.getElementById('warpConf');
@@ -5208,35 +5391,16 @@ async function genWarp(){
   document.getElementById('warpQrNote').innerText = '\u6B63\u5728\u751F\u6210\u914D\u7F6E\u4E8C\u7EF4\u7801\u2026';
   try{
     const wssEnabled = document.getElementById('cfgWgWssTunnel')?.checked !== false;
-    const res = await fetch('${base}/api/warp?wss=' + (wssEnabled ? '1' : '0'));
+    const strictEnabled = Boolean(document.getElementById('warpStrictRegion')?.checked);
+    const qs = new URLSearchParams({
+      wss: wssEnabled ? '1' : '0',
+      region: selectedWarpRegion || '',
+      strict: strictEnabled ? '1' : '0',
+    });
+    const res = await fetch('${base}/api/warp?' + qs.toString());
     const data = await res.json();
     if(data.ok){
-      lastWarpProfile = {
-        endpoint: data.endpoint,
-        v4: data.v4,
-        v6: data.v6,
-        peerPublicKey: data.peerPublicKey,
-        privateKey: data.privateKey,
-        reserved: data.reserved,
-      };
-      const conf = data.wireguardConf || data.conf || '';
-      confArea.value = conf || '\u751F\u6210\u54CD\u5E94\u4E2D\u7F3A\u5C11 WireGuard \u914D\u7F6E\uFF0C\u8BF7\u91CD\u8BD5\u3002';
-      document.getElementById('warpSingbox').value = data.singbox || '\u54CD\u5E94\u4E2D\u7F3A\u5C11\u65B0\u7248 sing-box \u914D\u7F6E\u3002';
-      warpLinkCache = data.wireguardLink || data.link || '';
-      const qr = document.getElementById('warpQr');
-      const note = document.getElementById('warpQrNote');
-      if(data.qrSvg){
-        qr.src = 'data:image/svg+xml;charset=utf-8,' + encodeURIComponent(data.qrSvg);
-        qr.style.display = 'block';
-        note.innerText = '\u4E8C\u7EF4\u7801\u7F16\u7801\u6807\u51C6 .conf\uFF0C\u4E0D\u542B WARP reserved \u5B57\u8282\uFF1B\u5982\u9700 TCP 443 WSS \u6297\u5C01\u9501\u96A7\u9053\u8BF7\u7528\u4E0B\u65B9 sing-box \u914D\u7F6E\u3002';
-      }else{
-        qr.removeAttribute('src');
-        qr.style.display = 'none';
-        note.innerText = '\u4E8C\u7EF4\u7801\u751F\u6210\u5931\u8D25\uFF0C\u8BF7\u590D\u5236 .conf \u6587\u4EF6\u5BFC\u5165\u3002';
-      }
-      if(document.getElementById('cfgWgMultiCountry')?.checked){
-        saveWgPoolBundle(true);
-      }
+      applyWarpBundle(data);
     }else{
       confArea.value = '\u751F\u6210\u5931\u8D25: ' + (data.error || '\u672A\u77E5\u9519\u8BEF');
       document.getElementById('warpSingbox').value = '\u751F\u6210\u5931\u8D25\uFF0C\u8BF7\u67E5\u770B\u4E0A\u65B9\u9519\u8BEF\u4FE1\u606F\u5E76\u91CD\u8BD5\u3002';
@@ -5260,179 +5424,7 @@ function copyWarpLink(){
   }
 }
 
-function renderWgPoolControls(){
-  const dirEl = document.getElementById('wgDirectDomains');
-  const warpEl = document.getElementById('wgWarpDomains');
-  const finalEl = document.getElementById('wgFinalPool');
-  const grid = document.getElementById('wgPoolSlotsGrid');
-  if(!grid || !wgPoolState) return;
-  if(dirEl) dirEl.value = wgPoolState.directDomains || '';
-  if(warpEl) warpEl.value = wgPoolState.warpDomains || '';
-  if(finalEl && wgPoolState.finalPool) finalEl.value = wgPoolState.finalPool;
-  const slots = Array.isArray(wgPoolState.slots) ? wgPoolState.slots : [];
-  grid.innerHTML = slots.map((s) => \`
-    <div class="region-card">
-      <div class="region-head">
-        <label style="display:flex;align-items:center;gap:6px;margin:0;cursor:pointer;color:var(--text);">
-          <input type="checkbox" id="wg-slot-en-\${s.code}" \${s.enabled ? 'checked' : ''} style="width:auto;">
-          <span>\${escapeMarkup(s.label || s.tag)}</span>
-        </label>
-        <select class="btn-sm" id="wg-slot-mode-\${s.code}" style="padding:4px 6px;font-size:11px;">
-          <option value="vps" \${s.mode !== 'cf' ? 'selected' : ''}>\u56FA\u5B9A VPS .conf</option>
-          <option value="cf" \${s.mode === 'cf' ? 'selected' : ''}>CF Edge WSS \u56DE\u9000</option>
-        </select>
-      </div>
-      <div class="meta-label" style="margin-bottom:4px;">\u5FEB\u6377\u7C98\u8D34 \${escapeMarkup(s.tag)}.conf\uFF08\u81EA\u52A8\u89E3\u6790 Endpoint / \u516C\u79C1\u94A5\uFF09\uFF1A</div>
-      <textarea id="wg-slot-paste-\${s.code}" rows="2" placeholder="\u7C98\u8D34\u670D\u52A1\u7AEF\u751F\u6210\u7684 \${escapeMarkup(s.tag)}.conf \u5185\u5BB9\u53EF\u81EA\u52A8\u586B\u5145\u4E0B\u65B9\u5B57\u6BB5\u2026" onchange="parseWgSlotConf('\${s.code}')"></textarea>
-      <div style="display:grid;grid-template-columns:1fr 1fr;gap:6px;margin-top:6px;">
-        <input class="region-input" style="margin:0;" id="wg-slot-ep-\${s.code}" placeholder="Endpoint (ip:51820)" value="\${escapeMarkup(s.endpoint || '')}">
-        <input class="region-input" style="margin:0;" id="wg-slot-addr-\${s.code}" placeholder="Address (10.8.0.2/32)" value="\${escapeMarkup(s.address || '')}">
-      </div>
-      <div style="display:grid;grid-template-columns:1fr 1fr;gap:6px;margin-top:6px;">
-        <input class="region-input" style="margin:0;" id="wg-slot-pub-\${s.code}" placeholder="Peer PublicKey" value="\${escapeMarkup(s.publicKey || '')}">
-        <input class="region-input" style="margin:0;" id="wg-slot-priv-\${s.code}" placeholder="Interface PrivateKey" value="\${escapeMarkup(s.privateKey || '')}">
-      </div>
-      <div class="meta-label" style="margin:6px 0 4px;">\u8D70\u6B64\u56FD\u5BB6\u6C60\u7684\u7B56\u7565\u8DEF\u7531\u57DF\u540D\u540E\u7F00\uFF08\u9017\u53F7\u5206\u9694\uFF09\uFF1A</div>
-      <input class="region-input" style="margin:0;" id="wg-slot-dom-\${s.code}" placeholder="\u4F8B\u5982 openai.com,netflix.com" value="\${escapeMarkup(s.domains || '')}">
-    </div>
-  \`).join('');
-}
-
-async function parseWgSlotConf(code){
-  const raw = document.getElementById('wg-slot-paste-' + code)?.value || '';
-  if(!raw.trim()) return;
-  try{
-    const res = await fetch('${base}/api/wg-pool', {
-      method: 'POST',
-      headers: {'content-type': 'application/json'},
-      body: JSON.stringify({ action: 'parse', conf: raw }),
-    });
-    const d = await res.json();
-    if(d.ok && d.parsed){
-      const p = d.parsed;
-      if(p.endpoint) document.getElementById('wg-slot-ep-' + code).value = p.endpoint;
-      if(p.address) document.getElementById('wg-slot-addr-' + code).value = p.address;
-      if(p.publicKey) document.getElementById('wg-slot-pub-' + code).value = p.publicKey;
-      if(p.privateKey) document.getElementById('wg-slot-priv-' + code).value = p.privateKey;
-      document.getElementById('wg-slot-en-' + code).checked = true;
-      showToast('\u5DF2\u89E3\u6790 wg-' + code.toLowerCase() + '.conf \u5E76\u586B\u5165\u8868\u5355');
-    }
-  }catch(e){
-    showToast('\u89E3\u6790 .conf \u5931\u8D25: ' + e.message);
-  }
-}
-
-function collectWgPoolState(){
-  const slots = (Array.isArray(wgPoolState?.slots) ? wgPoolState.slots : []).map((s) => ({
-    ...s,
-    enabled: Boolean(document.getElementById('wg-slot-en-' + s.code)?.checked),
-    mode: document.getElementById('wg-slot-mode-' + s.code)?.value === 'cf' ? 'cf' : 'vps',
-    endpoint: (document.getElementById('wg-slot-ep-' + s.code)?.value || '').trim(),
-    address: (document.getElementById('wg-slot-addr-' + s.code)?.value || s.address || '10.8.0.2/32').trim(),
-    publicKey: (document.getElementById('wg-slot-pub-' + s.code)?.value || '').trim(),
-    privateKey: (document.getElementById('wg-slot-priv-' + s.code)?.value || '').trim(),
-    domains: (document.getElementById('wg-slot-dom-' + s.code)?.value || '').trim(),
-  }));
-  return {
-    directDomains: (document.getElementById('wgDirectDomains')?.value || '').trim(),
-    warpDomains: (document.getElementById('wgWarpDomains')?.value || '').trim(),
-    finalPool: document.getElementById('wgFinalPool')?.value || 'warp',
-    slots,
-  };
-}
-
-let cachedWgConfFiles = [];
-function renderWgBundleOutput(bundle){
-  const wrap = document.getElementById('wgPoolOutputWrap');
-  if(!wrap || !bundle) return;
-  wrap.style.display = 'block';
-  const sbEl = document.getElementById('wgPoolSingbox');
-  if(sbEl) sbEl.value = bundle.singbox || '';
-  const wsEl = document.getElementById('wgPoolWstunnel');
-  if(wsEl) wsEl.value = bundle.wstunnelCommands || '';
-  cachedWgConfFiles = Array.isArray(bundle.confFiles) ? bundle.confFiles : [];
-  const bar = document.getElementById('wgPoolConfDownloads');
-  if(bar){
-    bar.innerHTML = cachedWgConfFiles.map((f, idx) => \`
-      <button class="btn-sm \${f.configured ? 'btn-primary' : ''}" type="button" onclick="selectWgConfFile(\${idx})">\${escapeMarkup(f.filename)}</button>
-    \`).join('');
-  }
-  if(cachedWgConfFiles.length) selectWgConfFile(0);
-}
-
-function selectWgConfFile(idx){
-  const file = cachedWgConfFiles[idx];
-  const prev = document.getElementById('wgPoolConfPreview');
-  if(prev && file){
-    prev.value = '# ' + file.filename + '\\n' + file.content;
-  }
-}
-
-function downloadWgPoolJson(){
-  const text = document.getElementById('wgPoolSingbox')?.value || '';
-  if(!text) return;
-  const blob = new Blob([text], { type: 'application/json;charset=utf-8' });
-  const a = document.createElement('a');
-  a.href = URL.createObjectURL(blob);
-  a.download = 'beijihu-wg-multipool-singbox.json';
-  document.body.appendChild(a);
-  a.click();
-  document.body.removeChild(a);
-  URL.revokeObjectURL(a.href);
-  showToast('\u5DF2\u5F00\u59CB\u4E0B\u8F7D WireGuard \u591A\u56FD\u6C60 config.json');
-}
-
-function onWgModeToggle(){
-  const multi = Boolean(document.getElementById('cfgWgMultiCountry')?.checked);
-  const sec = document.getElementById('wgMultiCountrySection');
-  if(sec) sec.style.display = multi ? 'block' : 'none';
-  saveWgPoolBundle(true);
-}
-
-async function saveWgPoolBundle(silent){
-  const wgWssTunnel = Boolean(document.getElementById('cfgWgWssTunnel')?.checked);
-  const wgMultiCountry = Boolean(document.getElementById('cfgWgMultiCountry')?.checked);
-  const nextPool = collectWgPoolState();
-  wgPoolState = nextPool;
-  const msg = document.getElementById('wgPoolSaveMsg');
-  try{
-    const res = await fetch('${base}/api/wg-pool', {
-      method: 'POST',
-      headers: {'content-type': 'application/json'},
-      body: JSON.stringify({
-        wgWssTunnel,
-        wgMultiCountry,
-        wgPoolConfig: nextPool,
-        warpProfile: lastWarpProfile,
-      }),
-    });
-    const d = await res.json();
-    if(d.ok){
-      if(d.settings && d.settings.wgPoolConfig){
-        try{ wgPoolState = JSON.parse(d.settings.wgPoolConfig); }catch{}
-      }
-      if(d.bundle) renderWgBundleOutput(d.bundle);
-      if(msg){
-        msg.style.color = 'var(--green)';
-        msg.textContent = '\u5DF2\u4FDD\u5B58 WireGuard \u96A7\u9053\u4E0E\u591A\u56FD\u6C60\u914D\u7F6E (\u5B58\u50A8\u4E8E ' + d.backend + ')\uFF0C\u5171 ' + (d.bundle?.summary?.totalPools || 0) + ' \u4E2A\u51FA\u53E3\u6C60';
-      }
-      if(!silent) showToast('WireGuard \u591A\u56FD\u6C60\u914D\u7F6E\u5DF2\u4FDD\u5B58\u5E76\u751F\u6210');
-    }else if(msg){
-      msg.style.color = 'var(--red)';
-      msg.textContent = d.error || '\u4FDD\u5B58\u5931\u8D25';
-    }
-  }catch(e){
-    if(msg){
-      msg.style.color = 'var(--red)';
-      msg.textContent = '\u4FDD\u5B58\u5F02\u5E38: ' + e.message;
-    }
-  }
-}
-
-renderWgPoolControls();
-if(document.getElementById('cfgWgMultiCountry')?.checked){
-  saveWgPoolBundle(true);
-}
+renderWarpRegionPills();
 
 async function updatePassword(){
   const pass = document.getElementById('newPass').value;
@@ -7161,7 +7153,7 @@ function reservedFromClientId(clientId) {
   if (bytes.length < 3) throw new Error("WARP \u6CE8\u518C\u54CD\u5E94\u4E2D\u7684 client_id \u683C\u5F0F\u65E0\u6548");
   return Array.from(bytes.slice(0, 3));
 }
-function splitEndpointHostPort(endpoint, defaultPort = 51820) {
+function splitEndpointHostPort(endpoint, defaultPort = 2408) {
   const s = String(endpoint || "").trim();
   if (!s) return { server: "", port: defaultPort };
   if (s.startsWith("[")) {
@@ -7228,9 +7220,25 @@ function buildVlessWssTls13Outbound({ uuid, host, server = "", port = 443, wsPat
     }
   };
 }
-function buildSingbox({ privateKey, v4, v6, peerPublicKey, endpoint, reserved, name, wssTunnel = false, tunnel = null }) {
+function buildSingbox({
+  privateKey,
+  v4,
+  v6,
+  peerPublicKey,
+  endpoint,
+  reserved,
+  name,
+  wssTunnel = false,
+  tunnel = null,
+  region = "",
+  strictRegion = false
+}) {
   const { server, port: serverPort } = splitEndpointHostPort(endpoint, 2408);
   const useDetour = Boolean(wssTunnel && tunnel && tunnel.host && tunnel.uuid);
+  const regionCode = normalizeRegionCode(region);
+  const regionMeta = regionCode ? getRegionMeta(regionCode) : null;
+  const tunnelTag = regionMeta ? `${WSS_TUNNEL_TAG}-${regionMeta.code}` : WSS_TUNNEL_TAG;
+  const tunnelWsPath = buildRegionWsPath(tunnel?.wsPath || "/?ed=2560", regionCode, strictRegion && Boolean(regionCode));
   const wgEndpoint = {
     type: "wireguard",
     tag: name,
@@ -7248,7 +7256,7 @@ function buildSingbox({ privateKey, v4, v6, peerPublicKey, endpoint, reserved, n
         reserved
       }
     ],
-    ...useDetour ? { detour: tunnel.tag || WSS_TUNNEL_TAG } : {}
+    ...useDetour ? { detour: tunnelTag } : {}
   };
   const outbounds = [];
   if (useDetour) {
@@ -7258,20 +7266,29 @@ function buildSingbox({ privateKey, v4, v6, peerPublicKey, endpoint, reserved, n
         host: tunnel.host,
         server: tunnel.server || tunnel.host,
         port: tunnel.port || 443,
-        wsPath: tunnel.wsPath || "/?ed=2560",
-        tag: tunnel.tag || WSS_TUNNEL_TAG
+        wsPath: tunnelWsPath,
+        tag: tunnelTag
       })
     );
   }
   outbounds.push({ type: "direct", tag: "direct" });
   outbounds.push({ type: "dns", tag: "dns-out" });
+  const finalOutbound = useDetour && regionMeta ? `${name} \xB7 \u5207\u6362\u63A7\u5236` : name;
+  if (useDetour && regionMeta) {
+    outbounds.unshift({
+      type: "selector",
+      tag: finalOutbound,
+      outbounds: [name, tunnelTag],
+      default: name
+    });
+  }
   return JSON.stringify(
     {
       log: { level: "warn" },
       ...useDetour ? {
         dns: {
           servers: [
-            { tag: "wg-doh", address: "https://1.1.1.1/dns-query", detour: name },
+            { tag: "wg-doh", address: "https://1.1.1.1/dns-query", detour: finalOutbound },
             { tag: "direct-dns", address: "223.5.5.5", detour: "direct" }
           ],
           rules: [
@@ -7290,7 +7307,7 @@ function buildSingbox({ privateKey, v4, v6, peerPublicKey, endpoint, reserved, n
             { ip_is_private: true, outbound: "direct" }
           ]
         } : {},
-        final: name,
+        final: finalOutbound,
         auto_detect_interface: true
       }
     },
@@ -7314,270 +7331,84 @@ function buildQrSvg(conf) {
   qr.make();
   return qr.createSvgTag({ cellSize: 4, margin: 4, scalable: true });
 }
-function parseWireGuardConf(raw) {
-  const text = String(raw || "");
-  const fields = {};
-  for (const rawLine of text.split(/\r?\n/)) {
-    const line = rawLine.trim();
-    if (!line || line.startsWith("#") || line.startsWith(";") || line.startsWith("[")) continue;
-    const eq = line.indexOf("=");
-    if (eq === -1) continue;
-    const key = line.slice(0, eq).trim().toLowerCase();
-    const val = line.slice(eq + 1).trim();
-    if (val) fields[key] = val;
+function buildRegionSummary(region, regionExits = {}, strictRegion = false) {
+  const code = normalizeRegionCode(region);
+  const meta = code ? getRegionMeta(code) : null;
+  if (!meta) {
+    return {
+      code: "",
+      flag: "\u{1F310}",
+      name: "WARP \u667A\u80FD\u8C03\u5EA6 (Cloudflare)",
+      landingConfigured: false,
+      exitType: "warp",
+      strictRegion: false
+    };
   }
-  const privateKey = fields.privatekey || "";
-  const publicKey = fields.publickey || "";
-  const presharedKey = fields.presharedkey || "";
-  const endpoint = fields.endpoint || "";
-  const mtu = Math.max(1200, Math.min(1500, Number(fields.mtu) || 1280));
-  const rawAddr = fields.address || "10.8.0.2/32";
-  const addresses = rawAddr.split(",").map((s) => s.trim()).filter(Boolean);
-  const { server, port } = splitEndpointHostPort(endpoint, 51820);
+  const raw = regionExits && regionExits[meta.code] || "";
+  const spec = parseRegionExitSpec(raw);
   return {
+    code: meta.code,
+    flag: meta.flag,
+    name: meta.name,
+    landingConfigured: Boolean(raw),
+    exitType: spec.kind,
+    strictRegion: Boolean(strictRegion)
+  };
+}
+function buildWarpProfileBundle(profile, options = {}) {
+  const endpoint = WARP_ENDPOINTS.includes(options.endpoint || profile?.endpoint) ? options.endpoint || profile.endpoint : WARP_ENDPOINTS[0];
+  const regionCode = normalizeRegionCode(options.region || "");
+  const regionMeta = regionCode ? getRegionMeta(regionCode) : null;
+  const strictRegion = Boolean(options.strictRegion);
+  const wssTunnel = Boolean(options.wssTunnel);
+  const tunnel = options.tunnel || null;
+  const baseName = options.name || "\u5317\u6781\u72D0-WARP";
+  const name = regionMeta ? `${baseName}-${regionMeta.flag}${regionMeta.name}` : `${baseName}-Cloudflare`;
+  const privateKey = String(profile?.privateKey || "");
+  const v4 = String(profile?.v4 || "");
+  const v6 = String(profile?.v6 || "");
+  const peerPublicKey = String(profile?.peerPublicKey || "");
+  const reserved = Array.isArray(profile?.reserved) ? profile.reserved : [0, 0, 0];
+  if (!privateKey || !v4 || !v6 || !peerPublicKey) {
+    throw new Error("WARP \u51ED\u8BC1\u4E0D\u5B8C\u6574\uFF0C\u8BF7\u91CD\u65B0\u6CE8\u518C");
+  }
+  const renderProfile = {
     privateKey,
-    publicKey,
-    presharedKey,
+    v4,
+    v6,
+    peerPublicKey,
     endpoint,
-    server,
-    port,
-    mtu,
-    address: addresses.join(", "),
-    addresses,
-    valid: Boolean(privateKey && publicKey && endpoint)
+    reserved,
+    name,
+    wssTunnel,
+    tunnel,
+    region: regionMeta ? regionMeta.code : "",
+    strictRegion
   };
-}
-function parseDomainList(raw) {
-  if (!raw) return [];
-  return String(raw).split(/[\n,;]+/).map((s) => s.trim().toLowerCase()).filter(Boolean);
-}
-function buildWireGuardPoolBundle({
-  poolConfig = DEFAULT_WG_POOL_CONFIG,
-  wssTunnel = true,
-  warpProfile = null,
-  tunnel = {}
-} = {}) {
-  const cfg = typeof poolConfig === "string" ? JSON.parse(poolConfig) : poolConfig || DEFAULT_WG_POOL_CONFIG;
-  const slots = Array.isArray(cfg.slots) ? cfg.slots : DEFAULT_WG_POOL_CONFIG.slots;
-  const tunnelHost = String(tunnel.host || "").trim() || "your-domain.example.com";
-  const tunnelServer = String(tunnel.server || "").trim() || tunnelHost;
-  const tunnelUuid = String(tunnel.uuid || "").trim() || "00000000-0000-4000-8000-000000000000";
-  const tunnelPort = Number(tunnel.port) || 443;
-  const baseWsPath = tunnel.wsPath || "/?ed=2560";
-  const useWss = Boolean(wssTunnel);
-  const tunnelTag = WSS_TUNNEL_TAG;
-  const endpoints = [];
-  const outbounds = [];
-  if (useWss) {
-    outbounds.push(
-      buildVlessWssTls13Outbound({
-        uuid: tunnelUuid,
-        host: tunnelHost,
-        server: tunnelServer,
-        port: tunnelPort,
-        wsPath: baseWsPath,
-        tag: tunnelTag
-      })
-    );
-  }
-  const dnsServers = [
-    { tag: "dns-direct", address: "223.5.5.5", detour: "direct" }
-  ];
-  const dnsRules = [
-    { outbound: ["any"], server: "dns-direct" },
-    ...tunnelHost ? [{ domain: [tunnelHost], server: "dns-direct" }] : []
-  ];
-  const routeRules = [
-    { protocol: "dns", outbound: "dns-out" },
-    { ip_is_private: true, outbound: "direct" }
-  ];
-  const directDomains = parseDomainList(cfg.directDomains);
-  if (directDomains.length) {
-    dnsRules.push({ domain_suffix: directDomains, server: "dns-direct" });
-    routeRules.push({ domain_suffix: directDomains, outbound: "direct" });
-  }
-  const confFiles = [];
-  const wstunnelCommands = [];
-  const poolTags = [];
-  for (const slot of slots) {
-    if (!slot || !slot.enabled) continue;
-    const code = String(slot.code || "US").toUpperCase();
-    const tag = slot.tag || `wg-${code.toLowerCase()}`;
-    const domains = parseDomainList(slot.domains);
-    const hasCustomWg = Boolean(slot.privateKey && slot.publicKey && slot.endpoint);
-    const { server, port } = splitEndpointHostPort(slot.endpoint || `${code.toLowerCase()}-vps.example.com:51820`, 51820);
-    const addrs = String(slot.address || "10.8.0.2/32").split(",").map((s) => s.trim()).filter(Boolean);
-    const mtu = Number(slot.mtu) || 1280;
-    if (slot.mode === "cf" || !hasCustomWg) {
-      const cfTag = hasCustomWg ? tag : `cf-wss-${code.toLowerCase()}`;
-      const regionPath = `${baseWsPath}${baseWsPath.includes("?") ? "&" : "?"}region=${encodeURIComponent(code)}`;
-      outbounds.push(
-        buildVlessWssTls13Outbound({
-          uuid: tunnelUuid,
-          host: tunnelHost,
-          server: tunnelServer,
-          port: tunnelPort,
-          wsPath: regionPath,
-          tag: cfTag
-        })
-      );
-      poolTags.push(cfTag);
-      const dnsTag = `dns-${cfTag}`;
-      dnsServers.push({ tag: dnsTag, address: "https://1.1.1.1/dns-query", detour: cfTag });
-      if (domains.length) {
-        dnsRules.push({ domain_suffix: domains, server: dnsTag });
-        routeRules.push({ domain_suffix: domains, outbound: cfTag });
-      }
-    }
-    if (hasCustomWg || slot.mode !== "cf") {
-      const wgPriv = slot.privateKey || `<\u586B\u5165_${code}_VPS_PRIVATE_KEY>`;
-      const wgPub = slot.publicKey || `<\u586B\u5165_${code}_VPS_PUBLIC_KEY>`;
-      const wgEndpointStr = slot.endpoint || `${code.toLowerCase()}-vps.example.com:51820`;
-      endpoints.push({
-        type: "wireguard",
-        tag,
-        system: false,
-        mtu,
-        address: addrs.length ? addrs : ["10.8.0.2/32"],
-        private_key: wgPriv,
-        peers: [
-          {
-            address: server,
-            port,
-            public_key: wgPub,
-            ...slot.presharedKey ? { preshared_key: slot.presharedKey } : {},
-            allowed_ips: ["0.0.0.0/0", "::/0"],
-            persistent_keepalive_interval: 25
-          }
-        ],
-        ...useWss ? { detour: tunnelTag } : {}
-      });
-      poolTags.push(tag);
-      const dnsTag = `dns-${tag}`;
-      dnsServers.push({ tag: dnsTag, address: "https://1.1.1.1/dns-query", detour: tag });
-      if (domains.length && hasCustomWg) {
-        dnsRules.push({ domain_suffix: domains, server: dnsTag });
-        routeRules.push({ domain_suffix: domains, outbound: tag });
-      }
-      const confContent = buildConf({
-        privateKey: wgPriv,
-        v4: addrs[0] || "10.8.0.2/32",
-        v6: addrs[1] || "",
-        peerPublicKey: wgPub,
-        presharedKey: slot.presharedKey || "",
-        endpoint: useWss ? `127.0.0.1:${51820 + confFiles.length}` : wgEndpointStr,
-        mtu
-      });
-      confFiles.push({
-        filename: `${tag}.conf`,
-        tag,
-        code,
-        configured: hasCustomWg,
-        content: confContent
-      });
-      const localPort = 51820 + confFiles.length - 1;
-      wstunnelCommands.push(
-        `# ${tag}.conf (${code}) -> TCP 443 WSS TLS 1.3 \u96A7\u9053\u5C01\u88C5
-wstunnel client -L udp://127.0.0.1:${localPort}:${server}:${port} wss://${tunnelHost}:443 --http-upgrade-path-prefix ${tag}`
-      );
-    }
-  }
-  const warpEp = splitEndpointHostPort(warpProfile?.endpoint || WARP_ENDPOINTS[0], 2408);
-  const warpV4 = warpProfile?.v4 || "172.16.0.2/32";
-  const warpV6 = warpProfile?.v6 || "2606:4700:110::2/128";
-  const warpPriv = warpProfile?.privateKey || "<\u70B9\u51FB\u4E0A\u65B9\u201C\u7ACB\u5373\u514D\u5BC6\u6CE8\u518C\u5E76\u751F\u6210\u201D\u6216\u586B\u5165_WARP_PRIVATE_KEY>";
-  const warpPeerPub = warpProfile?.peerPublicKey || "bmXOC+F1FxEMF9dyiK2H5/1SUtzH0JuVo51h2wMbgyo=";
-  const warpReserved = Array.isArray(warpProfile?.reserved) ? warpProfile.reserved : [0, 0, 0];
-  endpoints.push({
-    type: "wireguard",
-    tag: "warp",
-    system: false,
-    mtu: 1280,
-    address: [warpV4, warpV6],
-    private_key: warpPriv,
-    peers: [
-      {
-        address: warpEp.server,
-        port: warpEp.port,
-        public_key: warpPeerPub,
-        allowed_ips: ["0.0.0.0/0", "::/0"],
-        persistent_keepalive_interval: 25,
-        reserved: warpReserved
-      }
-    ],
-    ...useWss ? { detour: tunnelTag } : {}
-  });
-  poolTags.push("warp");
-  dnsServers.push({ tag: "dns-warp", address: "https://1.1.1.1/dns-query", detour: "warp" });
-  const warpDomains = parseDomainList(cfg.warpDomains);
-  if (warpDomains.length) {
-    dnsRules.push({ domain_suffix: warpDomains, server: "dns-warp" });
-    routeRules.push({ domain_suffix: warpDomains, outbound: "warp" });
-  }
-  confFiles.push({
-    filename: "warp.conf",
-    tag: "warp",
-    code: "WARP",
-    configured: Boolean(warpProfile?.privateKey),
-    content: buildConf({
-      privateKey: warpPriv,
-      v4: warpV4,
-      v6: warpV6,
-      peerPublicKey: warpPeerPub,
-      endpoint: warpProfile?.endpoint || WARP_ENDPOINTS[0],
-      mtu: 1280
-    })
-  });
-  const requestedFinal = String(cfg.finalPool || "warp").trim();
-  const finalOutbound = poolTags.includes(requestedFinal) ? requestedFinal : "warp";
-  dnsRules.push({ final: `dns-${poolTags.includes(requestedFinal) ? requestedFinal : "warp"}` });
-  const normalizedDnsRules = dnsRules.filter((r) => !r.final);
-  outbounds.push({
-    type: "selector",
-    tag: "\u{1F6E1}\uFE0F WireGuard-\u591A\u56FD\u6C60\u603B\u63A7",
-    outbounds: [...poolTags, "direct"],
-    default: finalOutbound
-  });
-  outbounds.push({ type: "direct", tag: "direct" });
-  outbounds.push({ type: "dns", tag: "dns-out" });
-  const singboxConfig = {
-    log: { level: "warn" },
-    dns: {
-      servers: dnsServers,
-      rules: normalizedDnsRules,
-      final: dnsServers.some((s) => s.tag === `dns-${finalOutbound}`) ? `dns-${finalOutbound}` : "dns-warp",
-      strategy: "prefer_ipv4"
-    },
-    inbounds: [
-      { type: "http", tag: "local-http", listen: "127.0.0.1", listen_port: 2080 },
-      { type: "socks", tag: "local-socks", listen: "127.0.0.1", listen_port: 1080 }
-    ],
-    endpoints,
-    outbounds,
-    route: {
-      rules: routeRules,
-      final: "\u{1F6E1}\uFE0F WireGuard-\u591A\u56FD\u6C60\u603B\u63A7",
-      auto_detect_interface: true
-    }
-  };
+  const conf = buildConf(renderProfile);
+  const link = buildShareLink(renderProfile);
+  const regionInfo = buildRegionSummary(regionMeta ? regionMeta.code : "", options.regionExits, strictRegion);
   return {
-    wssTunnel: useWss,
-    tunnelTag,
-    singbox: JSON.stringify(singboxConfig, null, 2),
-    confFiles,
-    wstunnelCommands: wstunnelCommands.join("\n\n"),
-    summary: {
-      totalPools: poolTags.length,
-      pools: poolTags,
-      directDomainCount: directDomains.length
-    }
+    name,
+    endpoint,
+    v4,
+    v6,
+    peerPublicKey,
+    privateKey,
+    reserved,
+    wssTunnel,
+    region: regionInfo.code,
+    regionInfo,
+    conf,
+    wireguardConf: conf,
+    singbox: buildSingbox(renderProfile),
+    link,
+    wireguardLink: link,
+    qrSvg: buildQrSvg(conf),
+    endpoints: WARP_ENDPOINTS
   };
 }
 async function generateWarpNode(options = {}) {
-  const endpoint = WARP_ENDPOINTS.includes(options.endpoint) ? options.endpoint : WARP_ENDPOINTS[0];
-  const name = options.name || "\u5317\u6781\u72D0-Cloudflare-WARP";
-  const wssTunnel = Boolean(options.wssTunnel);
-  const tunnel = options.tunnel || null;
   const { privateKey, publicKey } = await generateKeyPair();
   const registration = await registerWarp(publicKey);
   const config = registration?.config;
@@ -7593,26 +7424,10 @@ async function generateWarpNode(options = {}) {
     throw new Error("WARP \u6CE8\u518C\u54CD\u5E94\u4E2D\u7684 peer \u516C\u94A5\u957F\u5EA6\u65E0\u6548");
   }
   const reserved = reservedFromClientId(config.client_id);
-  const profile = { privateKey, v4, v6, peerPublicKey, endpoint, reserved, name, wssTunnel, tunnel };
-  const conf = buildConf(profile);
-  const link = buildShareLink(profile);
-  return {
-    name,
-    endpoint,
-    v4,
-    v6,
-    peerPublicKey,
-    privateKey,
-    reserved,
-    wssTunnel,
-    conf,
-    wireguardConf: conf,
-    singbox: buildSingbox(profile),
-    link,
-    wireguardLink: link,
-    qrSvg: buildQrSvg(conf),
-    endpoints: WARP_ENDPOINTS
-  };
+  return buildWarpProfileBundle(
+    { privateKey, v4, v6, peerPublicKey, reserved },
+    options
+  );
 }
 
 // src/camouflage.js
@@ -7870,6 +7685,7 @@ function createApp({ connect: connect2, udpConnect = null, platform = "cloudflar
         socks5Relay,
         landingFirst,
         strictRegion,
+        preferProxyOverCfIp: (env.DEPLOY_PLATFORM || platform) === "cloudflare",
         nat64,
         dohUrl,
         regionExits,
@@ -7998,7 +7814,10 @@ function createApp({ connect: connect2, udpConnect = null, platform = "cloudflar
       if (route === "/api/nodes") {
         const uuid = url.searchParams.get("uuid") || userID;
         if (!isValidUUID(uuid)) return json({ error: "invalid uuid" }, { status: 400 });
-        const regionExits = await loadRegionExits(env);
+        const [regionExits, storageHealth] = await Promise.all([
+          loadRegionExits(env),
+          checkStorageHealth(env, activePlatform)
+        ]);
         const count = Math.max(10, Math.min(Number(url.searchParams.get("count")) || 12, 50));
         const regionFilter = url.searchParams.get("region") || "";
         const isPlainHttpDocker = activePlatform === "docker" && !runtimeSettings.domain && url.protocol === "http:" && Boolean(url.port);
@@ -8024,6 +7843,7 @@ function createApp({ connect: connect2, udpConnect = null, platform = "cloudflar
           platform: activePlatform,
           host,
           runtimeSettings,
+          storageHealth,
           builtinProxyIPs: BUILTIN_PROXYIPS,
           defaultPreferredIPs: DEFAULT_PREFERRED.map((p) => `${p.addr}:${p.port}#${p.note}`),
           regions: summarizeRegions(regionExits),
@@ -8033,6 +7853,10 @@ function createApp({ connect: connect2, udpConnect = null, platform = "cloudflar
           ssClash: buildClashShadowsocksProxies(cfg),
           clash: buildClashMetaProxies(cfg)
         });
+      }
+      if (route === "/api/storage-health") {
+        const storageHealth = await checkStorageHealth(env, activePlatform);
+        return json({ ok: true, ...storageHealth });
       }
       if (route === "/api/settings") {
         if (request.method === "POST") {
@@ -8095,19 +7919,62 @@ function createApp({ connect: connect2, udpConnect = null, platform = "cloudflar
       }
       if (route === "/api/warp") {
         try {
+          const regionExits = await loadRegionExits(env);
+          const tunnel = {
+            uuid: userID,
+            host,
+            server: host,
+            port: 443,
+            wsPath: wsPath ? normalizeWsPath(wsPath) : "/?ed=2560"
+          };
+          if (request.method === "POST") {
+            const body = await request.json().catch(() => ({}));
+            const wssTunnel2 = body && body.wssTunnel !== void 0 ? Boolean(body.wssTunnel) : runtimeSettings.wgWssTunnel !== false;
+            const region2 = normalizeRegionCode(body?.region ?? runtimeSettings.warpRegion ?? "");
+            const warpStrict2 = body?.strictRegion !== void 0 ? Boolean(body.strictRegion) : strictRegion;
+            const endpoint2 = body?.endpoint || WARP_ENDPOINTS[0];
+            if (body && (body.wssTunnel !== void 0 || body.region !== void 0)) {
+              await saveRuntimeSettings(env, {
+                ...body.wssTunnel !== void 0 ? { wgWssTunnel: wssTunnel2 } : {},
+                ...body.region !== void 0 ? { warpRegion: region2 } : {}
+              });
+            }
+            const node2 = body?.profile && body.profile.privateKey ? buildWarpProfileBundle(body.profile, {
+              endpoint: endpoint2,
+              wssTunnel: wssTunnel2,
+              region: region2,
+              strictRegion: warpStrict2,
+              regionExits,
+              tunnel
+            }) : await generateWarpNode({
+              endpoint: endpoint2,
+              wssTunnel: wssTunnel2,
+              region: region2,
+              strictRegion: warpStrict2,
+              regionExits,
+              tunnel
+            });
+            return json({
+              ok: true,
+              ...node2,
+              wireguardConf: node2.wireguardConf || node2.conf,
+              wireguardLink: node2.wireguardLink || node2.link
+            });
+          }
           const endpoint = url.searchParams.get("endpoint") || WARP_ENDPOINTS[0];
           const wssParam = url.searchParams.get("wss");
           const wssTunnel = wssParam === null ? runtimeSettings.wgWssTunnel !== false : wssParam === "1" || wssParam === "true";
+          const regionParam = url.searchParams.get("region");
+          const region = normalizeRegionCode(regionParam !== null ? regionParam : runtimeSettings.warpRegion || "");
+          const strictParam = url.searchParams.get("strict");
+          const warpStrict = strictParam === null ? strictRegion : strictParam === "1" || strictParam === "true";
           const node = await generateWarpNode({
             endpoint,
             wssTunnel,
-            tunnel: {
-              uuid: userID,
-              host,
-              server: host,
-              port: 443,
-              wsPath: wsPath ? normalizeWsPath(wsPath) : "/?ed=2560"
-            }
+            region,
+            strictRegion: warpStrict,
+            regionExits,
+            tunnel
           });
           return json({
             ok: true,
@@ -8118,53 +7985,6 @@ function createApp({ connect: connect2, udpConnect = null, platform = "cloudflar
         } catch (e) {
           return json({ ok: false, error: String(e && e.message ? e.message : e) }, { status: 502 });
         }
-      }
-      if (route === "/api/wg-pool") {
-        if (request.method === "POST") {
-          const body = await request.json().catch(() => ({}));
-          if (body && body.action === "parse") {
-            return json({ ok: true, parsed: parseWireGuardConf(body.conf || "") });
-          }
-          let settings = runtimeSettings;
-          if (body && (body.wgWssTunnel !== void 0 || body.wgMultiCountry !== void 0 || body.wgPoolConfig !== void 0)) {
-            const saved = await saveRuntimeSettings(env, {
-              ...body.wgWssTunnel !== void 0 ? { wgWssTunnel: Boolean(body.wgWssTunnel) } : {},
-              ...body.wgMultiCountry !== void 0 ? { wgMultiCountry: Boolean(body.wgMultiCountry) } : {},
-              ...body.wgPoolConfig !== void 0 ? { wgPoolConfig: body.wgPoolConfig } : {}
-            });
-            settings = saved.settings;
-            const bundle2 = buildWireGuardPoolBundle({
-              poolConfig: settings.wgPoolConfig,
-              wssTunnel: settings.wgWssTunnel !== false,
-              warpProfile: body.warpProfile || null,
-              tunnel: {
-                uuid: userID,
-                host,
-                server: host,
-                port: 443,
-                wsPath: wsPath ? normalizeWsPath(wsPath) : "/?ed=2560"
-              }
-            });
-            return json({
-              ok: true,
-              backend: saved.backend,
-              settings,
-              bundle: bundle2
-            });
-          }
-        }
-        const bundle = buildWireGuardPoolBundle({
-          poolConfig: runtimeSettings.wgPoolConfig || DEFAULT_WG_POOL_CONFIG,
-          wssTunnel: runtimeSettings.wgWssTunnel !== false,
-          tunnel: {
-            uuid: userID,
-            host,
-            server: host,
-            port: 443,
-            wsPath: wsPath ? normalizeWsPath(wsPath) : "/?ed=2560"
-          }
-        });
-        return json({ ok: true, settings: runtimeSettings, bundle });
       }
       if (route === "/api/password" && request.method === "POST") {
         const { password } = await request.json().catch(() => ({}));
@@ -8179,7 +7999,10 @@ function createApp({ connect: connect2, udpConnect = null, platform = "cloudflar
     }
     if (route === "/" || route === "") {
       if (await isAuthed(request, env)) {
-        const regionExits = await loadRegionExits(env);
+        const [regionExits, storageHealth] = await Promise.all([
+          loadRegionExits(env),
+          checkStorageHealth(env, activePlatform)
+        ]);
         return html(
           panelPage({
             uuid: userID,
@@ -8192,6 +8015,7 @@ function createApp({ connect: connect2, udpConnect = null, platform = "cloudflar
             base,
             subPrefix: hideSub && base ? base : "",
             runtimeSettings,
+            storageHealth,
             platform: activePlatform,
             antiDetection: {
               adminPathSet: Boolean(base),
@@ -8224,7 +8048,7 @@ function redirectTo(loc) {
 // src/index.js
 var { handleFetch } = createApp({ connect, platform: "cloudflare" });
 var index_default = {
-  async fetch(request, env) {
+  async fetch(request, env, ctx) {
     try {
       return await handleFetch(request, env);
     } catch (err) {

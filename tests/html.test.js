@@ -38,12 +38,12 @@ test('panel exposes Shadowsocks tab, sing-box client config, and removes legacy 
   assert.doesNotMatch(panel, /onlyBest/);
 });
 
-test('panel includes 10 built-in PROXYIPs, PROXYIP guide, VLESS landing switching guide, and multi-platform deploy docs', () => {
+test('panel includes 10 built-in PROXYIPs, KV/DB health indicators, WARP region selector, and removes multi-country WG pool', () => {
   const workersPanel = panelPage({
     uuid: '86c50e3a-5b87-49dd-bd20-03c7f2735e40',
     host: 'demo.workers.dev',
     reqHost: 'demo.workers.dev',
-    passwordBackend: 'KV',
+    passwordBackend: 'KV 存储',
     runtimeSettings: {
       domain: '',
       preferredIPs: '203.0.113.10:443#clean',
@@ -51,6 +51,11 @@ test('panel includes 10 built-in PROXYIPs, PROXYIP guide, VLESS landing switchin
       nat64: 'true',
       enableFragment: true,
       includeNoTls: true,
+      warpRegion: 'JP',
+    },
+    storageHealth: {
+      kv: { bound: true, ok: true, state: 'connected', kind: 'KV 存储', latencyMs: 3, label: 'KV 已连接 (3ms)' },
+      db: { bound: false, ok: false, state: 'unbound', kind: 'D1 数据库', latencyMs: null, label: '未绑定（可选）' },
     },
   });
   assert.match(workersPanel, /id="tab-china"/);
@@ -71,8 +76,15 @@ test('panel includes 10 built-in PROXYIPs, PROXYIP guide, VLESS landing switchin
   assert.match(workersPanel, /id="subTypeSelect"/);
   assert.match(workersPanel, /id="xrayVisionJson"/);
   assert.match(workersPanel, /id="cfgWgWssTunnel"/);
-  assert.match(workersPanel, /id="cfgWgMultiCountry"/);
-  assert.match(workersPanel, /id="wgMultiCountrySection"/);
-  assert.match(workersPanel, /saveWgPoolBundle/);
+  assert.match(workersPanel, /id="kvStatusDot"/);
+  assert.match(workersPanel, /id="dbStatusDot"/);
+  assert.match(workersPanel, /KV 已连接 \(3ms\)/);
+  assert.match(workersPanel, /refreshStorageHealth/);
+  assert.match(workersPanel, /id="warpRegionSelect"/);
+  assert.match(workersPanel, /id="warpStrictRegion"/);
+  assert.match(workersPanel, /selectWarpRegion/);
+  assert.doesNotMatch(workersPanel, /cfgWgMultiCountry/);
+  assert.doesNotMatch(workersPanel, /wgMultiCountrySection/);
+  assert.doesNotMatch(workersPanel, /saveWgPoolBundle/);
   for (const script of scriptsFrom(workersPanel)) assert.doesNotThrow(() => new Function(script));
 });

@@ -2,7 +2,7 @@
 // Accessible glass UI with local theme preference and inline branding.
 import { FOX_AVATAR } from './avatar.js';
 import { sha224Hex, evpBytesToKey } from './vless-core.js';
-import { BUILTIN_PROXYIPS, DEFAULT_WG_POOL_CONFIG } from './regions.js';
+import { BUILTIN_PROXYIPS, POPULAR_REGIONS } from './regions.js';
 import { DEFAULT_PREFERRED, buildXrayVisionTemplate } from './nodes.js';
 
 const escapeHtml = (value) => String(value).replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;').replaceAll('\"', '&quot;').replaceAll("'", '&#39;');
@@ -88,7 +88,7 @@ generateUuid();
 </html>`;
 }
 
-export function panelPage({ uuid, trojanPassword = '', ssPassword = '', host, reqHost = '', wsPath = '', passwordBackend, base = '', subPrefix = '', runtimeSettings = {}, antiDetection = {}, platform = 'cloudflare' }) {
+export function panelPage({ uuid, trojanPassword = '', ssPassword = '', host, reqHost = '', wsPath = '', passwordBackend, base = '', subPrefix = '', runtimeSettings = {}, storageHealth = {}, antiDetection = {}, platform = 'cloudflare' }) {
   const effectiveHost = String(host || reqHost || '');
   const isDefaultWorkersDomain = /\.(?:workers\.dev|pages\.dev)$/i.test(effectiveHost);
   const isLocalHost = /^(?:localhost|127\.0\.0\.1|0\.0\.0\.0)$/i.test(effectiveHost);
@@ -98,6 +98,9 @@ export function panelPage({ uuid, trojanPassword = '', ssPassword = '', host, re
       ? 'ℹ️ 当前为本地调试域名。正式上线到大陆网络使用前，请绑定自定义域名并配置优选入口。'
       : '✅ 已绑定自定义域名 (' + effectiveHost + ')，避免了 *.workers.dev 黑名单 SNI；搭配下方优选入口可进一步提升大陆连通性与速度。';
   const defaultPreferredText = DEFAULT_PREFERRED.map((p) => `${p.addr}:${p.port}#${p.note}`).join('\n');
+  const kvHealth = storageHealth?.kv || { bound: false, ok: false, state: 'unbound', kind: 'KV 存储', label: '未绑定（使用环境变量/内存）' };
+  const dbHealth = storageHealth?.db || { bound: false, ok: false, state: 'unbound', kind: 'D1 数据库', label: '未绑定（可选）' };
+  const healthDotClass = (h) => (h?.state === 'connected' ? 'dot-ok' : h?.state === 'error' ? 'dot-err' : 'dot-idle');
   return `<!doctype html>
 <html lang="zh-CN">
 <head>
@@ -193,7 +196,10 @@ body.theme-light .btn-sm,body.theme-light .card>.theme-toggle{background:#fff;co
   <div class="card">
     <div class="card-title">
       <span>🔑 当前环境信息 (${escapeHtml(String(platform).toUpperCase())})</span>
-      <span style="font-size:12px;color:var(--muted);">存储后端: ${passwordBackend}</span>
+      <div class="sub-controls">
+        <span style="font-size:12px;color:var(--muted);">存储后端: ${escapeHtml(passwordBackend)}</span>
+        <button class="btn-sm" type="button" onclick="refreshStorageHealth()">🔄 刷新存储状态</button>
+      </div>
     </div>
     <div class="meta-grid">
       <div class="meta-item">
@@ -203,6 +209,21 @@ body.theme-light .btn-sm,body.theme-light .card>.theme-toggle{background:#fff;co
       <div class="meta-item">
         <div class="meta-label">绑定域名 (SNI / Host)</div>
         <div class="meta-value">${escapeHtml(host)}</div>
+      </div>
+      <div class="meta-item">
+        <div class="meta-label">KV / 数据库真实连接状态</div>
+        <div class="meta-value" style="font-family:inherit;display:flex;flex-direction:column;gap:6px;">
+          <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+            <span class="status-dot ${healthDotClass(kvHealth)}" id="kvStatusDot" style="margin-right:2px;"></span>
+            <span style="font-weight:600;font-size:12px;">KV：</span>
+            <span id="kvStatusText" style="font-size:12px;color:${kvHealth.state === 'connected' ? 'var(--green)' : kvHealth.state === 'error' ? 'var(--red)' : 'var(--muted)'};">${escapeHtml(kvHealth.label)}</span>
+          </div>
+          <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+            <span class="status-dot ${healthDotClass(dbHealth)}" id="dbStatusDot" style="margin-right:2px;"></span>
+            <span style="font-weight:600;font-size:12px;">数据库：</span>
+            <span id="dbStatusText" style="font-size:12px;color:${dbHealth.state === 'connected' ? 'var(--green)' : dbHealth.state === 'error' ? 'var(--red)' : 'var(--muted)'};">${escapeHtml(dbHealth.label)}</span>
+          </div>
+        </div>
       </div>
       <div class="meta-item">
         <div class="meta-label">多协议订阅地址 (VLESS / Trojan / SS)</div>
@@ -396,91 +417,51 @@ body.theme-light .btn-sm,body.theme-light .card>.theme-toggle{background:#fff;co
     </div>
   </div>
 
-  <!-- TAB 2: WIREGUARD -->
+  <!-- TAB 2: WIREGUARD / WARP -->
   <div id="tab-wireguard" class="tab-content" style="display:none;">
     <div class="card">
       <div class="card-title">
-        <span>🛡️ WireGuard over HTTPS/TLS 1.3 + WebSocket (TCP 443) 隧道与多国落地池</span>
+        <span>🛡️ Cloudflare WARP WireGuard 注册与多国落地隧道</span>
         <div class="sub-controls">
-          <button class="btn-sm" type="button" onclick="saveWgPoolBundle()">💾 保存并生成完整配置</button>
-          <button class="btn-sm btn-primary" onclick="genWarp()">注册 Cloudflare WARP 凭证</button>
+          <button class="btn-sm btn-primary" onclick="genWarp()">⚡ 注册 / 生成 WARP 节点</button>
         </div>
       </div>
 
       <div class="meta-grid" style="margin-bottom:14px;">
         <div class="meta-item" style="border-color:rgba(16,185,129,0.4);">
           <label style="display:flex;align-items:center;gap:8px;font-size:13px;font-weight:600;color:var(--text);cursor:pointer;margin-bottom:6px;">
-            <input type="checkbox" id="cfgWgWssTunnel" ${runtimeSettings.wgWssTunnel !== false ? 'checked' : ''} onchange="onWgModeToggle()" style="width:auto;">
+            <input type="checkbox" id="cfgWgWssTunnel" ${runtimeSettings.wgWssTunnel !== false ? 'checked' : ''} onchange="onWarpOptionChange()" style="width:auto;">
             <span>全部 WireGuard 流量走 HTTPS/TLS 1.3 + WebSocket (TCP 443) 隧道</span>
           </label>
-          <div style="font-size:12px;color:var(--muted);line-height:1.6;">开启后，WireGuard 流量通过 <code>sing-box</code> Detour 套入标准 VLESS + WS + TLS 1.3 (<code>TCP 443</code> / <code>alpn: http/1.1</code>) 隧道，避免原生 UDP 端口 (2408/51820) 被 QoS 或阻断。服务端运行在 Docker / Node VPS (<code>server.mjs</code>) 时支持完整 UDP-over-WSS 中继，套 Cloudflare CDN 橙云即可隐藏本机源站 IP；纯 Workers 环境可使用下方 CF Edge WSS 地域回退。</div>
+          <div style="font-size:12px;color:var(--muted);line-height:1.6;">开启后，导出的 <code>sing-box</code> 会把 WireGuard 套入标准 <code>VLESS + WS + TLS 1.3 (TCP 443 / alpn: http/1.1)</code> 隧道中，伪装为普通网页 HTTPS 访问，彻底解决原生 WireGuard UDP 端口被封锁的问题。</div>
         </div>
-        <div class="meta-item" style="border-color:rgba(99,102,241,0.45);">
-          <label style="display:flex;align-items:center;gap:8px;font-size:13px;font-weight:600;color:var(--text);cursor:pointer;margin-bottom:6px;">
-            <input type="checkbox" id="cfgWgMultiCountry" ${runtimeSettings.wgMultiCountry ? 'checked' : ''} onchange="onWgModeToggle()" style="width:auto;">
-            <span>开启多国 WireGuard 落地 IP 池与 DNS 策略路由</span>
-          </label>
-          <div style="font-size:12px;color:var(--muted);line-height:1.6;">打开开关后，不再把单一 WARP 节点当成固定国家出口，而是将 <code>wg-us.conf</code>（美国 VPS）、<code>wg-jp.conf</code>（日本 VPS）、<code>wg-hk.conf</code>（香港 VPS）、<code>warp.conf</code>（CF 调度）与 <code>direct</code>（国内/CDN 运维直连）组成出口池，再用 DNS + 策略路由把指定域名精确送入对应国家节点。</div>
-        </div>
-      </div>
-
-      <div id="wgMultiCountrySection" style="display:${runtimeSettings.wgMultiCountry ? 'block' : 'none'};margin-bottom:18px;padding:16px;border:1px solid var(--border);border-radius:12px;background:rgba(15,23,42,0.35);">
-        <div class="card-title" style="margin-bottom:10px;">
-          <span>🌐 多国 WireGuard 出口池与 DNS 策略路由控制台</span>
-          <div class="sub-controls">
-            <button class="btn-sm btn-primary" type="button" onclick="saveWgPoolBundle()">⚙️ 保存池设置并生成 sing-box / .conf 套件</button>
-          </div>
-        </div>
-        <div class="meta-grid" style="margin-bottom:12px;">
-          <div class="meta-item">
-            <div class="meta-label">直连分流域名 (direct：国内域名、本地业务、CF 运维)</div>
-            <textarea id="wgDirectDomains" rows="2" placeholder="cn,baidu.com,qq.com,cloudflare.com"></textarea>
-          </div>
-          <div class="meta-item">
-            <div class="meta-label">WARP 专属域名 (warp.conf：Cloudflare 自动调度出口，留空作默认兜底)</div>
-            <textarea id="wgWarpDomains" rows="2" placeholder="例如 spotify.com,twimg.com（可选）"></textarea>
-          </div>
-          <div class="meta-item">
-            <div class="meta-label">未命中规则的默认最终出口 (route.final)</div>
-            <select id="wgFinalPool" class="btn-sm" style="width:100%;">
-              <option value="warp">warp.conf (Cloudflare WARP 调度)</option>
-              <option value="wg-us">wg-us (美国固定 VPS / 地域池)</option>
-              <option value="wg-jp">wg-jp (日本固定 VPS / 地域池)</option>
-              <option value="wg-hk">wg-hk (香港固定 VPS / 地域池)</option>
-              <option value="wg-sg">wg-sg (新加坡固定 VPS / 地域池)</option>
-              <option value="wg-gb">wg-gb (英国固定 VPS / 地域池)</option>
+        <div id="warpRegionSection" class="meta-item" style="border-color:rgba(99,102,241,0.45);">
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:8px;flex-wrap:wrap;">
+            <span style="font-size:13px;font-weight:600;">🌍 WARP 节点落地国家/地区选择</span>
+            <select id="warpRegionSelect" class="btn-sm" onchange="selectWarpRegion(this.value)" aria-label="选择 WARP 落地国家">
+              <option value="">🌐 WARP 默认智能调度 (Cloudflare)</option>
+              ${POPULAR_REGIONS.map((r) => `<option value="${r.code}" ${runtimeSettings.warpRegion === r.code ? 'selected' : ''}>${r.flag} ${escapeHtml(r.name)} (${r.code})</option>`).join('')}
             </select>
-            <div class="help-note">部署在 CF 后面可隐藏源站 IP；有自建 VPS 时粘贴对应国别 .conf 即可锁定固定原生 IP。</div>
           </div>
-        </div>
-        <div id="wgPoolSlotsGrid" class="region-grid" style="margin-bottom:14px;"></div>
-        <div id="wgPoolSaveMsg" class="help-note" style="margin-bottom:10px;"></div>
-
-        <div id="wgPoolOutputWrap" style="display:none;">
-          <div class="card" style="margin:12px 0 0;padding:14px;">
-            <div class="card-title">
-              <span>📦 多国 WireGuard + WSS TLS 1.3 (443) 完整 sing-box 配置 (JSON)</span>
-              <div class="sub-controls">
-                <button class="btn-sm" type="button" onclick="downloadWgPoolJson()">⬇️ 下载 sing-box-wg-pool.json</button>
-                <button class="btn-sm btn-primary" type="button" onclick="copyText('wgPoolSingbox')">复制完整 JSON</button>
-              </div>
-            </div>
-            <textarea id="wgPoolSingbox" rows="14" readonly></textarea>
-            <p class="help-note">已包含：<code>wg-us</code> / <code>wg-jp</code> / <code>wg-hk</code> / <code>warp</code> 独立 DNS 防泄露映射、<code>route.rules</code> 策略路由以及可选的 <code>北极狐-WSS-TLS13-443</code> TCP 443 隧道封装。</p>
-          </div>
-          <div class="card" style="margin:12px 0 0;padding:14px;">
-            <div class="card-title">
-              <span>🗂️ 分国别 .conf 文件预览与 wstunnel TCP 443 封装命令</span>
-              <button class="btn-sm" type="button" onclick="copyText('wgPoolWstunnel')">复制 wstunnel 命令</button>
-            </div>
-            <div id="wgPoolConfDownloads" class="sub-bar" style="margin-bottom:10px;"></div>
-            <textarea id="wgPoolConfPreview" rows="8" readonly style="margin-bottom:10px;"></textarea>
-            <textarea id="wgPoolWstunnel" rows="6" readonly></textarea>
-          </div>
+          <label style="display:flex;align-items:center;gap:8px;font-size:12.5px;color:var(--text);cursor:pointer;margin-bottom:8px;">
+            <input type="checkbox" id="warpStrictRegion" onchange="onWarpOptionChange()" style="width:auto;">
+            <span>严格锁区：仅走所选国家落地出口，不通时不回退到其它地区（防止 IP 漂移）</span>
+          </label>
+          <div id="warpRegionStatus" class="help-note" style="margin-top:0;font-size:12px;"></div>
         </div>
       </div>
 
-      <p style="font-size:13px;color:var(--muted);margin-bottom:14px;">点击右上角「注册 Cloudflare WARP 凭证」可免密申请独立 WARP 凭证并自动带入上方的 <code>warp.conf</code> 池；开启上方 TCP 443 WSS 隧道开关时，导出的 sing-box endpoint 会自动附带 <code>detour</code> 走 HTTPS/TLS 1.3 + WebSocket 隧道。</p>
+      <div id="warpRegionPills" class="filter-bar" style="margin-bottom:12px;"></div>
+
+      <div class="meta-item" style="margin-bottom:14px;">
+        <div class="meta-label" style="color:var(--accent);">📘 使用说明：如何让注册的 WireGuard / WARP 节点使用多国落地 IP？</div>
+        <div style="font-size:12.5px;line-height:1.75;color:var(--text);">
+          <strong>1. 原生 WARP 调度（默认）：</strong>直接点击右上角 <strong>「⚡ 注册 / 生成 WARP 节点」</strong>，即可免费申请独立 WARP 凭证（含标准 <code>.conf</code>、二维码及新版 <code>sing-box</code> JSON）。<br>
+          <strong>2. 像 VLESS 一样切换指定国家落地（美国 / 日本 / 新加坡 / 香港 / 英国 / 埃及等）：</strong>先在 <strong>「🌍 国家落地 IP 切换」</strong> 页为对应国家填好代理出口（SOCKS5/HTTP/ProxyIP），再在上方下拉框或快捷标签中点选目标国家，并保持开启 <strong>「TCP 443 HTTPS/TLS 1.3 + WS 隧道」</strong>！<br>
+          <strong>3. 切换原理与免重注册：</strong>已注册过凭证后，点选任意国家标签会<strong>直接秒切路径</strong>（如 <code>/region=JP?ed=2560</code>）并在 <code>sing-box</code> 配置中附带 <strong>「切换控制」</strong> 与该国专属 WSS 出口，无需重新向 Cloudflare 注册，也不会丢失原密钥。
+        </div>
+      </div>
+
       <div id="warpResult" style="display:none;">
         <div class="warp-result-grid">
           <div>
@@ -494,12 +475,12 @@ body.theme-light .btn-sm,body.theme-light .card>.theme-toggle{background:#fff;co
           <div class="warp-qr-card">
             <div class="meta-label">WireGuard 客户端扫码导入</div>
             <img id="warpQr" class="warp-qr" alt="WireGuard 配置二维码" style="display:none;">
-            <p id="warpQrNote" class="help-note">二维码编码标准 .conf，不含 WARP reserved 字节；如需防 UDP 封锁请使用下方 sing-box WSS TCP 443 配置。</p>
+            <p id="warpQrNote" class="help-note">二维码编码标准 .conf，不含 WARP reserved 字节；如需防 UDP 封锁及国家落地切换请使用下方 sing-box 配置。</p>
           </div>
         </div>
         <div class="card" style="margin:16px 0 0;padding:14px;">
-          <div class="card-title"><span>新版 sing-box WireGuard endpoint 配置（支持 WSS TLS 1.3 443 隧道封装）</span><button class="btn-sm btn-primary" onclick="copyText('warpSingbox')">复制 sing-box JSON</button></div>
-          <textarea id="warpSingbox" rows="18" readonly>生成 WARP 配置后显示；包含 Cloudflare WARP reserved 字节与可选 TCP 443 WSS detour。</textarea>
+          <div class="card-title"><span>新版 sing-box WireGuard endpoint 配置（支持 WSS TLS 1.3 443 隧道 + 多国落地切换）</span><button class="btn-sm btn-primary" onclick="copyText('warpSingbox')">复制 sing-box JSON</button></div>
+          <textarea id="warpSingbox" rows="18" readonly>生成 WARP 配置后显示；包含 Cloudflare WARP reserved 字节、TCP 443 WSS detour 与国家路径切换。</textarea>
           <p class="help-note">保存为独立的 config.json 后运行 sing-box 1.11+（支持 endpoint 与 TCP 443 VLESS WSS detour）；旧版 wireguard outbound 将在 sing-box 1.13 移除。</p>
         </div>
       </div>
@@ -593,12 +574,12 @@ body.theme-light .btn-sm,body.theme-light .card>.theme-toggle{background:#fff;co
       <div style="font-size:13px;line-height:1.85;color:var(--text);">
         <p><strong>🚀 多平台部署支持一览：</strong><br>
         • <strong>Cloudflare Workers</strong>（<code>wrangler.toml</code> + <code>npm run deploy</code>）：原生支持 VLESS / Trojan / Shadowsocks 三协议 WS+TLS、KV/D1 持久化与 <code>PROXYIP</code> 穿透。<br>
-        • <strong>Cloudflare Pages</strong>（构建 <code>npm run build</code> → 输出目录 <code>public</code>，含 <code>public/_worker.js</code>）：与 Workers 完全一致的三协议能力，可在 CDN TLS 1.3 之上直接通过 <code>_worker.js</code> 转发。<br>
-        • <strong>Docker / Docker Compose (+ Caddy 自动 HTTPS)</strong>：采用轻量级原生 <code>node server.mjs</code>（<code>Dockerfile</code>、<code>docker-compose.yml</code>、<code>docker-compose.caddy.yml</code>），完整支持 VLESS / Trojan / Shadowsocks over WebSocket，挂载 <code>/data</code> 卷持久化配置；若不用 CF CDN 直连 VPS，可将 <code>PREFERRED_IPS=direct</code>。<br>
-        • <strong>Vercel</strong>（<code>vercel.json</code> + <code>api/index.js</code>）：可一键部署控制面板、<code>/sub/&lt;UUID&gt;</code> 订阅中心、WARP 注册与真连接/出口 IP 检测接口；因 Vercel 无服务器函数平台不开放入站长期 WebSocket 升级，建议在面板 <code>DOMAIN</code> 填写你绑定的 Cloudflare Workers/Docker 域名共同使用。<br>
+        • <strong>Cloudflare Pages</strong>（构建 <code>npm run build</code> → 输出目录 <code>public</code>，含 <code>public/_worker.js</code> 与 <code>public/_routes.json</code>）：已修复 <code>Sec-WebSocket-Protocol</code> 大头回显与 static 路由拦截问题，与 Workers 享有完全一致的 VLESS / Trojan / Shadowsocks 三协议真连接能力。</p>
+        <p style="margin-top:8px;">• <strong>Docker / Docker Compose (+ Caddy 自动 HTTPS)</strong>：采用轻量级原生 <code>node server.mjs</code>（<code>Dockerfile</code>、<code>docker-compose.yml</code>、<code>docker-compose.caddy.yml</code>），完整支持三协议 WebSocket，挂载 <code>/data</code> 卷持久化配置；若不用 CF CDN 直连 VPS，可将 <code>PREFERRED_IPS=direct</code>。<br>
+        • <strong>Vercel</strong>（<code>vercel.json</code> + <code>api/index.js</code>）：可一键部署控制面板、<code>/sub/&lt;UUID&gt;</code> 订阅中心、WARP 注册与真连接/出口 IP 检测接口；因 Vercel 无服务器函数平台不开放入站长期 WebSocket 升级，建议在面板 <code>DOMAIN</code> 填写你绑定的 Cloudflare Workers/Pages 或 Docker 域名共同使用。<br>
         • <strong>Render / Railway / Fly.io / Zeabur / Node VPS</strong>：已内置 <code>render.yaml</code>、<code>railway.json</code>、<code>fly.toml</code>，均直接运行 <code>node server.mjs</code>（端口默认 <code>8787</code>）。</p>
-        <p style="margin-top:8px;"><strong>🔐 三协议 + 抗封锁架构：</strong>入站同端口自动识别 <strong>VLESS</strong>、<strong>Trojan</strong>（SHA-224）与 <strong>Shadowsocks</strong>（AEAD <code>aes-128-gcm</code> + <code>v2ray-plugin</code>），固定 <code>alpn=http/1.1</code>，全部流量走 HTTPS/TLS 1.3 + WebSocket 隧道，避免原生 WireGuard UDP 端口被封锁的问题。</p>
-        <p style="margin-top:8px;"><strong>必配与存储说明：</strong>部署时<strong>必须配置</strong> <code>UUID</code> 与 <code>PASSWORD</code>（Secret）；Cloudflare 环境不绑定 <code>KV</code> 也可运行全部代理与 10 个优选 IP 节点，绑定 <code>KV</code>（或 Docker 挂载 <code>/data</code>）后可在线修改密码与持久化保存大陆优选、PROXYIP 与各国落地 IP。</p>
+        <p style="margin-top:8px;"><strong>🔐 三协议真连接与抗封锁内核：</strong>同端口自动识别 <strong>VLESS</strong>（0-RTT Early Data）、<strong>Trojan</strong>（SHA-224）与 <strong>Shadowsocks</strong>（AEAD <code>aes-128-gcm</code> + <code>v2ray-plugin</code> 分片保护），内置 <code>PROXYIP</code> DoH 多 IP 池展开与 Cloudflare IPv4 直连快速切线；WARP 选区支持 <strong>HTTPS/TLS 1.3 + WebSocket 443</strong> 封装与一键切换 12 国落地 IP。</p>
+        <p style="margin-top:8px;"><strong>必配与 KV/数据库指示灯说明：</strong>部署时<strong>必须配置</strong> <code>UUID</code> 与 <code>PASSWORD</code>（Secret）；顶部状态指示灯会实时探测 <code>KV</code> 与 <code>D1 数据库</code> 是否真正连通（绿色代表可用，灰色表示未绑定可免库运行，绑定后可永久保存改密、优选配置与国家落地 IP）。</p>
       </div>
     </div>
   </div>
@@ -635,16 +616,8 @@ const DEFAULT_PREFERRED_TEXT=${JSON.stringify(defaultPreferredText)};
 const RAW_WS_PATH=${JSON.stringify(wsPath || '/?ed=2560')};
 const TEST_WS_PATH=RAW_WS_PATH.startsWith('/')?RAW_WS_PATH:('/'+RAW_WS_PATH);
 const SUB_PREFIX=${JSON.stringify(subPrefix)};
-const INITIAL_WG_POOL_CONFIG=${JSON.stringify(
-  (() => {
-    try {
-      return runtimeSettings.wgPoolConfig ? JSON.parse(runtimeSettings.wgPoolConfig) : DEFAULT_WG_POOL_CONFIG;
-    } catch {
-      return DEFAULT_WG_POOL_CONFIG;
-    }
-  })(),
-)};
-let wgPoolState = INITIAL_WG_POOL_CONFIG;
+const WARP_REGIONS=${JSON.stringify(POPULAR_REGIONS)};
+let selectedWarpRegion=${JSON.stringify(runtimeSettings.warpRegion || '')};
 let lastWarpProfile = null;
 let allNodes = [];
 let allSsNodes = [];
@@ -701,6 +674,37 @@ function filterRegion(code,button){
   renderSsNodes();
 }
 
+function applyStorageHealth(health){
+  if(!health || typeof health !== 'object') return;
+  const setIndicator = (dotId, textId, item) => {
+    const dot = document.getElementById(dotId);
+    const txt = document.getElementById(textId);
+    if(!item) return;
+    if(dot){
+      dot.className = 'status-dot ' + (item.state === 'connected' ? 'dot-ok' : item.state === 'error' ? 'dot-err' : 'dot-idle');
+    }
+    if(txt){
+      txt.textContent = item.label || '未知状态';
+      txt.style.color = item.state === 'connected' ? 'var(--green)' : item.state === 'error' ? 'var(--red)' : 'var(--muted)';
+    }
+  };
+  setIndicator('kvStatusDot', 'kvStatusText', health.kv);
+  setIndicator('dbStatusDot', 'dbStatusText', health.db);
+}
+
+async function refreshStorageHealth(){
+  try{
+    const res = await fetch('${base}/api/storage-health');
+    const data = await res.json();
+    if(data && data.ok){
+      applyStorageHealth(data);
+      showToast('KV / 数据库状态已刷新');
+    }
+  }catch(e){
+    showToast('存储状态探测失败: ' + e.message);
+  }
+}
+
 async function loadNodes(){
   const container = document.getElementById('nodeList');
   container.innerHTML = '正在生成多区域 VLESS / Trojan / Shadowsocks 节点列表…';
@@ -713,6 +717,7 @@ async function loadNodes(){
     allNodes = [...(data.items || []), ...(data.trojan || []), ...(data.shadowsocks || [])];
     allSsNodes = data.shadowsocks || [];
     allRegions = data.regions || [];
+    if(data.storageHealth) applyStorageHealth(data.storageHealth);
     const badge = document.getElementById('nodeCountBadge');
     if(badge) badge.textContent = String(allNodes.length);
     const ssBadge = document.getElementById('ssCountBadge');
@@ -725,6 +730,7 @@ async function loadNodes(){
     renderRegionFilters();
     renderRegionGrid();
     renderBuiltinProxyIPs();
+    renderWarpRegionPills();
     renderNodes();
     renderSsNodes();
   }catch(e){
@@ -1273,6 +1279,123 @@ async function copyText(elemId){
 }
 
 let warpLinkCache = '';
+
+function updateWarpStatusBanner(){
+  const el = document.getElementById('warpRegionStatus');
+  if(!el) return;
+  const wssEnabled = document.getElementById('cfgWgWssTunnel')?.checked !== false;
+  const strictEnabled = Boolean(document.getElementById('warpStrictRegion')?.checked);
+  const meta = WARP_REGIONS.find((r) => r.code === selectedWarpRegion);
+  const configuredMap = new Map(allRegions.map((r) => [r.code, r]));
+  const regInfo = selectedWarpRegion ? configuredMap.get(selectedWarpRegion) : null;
+  if(!meta){
+    el.style.color = 'var(--muted)';
+    el.textContent = '当前模式：Cloudflare WARP 默认就近调度' + (wssEnabled ? ' + TCP 443 WSS TLS 1.3 封装' : '（原生 UDP 2408）');
+    return;
+  }
+  const hasExit = Boolean(regInfo && regInfo.configured);
+  el.style.color = hasExit ? 'var(--green)' : 'var(--yellow)';
+  el.textContent = '已选落地：' + meta.flag + ' ' + meta.name + ' (' + meta.code + ') · ' +
+    (hasExit ? ('已复用 ' + regInfo.exitType.toUpperCase() + ' 独立落地') : '未绑定独立落地（可前往「🌍 国家落地 IP 切换」绑定）') +
+    (strictEnabled ? ' · 严格锁区' : '') +
+    (wssEnabled ? ' · WSS 443 隧道' : '');
+}
+
+function renderWarpRegionPills(){
+  const container = document.getElementById('warpRegionPills');
+  if(!container) return;
+  const configuredSet = new Set(allRegions.filter((r) => r.configured).map((r) => r.code));
+  const pills = [
+    '<span style="font-size:12px;color:var(--muted);">WARP 快捷切换国家：</span>',
+    \`<span class="pill \${selectedWarpRegion===''?'active':''}" onclick="selectWarpRegion('')">🌐 WARP 自动</span>\`
+  ];
+  for(const r of WARP_REGIONS){
+    const active = selectedWarpRegion === r.code ? 'active' : '';
+    const mark = configuredSet.has(r.code) ? ' · 已配落地' : '';
+    pills.push(\`<span class="pill \${active}" onclick="selectWarpRegion('\${r.code}')">\${r.flag} \${escapeMarkup(r.name)}\${mark}</span>\`);
+  }
+  container.innerHTML = pills.join('');
+  const sel = document.getElementById('warpRegionSelect');
+  if(sel) sel.value = selectedWarpRegion;
+  updateWarpStatusBanner();
+}
+
+function applyWarpBundle(data){
+  lastWarpProfile = {
+    endpoint: data.endpoint,
+    v4: data.v4,
+    v6: data.v6,
+    peerPublicKey: data.peerPublicKey,
+    privateKey: data.privateKey,
+    reserved: data.reserved,
+  };
+  const confArea = document.getElementById('warpConf');
+  const conf = data.wireguardConf || data.conf || '';
+  if(confArea) confArea.value = conf || '生成响应中缺少 WireGuard 配置，请重试。';
+  const sbArea = document.getElementById('warpSingbox');
+  if(sbArea) sbArea.value = data.singbox || '响应中缺少新版 sing-box 配置。';
+  warpLinkCache = data.wireguardLink || data.link || '';
+  const qr = document.getElementById('warpQr');
+  const note = document.getElementById('warpQrNote');
+  if(data.qrSvg && qr){
+    qr.src = 'data:image/svg+xml;charset=utf-8,' + encodeURIComponent(data.qrSvg);
+    qr.style.display = 'block';
+    if(note) note.innerText = '二维码编码标准 .conf，不含 WARP reserved 字节；如需 TCP 443 WSS 抗封锁与多国落地切换请使用下方 sing-box 配置。';
+  }else if(qr){
+    qr.removeAttribute('src');
+    qr.style.display = 'none';
+    if(note) note.innerText = '二维码生成失败，请复制 .conf 文件导入。';
+  }
+  updateWarpStatusBanner();
+}
+
+async function rebuildWarpProfile(){
+  const wssTunnel = document.getElementById('cfgWgWssTunnel')?.checked !== false;
+  const strictRegion = Boolean(document.getElementById('warpStrictRegion')?.checked);
+  if(!lastWarpProfile){
+    try{
+      await fetch('${base}/api/settings', {
+        method: 'POST',
+        headers: {'content-type': 'application/json'},
+        body: JSON.stringify({ wgWssTunnel: wssTunnel, warpRegion: selectedWarpRegion }),
+      });
+    }catch{}
+    updateWarpStatusBanner();
+    return;
+  }
+  try{
+    const res = await fetch('${base}/api/warp', {
+      method: 'POST',
+      headers: {'content-type': 'application/json'},
+      body: JSON.stringify({
+        profile: lastWarpProfile,
+        region: selectedWarpRegion,
+        strictRegion,
+        wssTunnel,
+      }),
+    });
+    const data = await res.json();
+    if(data.ok){
+      applyWarpBundle(data);
+      const meta = WARP_REGIONS.find((r) => r.code === selectedWarpRegion);
+      showToast(meta ? ('已切换 WARP 落地为 ' + meta.flag + ' ' + meta.name) : '已切换为 WARP 智能调度');
+    }
+  }catch(e){
+    showToast('切换 WARP 落地失败: ' + e.message);
+  }
+}
+
+function selectWarpRegion(code){
+  selectedWarpRegion = code || '';
+  renderWarpRegionPills();
+  rebuildWarpProfile();
+}
+
+function onWarpOptionChange(){
+  updateWarpStatusBanner();
+  rebuildWarpProfile();
+}
+
 async function genWarp(){
   const resultDiv = document.getElementById('warpResult');
   const confArea = document.getElementById('warpConf');
@@ -1285,35 +1408,16 @@ async function genWarp(){
   document.getElementById('warpQrNote').innerText = '正在生成配置二维码…';
   try{
     const wssEnabled = document.getElementById('cfgWgWssTunnel')?.checked !== false;
-    const res = await fetch('${base}/api/warp?wss=' + (wssEnabled ? '1' : '0'));
+    const strictEnabled = Boolean(document.getElementById('warpStrictRegion')?.checked);
+    const qs = new URLSearchParams({
+      wss: wssEnabled ? '1' : '0',
+      region: selectedWarpRegion || '',
+      strict: strictEnabled ? '1' : '0',
+    });
+    const res = await fetch('${base}/api/warp?' + qs.toString());
     const data = await res.json();
     if(data.ok){
-      lastWarpProfile = {
-        endpoint: data.endpoint,
-        v4: data.v4,
-        v6: data.v6,
-        peerPublicKey: data.peerPublicKey,
-        privateKey: data.privateKey,
-        reserved: data.reserved,
-      };
-      const conf = data.wireguardConf || data.conf || '';
-      confArea.value = conf || '生成响应中缺少 WireGuard 配置，请重试。';
-      document.getElementById('warpSingbox').value = data.singbox || '响应中缺少新版 sing-box 配置。';
-      warpLinkCache = data.wireguardLink || data.link || '';
-      const qr = document.getElementById('warpQr');
-      const note = document.getElementById('warpQrNote');
-      if(data.qrSvg){
-        qr.src = 'data:image/svg+xml;charset=utf-8,' + encodeURIComponent(data.qrSvg);
-        qr.style.display = 'block';
-        note.innerText = '二维码编码标准 .conf，不含 WARP reserved 字节；如需 TCP 443 WSS 抗封锁隧道请用下方 sing-box 配置。';
-      }else{
-        qr.removeAttribute('src');
-        qr.style.display = 'none';
-        note.innerText = '二维码生成失败，请复制 .conf 文件导入。';
-      }
-      if(document.getElementById('cfgWgMultiCountry')?.checked){
-        saveWgPoolBundle(true);
-      }
+      applyWarpBundle(data);
     }else{
       confArea.value = '生成失败: ' + (data.error || '未知错误');
       document.getElementById('warpSingbox').value = '生成失败，请查看上方错误信息并重试。';
@@ -1337,179 +1441,7 @@ function copyWarpLink(){
   }
 }
 
-function renderWgPoolControls(){
-  const dirEl = document.getElementById('wgDirectDomains');
-  const warpEl = document.getElementById('wgWarpDomains');
-  const finalEl = document.getElementById('wgFinalPool');
-  const grid = document.getElementById('wgPoolSlotsGrid');
-  if(!grid || !wgPoolState) return;
-  if(dirEl) dirEl.value = wgPoolState.directDomains || '';
-  if(warpEl) warpEl.value = wgPoolState.warpDomains || '';
-  if(finalEl && wgPoolState.finalPool) finalEl.value = wgPoolState.finalPool;
-  const slots = Array.isArray(wgPoolState.slots) ? wgPoolState.slots : [];
-  grid.innerHTML = slots.map((s) => \`
-    <div class="region-card">
-      <div class="region-head">
-        <label style="display:flex;align-items:center;gap:6px;margin:0;cursor:pointer;color:var(--text);">
-          <input type="checkbox" id="wg-slot-en-\${s.code}" \${s.enabled ? 'checked' : ''} style="width:auto;">
-          <span>\${escapeMarkup(s.label || s.tag)}</span>
-        </label>
-        <select class="btn-sm" id="wg-slot-mode-\${s.code}" style="padding:4px 6px;font-size:11px;">
-          <option value="vps" \${s.mode !== 'cf' ? 'selected' : ''}>固定 VPS .conf</option>
-          <option value="cf" \${s.mode === 'cf' ? 'selected' : ''}>CF Edge WSS 回退</option>
-        </select>
-      </div>
-      <div class="meta-label" style="margin-bottom:4px;">快捷粘贴 \${escapeMarkup(s.tag)}.conf（自动解析 Endpoint / 公私钥）：</div>
-      <textarea id="wg-slot-paste-\${s.code}" rows="2" placeholder="粘贴服务端生成的 \${escapeMarkup(s.tag)}.conf 内容可自动填充下方字段…" onchange="parseWgSlotConf('\${s.code}')"></textarea>
-      <div style="display:grid;grid-template-columns:1fr 1fr;gap:6px;margin-top:6px;">
-        <input class="region-input" style="margin:0;" id="wg-slot-ep-\${s.code}" placeholder="Endpoint (ip:51820)" value="\${escapeMarkup(s.endpoint || '')}">
-        <input class="region-input" style="margin:0;" id="wg-slot-addr-\${s.code}" placeholder="Address (10.8.0.2/32)" value="\${escapeMarkup(s.address || '')}">
-      </div>
-      <div style="display:grid;grid-template-columns:1fr 1fr;gap:6px;margin-top:6px;">
-        <input class="region-input" style="margin:0;" id="wg-slot-pub-\${s.code}" placeholder="Peer PublicKey" value="\${escapeMarkup(s.publicKey || '')}">
-        <input class="region-input" style="margin:0;" id="wg-slot-priv-\${s.code}" placeholder="Interface PrivateKey" value="\${escapeMarkup(s.privateKey || '')}">
-      </div>
-      <div class="meta-label" style="margin:6px 0 4px;">走此国家池的策略路由域名后缀（逗号分隔）：</div>
-      <input class="region-input" style="margin:0;" id="wg-slot-dom-\${s.code}" placeholder="例如 openai.com,netflix.com" value="\${escapeMarkup(s.domains || '')}">
-    </div>
-  \`).join('');
-}
-
-async function parseWgSlotConf(code){
-  const raw = document.getElementById('wg-slot-paste-' + code)?.value || '';
-  if(!raw.trim()) return;
-  try{
-    const res = await fetch('${base}/api/wg-pool', {
-      method: 'POST',
-      headers: {'content-type': 'application/json'},
-      body: JSON.stringify({ action: 'parse', conf: raw }),
-    });
-    const d = await res.json();
-    if(d.ok && d.parsed){
-      const p = d.parsed;
-      if(p.endpoint) document.getElementById('wg-slot-ep-' + code).value = p.endpoint;
-      if(p.address) document.getElementById('wg-slot-addr-' + code).value = p.address;
-      if(p.publicKey) document.getElementById('wg-slot-pub-' + code).value = p.publicKey;
-      if(p.privateKey) document.getElementById('wg-slot-priv-' + code).value = p.privateKey;
-      document.getElementById('wg-slot-en-' + code).checked = true;
-      showToast('已解析 wg-' + code.toLowerCase() + '.conf 并填入表单');
-    }
-  }catch(e){
-    showToast('解析 .conf 失败: ' + e.message);
-  }
-}
-
-function collectWgPoolState(){
-  const slots = (Array.isArray(wgPoolState?.slots) ? wgPoolState.slots : []).map((s) => ({
-    ...s,
-    enabled: Boolean(document.getElementById('wg-slot-en-' + s.code)?.checked),
-    mode: document.getElementById('wg-slot-mode-' + s.code)?.value === 'cf' ? 'cf' : 'vps',
-    endpoint: (document.getElementById('wg-slot-ep-' + s.code)?.value || '').trim(),
-    address: (document.getElementById('wg-slot-addr-' + s.code)?.value || s.address || '10.8.0.2/32').trim(),
-    publicKey: (document.getElementById('wg-slot-pub-' + s.code)?.value || '').trim(),
-    privateKey: (document.getElementById('wg-slot-priv-' + s.code)?.value || '').trim(),
-    domains: (document.getElementById('wg-slot-dom-' + s.code)?.value || '').trim(),
-  }));
-  return {
-    directDomains: (document.getElementById('wgDirectDomains')?.value || '').trim(),
-    warpDomains: (document.getElementById('wgWarpDomains')?.value || '').trim(),
-    finalPool: document.getElementById('wgFinalPool')?.value || 'warp',
-    slots,
-  };
-}
-
-let cachedWgConfFiles = [];
-function renderWgBundleOutput(bundle){
-  const wrap = document.getElementById('wgPoolOutputWrap');
-  if(!wrap || !bundle) return;
-  wrap.style.display = 'block';
-  const sbEl = document.getElementById('wgPoolSingbox');
-  if(sbEl) sbEl.value = bundle.singbox || '';
-  const wsEl = document.getElementById('wgPoolWstunnel');
-  if(wsEl) wsEl.value = bundle.wstunnelCommands || '';
-  cachedWgConfFiles = Array.isArray(bundle.confFiles) ? bundle.confFiles : [];
-  const bar = document.getElementById('wgPoolConfDownloads');
-  if(bar){
-    bar.innerHTML = cachedWgConfFiles.map((f, idx) => \`
-      <button class="btn-sm \${f.configured ? 'btn-primary' : ''}" type="button" onclick="selectWgConfFile(\${idx})">\${escapeMarkup(f.filename)}</button>
-    \`).join('');
-  }
-  if(cachedWgConfFiles.length) selectWgConfFile(0);
-}
-
-function selectWgConfFile(idx){
-  const file = cachedWgConfFiles[idx];
-  const prev = document.getElementById('wgPoolConfPreview');
-  if(prev && file){
-    prev.value = '# ' + file.filename + '\\n' + file.content;
-  }
-}
-
-function downloadWgPoolJson(){
-  const text = document.getElementById('wgPoolSingbox')?.value || '';
-  if(!text) return;
-  const blob = new Blob([text], { type: 'application/json;charset=utf-8' });
-  const a = document.createElement('a');
-  a.href = URL.createObjectURL(blob);
-  a.download = 'beijihu-wg-multipool-singbox.json';
-  document.body.appendChild(a);
-  a.click();
-  document.body.removeChild(a);
-  URL.revokeObjectURL(a.href);
-  showToast('已开始下载 WireGuard 多国池 config.json');
-}
-
-function onWgModeToggle(){
-  const multi = Boolean(document.getElementById('cfgWgMultiCountry')?.checked);
-  const sec = document.getElementById('wgMultiCountrySection');
-  if(sec) sec.style.display = multi ? 'block' : 'none';
-  saveWgPoolBundle(true);
-}
-
-async function saveWgPoolBundle(silent){
-  const wgWssTunnel = Boolean(document.getElementById('cfgWgWssTunnel')?.checked);
-  const wgMultiCountry = Boolean(document.getElementById('cfgWgMultiCountry')?.checked);
-  const nextPool = collectWgPoolState();
-  wgPoolState = nextPool;
-  const msg = document.getElementById('wgPoolSaveMsg');
-  try{
-    const res = await fetch('${base}/api/wg-pool', {
-      method: 'POST',
-      headers: {'content-type': 'application/json'},
-      body: JSON.stringify({
-        wgWssTunnel,
-        wgMultiCountry,
-        wgPoolConfig: nextPool,
-        warpProfile: lastWarpProfile,
-      }),
-    });
-    const d = await res.json();
-    if(d.ok){
-      if(d.settings && d.settings.wgPoolConfig){
-        try{ wgPoolState = JSON.parse(d.settings.wgPoolConfig); }catch{}
-      }
-      if(d.bundle) renderWgBundleOutput(d.bundle);
-      if(msg){
-        msg.style.color = 'var(--green)';
-        msg.textContent = '已保存 WireGuard 隧道与多国池配置 (存储于 ' + d.backend + ')，共 ' + (d.bundle?.summary?.totalPools || 0) + ' 个出口池';
-      }
-      if(!silent) showToast('WireGuard 多国池配置已保存并生成');
-    }else if(msg){
-      msg.style.color = 'var(--red)';
-      msg.textContent = d.error || '保存失败';
-    }
-  }catch(e){
-    if(msg){
-      msg.style.color = 'var(--red)';
-      msg.textContent = '保存异常: ' + e.message;
-    }
-  }
-}
-
-renderWgPoolControls();
-if(document.getElementById('cfgWgMultiCountry')?.checked){
-  saveWgPoolBundle(true);
-}
+renderWarpRegionPills();
 
 async function updatePassword(){
   const pass = document.getElementById('newPass').value;
