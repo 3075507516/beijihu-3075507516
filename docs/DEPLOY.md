@@ -1,6 +1,6 @@
 # 北极狐：最新部署、PROXYIP 教程、多国落地切换与多平台使用指南
 
-本文适用于当前最新版本，完整涵盖 **VLESS / Trojan / Shadowsocks (AEAD + v2ray-plugin) + WebSocket + TLS 1.3 三协议（默认 10 个优选 IP 节点）**、**10 个内置可选 `PROXYIP` 与自获取教程**、**VLESS 国家落地 IP 更换指南**、以及 **Cloudflare Workers / Pages、Docker / Caddy、Vercel、Render、Railway、Fly.io** 多平台部署方案。
+本文适用于当前最新版本，完整涵盖 **VLESS / Shadowsocks (AEAD + v2ray-plugin) + WebSocket + TLS 1.3 / ECH（默认 10 优选 IP + 一键随机优选）**、**10 个内置可选 `PROXYIP` 与自获取教程**、**12 国独立落地 IP 更换指南**、**安卓 `sing-box` / `Karing` / `NekoBox` / `v2rayNG` 独立 JSON 导出**，以及 **Cloudflare Workers / Pages、Docker / Caddy、Vercel、Render、Railway、Fly.io** 多平台部署方案。
 
 ---
 
@@ -10,49 +10,23 @@
 
 | 配置项 | 类型 | 是否必须 | 说明 |
 |---|---|---|---|
-| **`UUID`** | 加密变量 (Secret) | **必须配置** | 标准 36 位 UUIDv4（例如 `86c50e3a-5b87-49dd-bd20-03c7f2735e40`）。用于 VLESS 客户端握手鉴权、默认 Trojan/SS 派生密码与订阅路径 `/sub/<UUID>` 验证。**本仓库无内置兜底 UUID，未配置或格式错误会直接返回 503。** |
+| **`UUID`** | 加密变量 (Secret) | **必须配置** | 标准 36 位 UUIDv4（例如 `86c50e3a-5b87-49dd-bd20-03c7f2735e40`）。用于 VLESS 客户端握手鉴权、默认 Shadowsocks 派生密码与订阅路径 `/sub/<UUID>` 验证。**本仓库无内置兜底 UUID，未配置或格式错误会直接返回 503。** |
 | **`PASSWORD`** | 加密变量 (Secret) | **必须配置** | 管理控制台登录密码。请设置高强度唯一密码（不要使用 `admin` 等弱密码）。**即使后续绑定了 KV、D1 或本地磁盘存储，在存储尚未写入密码前也必须配置 `PASSWORD`，否则无法首次登录。** |
 
 > 快捷生成 UUID：`node -e "console.log(crypto.randomUUID())"`，或在部署后打开登录页点击「重新生成」并复制。
 
 ---
 
-### 2. 单独说明：是否需要绑定 KV？KV 和 UUID 是什么关系？
+### 2. 单独说明：是否需要绑定 KV / 数据库？与 UUID 是什么关系？
 
-很多人容易把 **`UUID`** 和 **`KV`** 混淆，两者作用完全不同，**不能互相替代**：
-
-- **`UUID` 是身份鉴权密钥（Secret 环境变量）**：
-  - **必须配置**。就像你的门锁密码，用于验证哪些代理客户端和订阅链接被允许连接。
-  - 在 Cloudflare 只需添加为环境变量/Secret；在 Docker/Render/Railway/Vercel 只需写入环境变量，无需建库。
-
-- **`KV` 是持久化键值存储（Cloudflare KV Binding / Docker `/data/kv.json`）**：
-  - **不是强制必选**！不绑定 KV，三协议代理隧道、默认 10 个优选 IP 节点生成、订阅导出（VLESS / Trojan / Shadowsocks）、环境变量落地配置（`EXIT_US` 等）、内置 10 个 `PROXYIP` 穿透、出口 IP 检测和抗探测伪装都可以正常使用。
-  - **但在以下场景强烈建议启用持久化（Cloudflare 绑定 `KV` / `D1` 数据库 / Docker 挂载 `/data` 卷）**：
-    1. 在网页控制台 **「🌍 国家落地 IP 切换」** 中**在线填写或切换美国、日本、新加坡、香港、英国、埃及等各国落地 IP 并永久保存**。
-    2. 在网页控制台 **「🇨🇳 大陆可用与真连接」** 中保存自定义 `DOMAIN`、`PREFERRED_IPS`、一键选中的 `PROXYIP`，以及 **腾讯云 CDN / 阿里云 CDN** 加速域名配置。
-    3. 在网页控制台 **「🛡️ WireGuard / WARP 隧道」** 中**跨设备云端双向同步保存与删除 WireGuard / 新版 `sing-box` 历史记录**，以及在线保存 **WARP 默认智能调度「避开指定国家落地 IP」国家代码列表**。
-    4. 在网页控制台 **「⚙️ 设置」** 中**在线修改面板登录密码**。
-
-> **关于新功能的 KV / 数据库（D1）必选说明**：
-> - **WireGuard 与新版 `sing-box` 历史记录**：**无需 KV/D1 也能在当前浏览器本地 (`localStorage`) 正常保存、载入、下载和删除**；若希望多端（手机与电脑、不同浏览器）云端同步且防清缓存丢失，建议绑定 `KV` 或 `D1` (`DB`)。
-> - **WARP 默认智能调度避开国家代码**：**不强制要求 KV/D1**。既可通过环境变量 `WARP_AVOID_REGIONS=CN,HK` 零库永久生效，也可在网页面板直接保存；若要在网页端跨重启永久留存该设置，同样建议绑定 `KV` 或 `D1`。
-
-#### 如何绑定 Cloudflare KV（二选一）
-
-- **方式 A：Cloudflare 控制台图形化绑定（最简单）**
-  1. 进入 Cloudflare Dashboard → **Storage & Databases → KV**，点击 **Create a namespace**（例如 `baijihu-kv`）。
-  2. 进入你的 Worker / Pages → **Settings → Bindings → Add → KV Namespace**。
-  3. **Variable name（绑定变量名）必须严格填写为 `KV`**（全大写），Namespace 选择刚创建的 `baijihu-kv`，保存并部署。
-
-- **方式 B：`wrangler.toml` 绑定**
-  1. 运行 `npx wrangler kv namespace create KV` 获取输出的 `id`。
-  2. 打开仓库根目录 `wrangler.toml`，取消注释并填入你的 `id`：
-     ```toml
-     [[kv_namespaces]]
-     binding = "KV"
-     id = "替换为你的KV_NAMESPACE_ID"
-     ```
-  3. 执行 `npm run deploy` 发布生效。
+- **`UUID` 是身份鉴权密钥（Secret 环境变量）**：**必须配置**，用于代理客户端与订阅路径验证。
+- **`KV` / `D1 数据库 (DB)` 是持久化存储（推荐但非强制）**：
+  - **不绑定 KV / D1 时**：代理转发、10 个优选 IP、环境变量预设（`EXIT_US` 等、`WARP_REGION`、`WARP_AVOID_REGIONS`、`ENABLE_ECH`、`RANDOM_PREFERRED`）、以及浏览器本地 WireGuard 历史缓存均可直接使用。
+  - **需要绑定 `KV` 或 `D1 数据库`（Docker 挂载 `/data` 卷）的场景**：
+    1. 在网页控制台 **「🌍 国家落地 IP 切换」** 在线保存/修改 12 国出口（供 VLESS / Shadowsocks 与 **WireGuard / 四款安卓客户端多国落地**共同调用）；
+    2. 在网页控制台永久保存 **ECH 开关**、**一键随机优选**、自定义 `DOMAIN` / `WS_PATH` / `PREFERRED_IPS` / `PROXYIP` 与腾讯云/阿里云 CDN；
+    3. 在网页控制台跨设备同步与永久保存 **WireGuard / 多客户端 JSON 历史记录** 与 **WARP 避开国家列表**；
+    4. 在线修改面板登录密码。
 
 > 存储读取优先级：**D1 数据库 (`DB`) → KV / 磁盘 KV (`KV`) → 环境变量 (`PASSWORD` / `EXIT_*` / `PROXYIP`)**。
 
@@ -158,8 +132,8 @@ Docker 版运行 `server.mjs`，直接由你的 VPS 网卡发起 TCP 出站，**
 
 ### 2. Shadowsocks 节点（已替换原 SOCKS 节点）
 - 原先的本地桥接 SOCKS 页面已全面升级为 **原生 Shadowsocks (`aes-128-gcm` + `v2ray-plugin` WebSocket + TLS 1.3)**。
-- 服务器会在同一端口自动识别 **VLESS**、**Trojan** 与 **Shadowsocks AEAD**，复用完全相同的多级故障转移、`PROXYIP` CDN 穿透、NAT64 与国家落地出口引擎。
-- 默认 Shadowsocks 连接密码与 `TROJAN_PASSWORD` / `UUID` 保持一致；如需独立密码，可配置环境变量 `SS_PASSWORD`。
+- 服务器会在同一端口自动识别 **VLESS** 与 **Shadowsocks AEAD**，复用完全相同的多级故障转移、`PROXYIP` CDN 穿透、NAT64 与国家落地出口引擎。
+- 默认 Shadowsocks 连接密码与 `UUID` 保持一致（并兼容旧环境变量 `TROJAN_PASSWORD`）；如需独立密码，可配置环境变量 `SS_PASSWORD`。
 - 支持导出标准 SIP002 `ss://` 链接、订阅 `?type=ss` / `?type=all`、**Clash Meta (Mihomo)** YAML 与 **sing-box** 完整配置（含本地 `127.0.0.1:2080` HTTP 与 `127.0.0.1:1080` SOCKS5 入口）。
 
 ---
@@ -203,7 +177,7 @@ Docker 版运行 `server.mjs`，直接由你的 VPS 网卡发起 TCP 出站，**
 
 ---
 
-## 六、VLESS / Trojan / Shadowsocks 节点如何更换国家落地 IP？
+## 六、VLESS / Shadowsocks 节点如何更换国家落地 IP？
 
 所有节点默认通过部署节点直接出站；当你需要让某个 VLESS 节点固定显示为 **美国 / 日本 / 新加坡 / 香港 / 英国 / 埃及** 等国家住宅或纯净 IP（解决 TikTok、GPT、流媒体或银行风控检测）时，按以下任意一种方式即可完成切换：
 
@@ -274,7 +248,7 @@ Docker 版运行 `server.mjs`，直接由你的 VPS 网卡发起 TCP 出站，**
 
 ### 2. WireGuard vs. VLESS 性能与抗封锁详细对比
 
-| 对比维度 | WireGuard (原生 UDP / WARP) | VLESS + WebSocket + TLS 1.3 (含 Trojan / SS) |
+| 对比维度 | WireGuard (原生 UDP / WARP) | VLESS + WebSocket + TLS 1.3 (含 Shadowsocks) |
 |---|---|---|
 | **协议加密与开销** | 内核态 UDP + ChaCha20-Poly1305，头部轻量，几乎零协议冗余 | TCP 443 + TLS 1.3 + WebSocket 帧封装，与普通浏览器访问完全同构 |
 | **峰值吞吐与 CPU 占用** | **极高**：千兆带宽跑满轻松，低功耗设备/路由器 CPU 占用最小 | **高**：百兆至数百兆日常及 4K/8K 视频无压力，TLS 握手与分帧开销略高于原生 WG |
@@ -305,7 +279,7 @@ Docker 版运行 `server.mjs`，直接由你的 VPS 网卡发起 TCP 出站，**
      - **阿里云 CDN / ESA 加速域名 (`ALIYUN_CDN_DOMAIN`)** 与可选 **阿里云优选节点 IP (`ALIYUN_CDN_IPS`)**。
 3. **关键兼容性说明（为什么腾讯云/阿里云节点自动去掉 `?ed=2560`？）**：
    - Cloudflare 支持在 WebSocket 握手头 `Sec-WebSocket-Protocol` 携带 Early Data（`?ed=2560`），但**腾讯云 CDN / EdgeOne 与阿里云 CDN / ESA 的安全防护策略通常会把超大 base64 `Sec-WebSocket-Protocol` 判为畸形请求并直接阻断握手**。
-   - 本项目在为 **腾讯云 CDN** 与 **阿里云 CDN** 生成 **VLESS / Trojan / Shadowsocks** 链接及 `sing-box` / `Clash` 配置时，会**自动移除 `?ed=2560` 与 `max_early_data` / `early_data_header_name`**，同时完整保留 `WebSocket + TLS 1.3 + alpn=http/1.1` 与各自对应的 `SNI / Host`，确保国内 CDN 节点 100% 握手成功建立有效真连接。
+   - 本项目在为 **腾讯云 CDN** 与 **阿里云 CDN** 生成 **VLESS / Shadowsocks** 链接及 `sing-box` / `Karing` / `NekoBox` / `v2rayNG` / `Clash` 配置时，会**自动移除 `?ed=2560` 与 `max_early_data` / `early_data_header_name`**，同时完整保留 `WebSocket + TLS 1.3 + alpn=http/1.1` 与各自对应的 `SNI / Host`，确保国内 CDN 节点 100% 握手成功建立有效真连接。
 
 ---
 
@@ -319,8 +293,7 @@ Docker 版运行 `server.mjs`，直接由你的 VPS 网卡发起 TCP 出站，**
 | `DOMAIN` | 选填 (大陆必设) | 当前请求域名 | TLS SNI 与 WS Host（强烈建议填已绑定的自有域名） |
 | `PREFERRED_IPS` | 选填 | 内置 10 个 CF 优选 IP | 优选接入入口，格式 `IP:端口#备注`（逗号/换行分隔）；填 `direct` 时直连原域名 |
 | `PROXYIP` | 选填 | 内置社区双主线 | 全局兜底 ProxyIP（支持多节点逗号分隔、`ip:port`、`[ipv6]:port`；填 `none` 禁用） |
-| `TROJAN_PASSWORD` | 选填 | 同 `UUID` | Trojan over WS+TLS 专用连接密码 |
-| `SS_PASSWORD` | 选填 | 同 `TROJAN_PASSWORD` / `UUID` | Shadowsocks (`aes-128-gcm` + `v2ray-plugin`) 连接密码 |
+| `SS_PASSWORD` | 选填 | 同 `UUID` | Shadowsocks (`aes-128-gcm` + `v2ray-plugin`) 连接密码 |
 | `ENABLE_FRAGMENT` | 选填 | `false` | 设为 `true` 时生成的 TLS 链接自动附带 `fragment=10-20,10-20,tlshello` |
 | `INCLUDE_NOTLS` | 选填 | `false` | 设为 `true` 时在订阅中额外附带 80 端口明文 WS 备用节点 |
 | `ADMIN_PATH` | 选填 (强烈建议) | 空 | 隐藏后台路径前缀（如 `/my-admin-9x2k`），启用后根路径完全伪装 |

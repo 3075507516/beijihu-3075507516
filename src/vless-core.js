@@ -1576,7 +1576,8 @@ export async function createResilientTcpBridge({
     expandedProxyHosts.add(cacheKey);
     const ips = await resolveHostnameIps(candidate.host, dohUrls);
     if (!ips.length) return;
-    const extra = ips.map((ip) => ({
+    const maxExpand = candidateIndex < plan.length ? 2 : 4;
+    const extra = ips.slice(0, maxExpand).map((ip) => ({
       kind: 'proxyip',
       host: ip,
       port: candidate.port,
@@ -1593,8 +1594,8 @@ export async function createResilientTcpBridge({
         await maybeExpandProxyHost(candidate);
       }
       const hasMore = candidateIndex < plan.length;
-      const stepDialTimeoutMs = hasMore ? Math.min(dialTimeoutMs, 3000) : dialTimeoutMs;
-      const stepFirstByteTimeoutMs = hasMore && firstByteTimeoutMs > 0 ? Math.min(firstByteTimeoutMs, 2200) : firstByteTimeoutMs;
+      const stepDialTimeoutMs = hasMore ? Math.min(dialTimeoutMs, 2500) : dialTimeoutMs;
+      const stepFirstByteTimeoutMs = hasMore && firstByteTimeoutMs > 0 ? Math.min(firstByteTimeoutMs, 1800) : firstByteTimeoutMs;
 
       let dialed;
       try {

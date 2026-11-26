@@ -1468,7 +1468,8 @@ async function createResilientTcpBridge({
     expandedProxyHosts.add(cacheKey);
     const ips = await resolveHostnameIps(candidate.host, dohUrls);
     if (!ips.length) return;
-    const extra = ips.map((ip) => ({
+    const maxExpand = candidateIndex < plan.length ? 2 : 4;
+    const extra = ips.slice(0, maxExpand).map((ip) => ({
       kind: "proxyip",
       host: ip,
       port: candidate.port,
@@ -1484,8 +1485,8 @@ async function createResilientTcpBridge({
         await maybeExpandProxyHost(candidate);
       }
       const hasMore = candidateIndex < plan.length;
-      const stepDialTimeoutMs = hasMore ? Math.min(dialTimeoutMs, 3e3) : dialTimeoutMs;
-      const stepFirstByteTimeoutMs = hasMore && firstByteTimeoutMs > 0 ? Math.min(firstByteTimeoutMs, 2200) : firstByteTimeoutMs;
+      const stepDialTimeoutMs = hasMore ? Math.min(dialTimeoutMs, 2500) : dialTimeoutMs;
+      const stepFirstByteTimeoutMs = hasMore && firstByteTimeoutMs > 0 ? Math.min(firstByteTimeoutMs, 1800) : firstByteTimeoutMs;
       let dialed;
       try {
         dialed = await dialCandidate(candidate, stepDialTimeoutMs);
@@ -2512,6 +2513,164 @@ var POPULAR_REGIONS = [
 var REGION_ALIASES = {
   UK: "GB"
 };
+var OFFICIAL_CF_PREFERRED_POOLS = {
+  CT: {
+    label: "\u4E2D\u56FD\u7535\u4FE1\u4F18\u9009",
+    ips: [
+      "104.16.132.229",
+      "104.16.123.96",
+      "104.17.148.22",
+      "104.17.24.14",
+      "104.19.148.36",
+      "104.22.36.71",
+      "172.64.155.12",
+      "172.64.228.5",
+      "162.159.135.42",
+      "162.159.36.11",
+      "104.24.22.15",
+      "198.41.209.140"
+    ]
+  },
+  CU: {
+    label: "\u4E2D\u56FD\u8054\u901A\u4F18\u9009",
+    ips: [
+      "104.18.21.81",
+      "104.18.42.19",
+      "104.21.64.11",
+      "104.21.48.92",
+      "104.24.22.15",
+      "104.26.10.228",
+      "172.67.180.33",
+      "172.67.70.44",
+      "188.114.96.3",
+      "188.114.97.8",
+      "162.159.138.105",
+      "104.16.132.229"
+    ]
+  },
+  CMCC: {
+    label: "\u4E2D\u56FD\u79FB\u52A8\u4F18\u9009",
+    ips: [
+      "172.64.155.12",
+      "172.64.32.17",
+      "172.67.180.33",
+      "172.67.131.68",
+      "162.159.135.42",
+      "162.159.44.8",
+      "104.16.132.229",
+      "104.17.148.22",
+      "104.25.152.9",
+      "198.41.209.140",
+      "198.41.192.47",
+      "188.114.96.3"
+    ]
+  },
+  GLOBAL: {
+    label: "\u5168\u7403\u968F\u673A\u4F18\u9009",
+    ips: [
+      "104.16.132.229",
+      "104.17.148.22",
+      "104.18.21.81",
+      "104.21.64.11",
+      "104.24.22.15",
+      "172.64.155.12",
+      "172.67.180.33",
+      "162.159.135.42",
+      "188.114.96.3",
+      "198.41.209.140",
+      "104.19.148.36",
+      "104.26.10.228",
+      "104.22.36.71",
+      "172.64.228.5",
+      "188.114.97.8",
+      "198.41.192.47"
+    ]
+  }
+};
+var CT_ASNS = /* @__PURE__ */ new Set([4134, 4809, 4812, 4813, 4816, 4835, 17638, 23764, 58563, 134764, 140061]);
+var CU_ASNS = /* @__PURE__ */ new Set([4808, 4837, 9929, 10099, 17621, 17622, 17623, 17816, 135061, 138421]);
+var CMCC_ASNS = /* @__PURE__ */ new Set([9808, 24400, 24444, 24445, 56040, 56041, 56042, 56044, 56046, 56047, 56048, 58453, 139080]);
+function detectClientNetwork(requestOrHint = null) {
+  if (!requestOrHint) return { key: "GLOBAL", label: OFFICIAL_CF_PREFERRED_POOLS.GLOBAL.label };
+  if (typeof requestOrHint === "string") {
+    const clean = requestOrHint.trim().toUpperCase();
+    if (OFFICIAL_CF_PREFERRED_POOLS[clean]) {
+      return { key: clean, label: OFFICIAL_CF_PREFERRED_POOLS[clean].label };
+    }
+    return { key: "GLOBAL", label: OFFICIAL_CF_PREFERRED_POOLS.GLOBAL.label };
+  }
+  let ispParam = "";
+  let cf = requestOrHint.cf || null;
+  try {
+    if (requestOrHint.url) {
+      const url = new URL(requestOrHint.url);
+      ispParam = (url.searchParams.get("isp") || url.searchParams.get("net") || "").trim().toLowerCase();
+    }
+  } catch {
+  }
+  if (ispParam === "ct" || ispParam === "telecom" || ispParam === "dx") {
+    return { key: "CT", label: OFFICIAL_CF_PREFERRED_POOLS.CT.label };
+  }
+  if (ispParam === "cu" || ispParam === "unicom" || ispParam === "lt") {
+    return { key: "CU", label: OFFICIAL_CF_PREFERRED_POOLS.CU.label };
+  }
+  if (ispParam === "cmcc" || ispParam === "cm" || ispParam === "mobile" || ispParam === "yd") {
+    return { key: "CMCC", label: OFFICIAL_CF_PREFERRED_POOLS.CMCC.label };
+  }
+  if (cf && typeof cf === "object") {
+    const asn = Number(cf.asn || 0);
+    const asOrg = String(cf.asOrganization || "");
+    if (CT_ASNS.has(asn) || /chinanet|china\s*telecom|ctcc/i.test(asOrg)) {
+      return { key: "CT", label: OFFICIAL_CF_PREFERRED_POOLS.CT.label, asn };
+    }
+    if (CU_ASNS.has(asn) || /unicom|cncgroup|china169/i.test(asOrg)) {
+      return { key: "CU", label: OFFICIAL_CF_PREFERRED_POOLS.CU.label, asn };
+    }
+    if (CMCC_ASNS.has(asn) || /china\s*mobile|cmcc|cmnet|tietong/i.test(asOrg)) {
+      return { key: "CMCC", label: OFFICIAL_CF_PREFERRED_POOLS.CMCC.label, asn };
+    }
+  }
+  return { key: "GLOBAL", label: OFFICIAL_CF_PREFERRED_POOLS.GLOBAL.label };
+}
+function shuffleWithRng(list, seed = null) {
+  const arr = [...list];
+  let rngState = typeof seed === "number" && Number.isFinite(seed) ? seed >>> 0 || 1 : null;
+  const nextRand = () => {
+    if (rngState !== null) {
+      rngState = rngState * 1664525 + 1013904223 >>> 0;
+      return rngState / 4294967296;
+    }
+    if (typeof crypto !== "undefined" && typeof crypto.getRandomValues === "function") {
+      const buf = new Uint32Array(1);
+      crypto.getRandomValues(buf);
+      return buf[0] / 4294967296;
+    }
+    return Math.random();
+  };
+  for (let i = arr.length - 1; i > 0; i--) {
+    const j = Math.floor(nextRand() * (i + 1));
+    [arr[i], arr[j]] = [arr[j], arr[i]];
+  }
+  return arr;
+}
+function selectNetworkPreferredIPs({ networkKey = "GLOBAL", count = 10, seed = null } = {}) {
+  const key = OFFICIAL_CF_PREFERRED_POOLS[networkKey] ? networkKey : "GLOBAL";
+  const pool = OFFICIAL_CF_PREFERRED_POOLS[key];
+  const combined = [.../* @__PURE__ */ new Set([...pool.ips, ...OFFICIAL_CF_PREFERRED_POOLS.GLOBAL.ips])];
+  const shuffled = shuffleWithRng(pool.ips, seed);
+  const extraShuffled = shuffleWithRng(
+    combined.filter((ip) => !shuffled.includes(ip)),
+    seed === null ? null : seed + 17
+  );
+  const full = [...shuffled, ...extraShuffled];
+  const targetCount = Math.max(1, Math.min(Number(count) || 10, full.length));
+  return full.slice(0, targetCount).map((addr, idx) => ({
+    addr,
+    port: 443,
+    note: `\u968F\u673A\u4F18\u9009${String(idx + 1).padStart(2, "0")}\xB7${pool.label}`,
+    tag: "best"
+  }));
+}
 var memoryRegionExits = /* @__PURE__ */ new Map();
 function normalizeRegionCode(code) {
   if (!code) return "";
@@ -2701,13 +2860,31 @@ function normalizeCdnMode(mode) {
   if (m === "tencent" || m === "aliyun" || m === "all") return m;
   return "cloudflare";
 }
+function sanitizeWsPathInput(raw) {
+  const s = String(raw || "").trim();
+  if (!s) return "";
+  const clean = s.startsWith("/") ? s : `/${s}`;
+  return clean.slice(0, 128);
+}
 var memoryRuntimeSettings = {};
+var BOOLEAN_SETTING_KEYS = /* @__PURE__ */ new Set([
+  "enableFragment",
+  "enableEch",
+  "randomPreferred",
+  "disableEarlyData",
+  "includeNoTls",
+  "wgWssTunnel"
+]);
 var RUNTIME_SETTING_KEYS = [
   "domain",
+  "wsPath",
   "preferredIPs",
   "proxyIP",
   "nat64",
   "enableFragment",
+  "enableEch",
+  "randomPreferred",
+  "disableEarlyData",
   "includeNoTls",
   "wgWssTunnel",
   "warpRegion",
@@ -2734,10 +2911,14 @@ async function loadRuntimeSettings(env = {}) {
   const baseProxyIP = /^(?:none|off|disable)$/i.test(rawEnvProxy) ? "" : rawEnvProxy || DEFAULT_PROXYIP;
   const base = {
     domain: sanitizeDomainInput(env.DOMAIN || ""),
+    wsPath: sanitizeWsPathInput(env.WS_PATH || ""),
     preferredIPs: String(env.PREFERRED_IPS || "").trim(),
     proxyIP: baseProxyIP,
     nat64: String(env.NAT64 || "").trim(),
     enableFragment: env.ENABLE_FRAGMENT === "true" || env.ENABLE_FRAGMENT === "1",
+    enableEch: env.ENABLE_ECH === "true" || env.ENABLE_ECH === "1",
+    randomPreferred: env.RANDOM_PREFERRED === "true" || env.RANDOM_PREFERRED === "1",
+    disableEarlyData: env.DISABLE_EARLY_DATA === "true" || env.DISABLE_EARLY_DATA === "1",
     includeNoTls: env.INCLUDE_NOTLS === "true" || env.INCLUDE_NOTLS === "1",
     wgWssTunnel: env.WG_WSS_TUNNEL === void 0 ? true : env.WG_WSS_TUNNEL === "true" || env.WG_WSS_TUNNEL === "1",
     warpRegion: normalizeRegionCode(env.WARP_REGION || ""),
@@ -2769,10 +2950,12 @@ async function loadRuntimeSettings(env = {}) {
   if (persisted && typeof persisted === "object") {
     for (const k of RUNTIME_SETTING_KEYS) {
       if (persisted[k] !== void 0 && persisted[k] !== null) {
-        if (k === "enableFragment" || k === "includeNoTls" || k === "wgWssTunnel") {
+        if (BOOLEAN_SETTING_KEYS.has(k)) {
           base[k] = Boolean(persisted[k]);
         } else if (k === "domain" || k === "tencentDomain" || k === "aliyunDomain") {
           base[k] = sanitizeDomainInput(persisted[k]);
+        } else if (k === "wsPath") {
+          base[k] = sanitizeWsPathInput(persisted[k]);
         } else if (k === "warpRegion") {
           base[k] = normalizeRegionCode(persisted[k]);
         } else if (k === "warpAvoidRegions") {
@@ -2792,10 +2975,12 @@ async function saveRuntimeSettings(env = {}, updates = {}) {
   const next = { ...current };
   for (const k of RUNTIME_SETTING_KEYS) {
     if (updates[k] === void 0) continue;
-    if (k === "enableFragment" || k === "includeNoTls" || k === "wgWssTunnel") {
+    if (BOOLEAN_SETTING_KEYS.has(k)) {
       next[k] = Boolean(updates[k]);
     } else if (k === "domain" || k === "tencentDomain" || k === "aliyunDomain") {
       next[k] = sanitizeDomainInput(updates[k]);
+    } else if (k === "wsPath") {
+      next[k] = sanitizeWsPathInput(updates[k]);
     } else if (k === "warpRegion") {
       next[k] = normalizeRegionCode(updates[k]);
     } else if (k === "warpAvoidRegions") {
@@ -2880,6 +3065,9 @@ function sanitizeWarpHistoryEntry(raw) {
     },
     wireguardConf: typeof raw.wireguardConf === "string" ? raw.wireguardConf.slice(0, 8192) : "",
     singbox: typeof raw.singbox === "string" ? raw.singbox.slice(0, 32768) : "",
+    karing: typeof raw.karing === "string" ? raw.karing.slice(0, 32768) : "",
+    nekobox: typeof raw.nekobox === "string" ? raw.nekobox.slice(0, 32768) : "",
+    v2rayng: typeof raw.v2rayng === "string" ? raw.v2rayng.slice(0, 32768) : "",
     wireguardLink: typeof raw.wireguardLink === "string" ? raw.wireguardLink.slice(0, 4096) : "",
     confFileName: String(raw.confFileName || "bjh-warp.conf").trim().slice(0, 64),
     zipFileName: String(raw.zipFileName || "bjh-warp.zip").trim().slice(0, 64),
@@ -2956,13 +3144,14 @@ async function loadWarpHistory(env = {}) {
   const items = mergeWarpHistoryLists(Array.isArray(rawList) ? rawList : [], []);
   return { backend, persistent, items };
 }
-async function saveWarpHistoryItem(env = {}, item) {
+async function saveWarpHistoryItem(env = {}, item, fallbackClientItems = []) {
   const clean = sanitizeWarpHistoryEntry(item);
   if (!clean) {
     throw new Error("WireGuard \u5386\u53F2\u8BB0\u5F55\u683C\u5F0F\u65E0\u6548\uFF08\u7F3A\u5C11\u5BC6\u94A5\u6216\u63A5\u53E3\u5730\u5740\uFF09");
   }
   const current = await loadWarpHistory(env);
-  const merged = mergeWarpHistoryLists(current.items, [clean]);
+  const base = current.persistent ? current.items : mergeWarpHistoryLists(Array.isArray(fallbackClientItems) ? fallbackClientItems : [], current.items);
+  const merged = mergeWarpHistoryLists(base, [clean]);
   return persistWarpHistory(env, merged);
 }
 async function deleteWarpHistoryItem(env = {}, id) {
@@ -3405,6 +3594,7 @@ var DEFAULT_PREFERRED = [
 ];
 var HTTP_PORTS = [80, 8080, 8880, 2052, 2082, 2086, 2095];
 var SS_METHOD = "aes-128-gcm";
+var DEFAULT_ECH_CONFIG = "cloudflare-ech.com+https://dns.alidns.com/dns-query";
 var DEFAULT_WS_PATH = "/?ed=2560";
 function stripEarlyDataQuery(rawQuery) {
   const parts = String(rawQuery || "").split("&").filter((kv) => kv && !/^ed=/i.test(kv));
@@ -3413,10 +3603,11 @@ function stripEarlyDataQuery(rawQuery) {
 function buildRegionWsPath(baseWsPath, regionCode, strictRegion = false, extraOpts = {}) {
   const omitEarlyData = Boolean(extraOpts && extraOpts.omitEarlyData);
   const avoidList = parseAvoidRegions(extraOpts && extraOpts.avoidRegions || []);
-  const normalized = normalizeWsPath(baseWsPath);
+  const cleanBase = sanitizeWsPathInput(baseWsPath);
+  const normalized = omitEarlyData ? cleanBase || "/" : normalizeWsPath(cleanBase);
   const qIdx = normalized.indexOf("?");
   const rawPath = qIdx === -1 ? normalized : normalized.slice(0, qIdx);
-  const rawQuery = qIdx === -1 ? "ed=2560" : normalized.slice(qIdx + 1);
+  const rawQuery = qIdx === -1 ? omitEarlyData ? "" : "ed=2560" : normalized.slice(qIdx + 1);
   let path = rawPath.replace(/\/+$/, "");
   const cc = normalizeRegionCode(regionCode);
   if (cc) {
@@ -3497,39 +3688,35 @@ function parsePreferred(envValue) {
   }).filter((item) => Boolean(item.addr));
   return items;
 }
-function vlessLink({ uuid, address, port, host, name, wsPath, enableFragment = false, tls = void 0 }) {
+function vlessLink({
+  uuid,
+  address,
+  port,
+  host,
+  name,
+  wsPath,
+  enableFragment = false,
+  enableEch = false,
+  tls = void 0
+}) {
   const useTls = tls !== void 0 ? Boolean(tls) : !HTTP_PORTS.includes(Number(port));
   const params = new URLSearchParams({
-    encryption: "none",
+    path: wsPath || DEFAULT_WS_PATH,
     security: useTls ? "tls" : "none",
+    encryption: "none",
+    ...useTls ? { insecure: "0" } : {},
+    host,
+    type: "ws",
     ...useTls ? {
+      allowInsecure: "0",
       sni: host,
       fp: "chrome",
       alpn: "http/1.1",
-      ...enableFragment ? { fragment: "10-20,10-20,tlshello" } : {}
-    } : {},
-    type: "ws",
-    host,
-    path: wsPath || DEFAULT_WS_PATH
+      ...enableFragment ? { fragment: "10-20,10-20,tlshello" } : {},
+      ...enableEch ? { ech: DEFAULT_ECH_CONFIG } : {}
+    } : {}
   });
   return `vless://${uuid}@${formatUriHost(address)}:${port}?${params.toString()}#${encodeURIComponent(name)}`;
-}
-function trojanLink({ password, address, port, host, name, wsPath, enableFragment = false, tls = void 0 }) {
-  const useTls = tls !== void 0 ? Boolean(tls) : !HTTP_PORTS.includes(Number(port));
-  const params = new URLSearchParams({
-    security: useTls ? "tls" : "none",
-    ...useTls ? {
-      sni: host,
-      fp: "chrome",
-      alpn: "http/1.1",
-      allowInsecure: "0",
-      ...enableFragment ? { fragment: "10-20,10-20,tlshello" } : {}
-    } : {},
-    type: "ws",
-    host,
-    path: wsPath || DEFAULT_WS_PATH
-  });
-  return `trojan://${encodeURIComponent(password)}@${formatUriHost(address)}:${port}?${params.toString()}#${encodeURIComponent(name)}`;
 }
 function shadowsocksLink({ method = SS_METHOD, password, address, port, host, name, wsPath, tls = void 0 }) {
   const useTls = tls !== void 0 ? Boolean(tls) : !HTTP_PORTS.includes(Number(port));
@@ -3548,6 +3735,13 @@ function resolveEndpoints(cfg) {
   if (/^(?:direct|host)$/i.test(rawPref)) {
     const directPort = Number(cfg.directPort) || 443;
     return [{ addr: cfg.host, port: directPort, note: "\u76F4\u8FDE\u5165\u53E3", tag: "stable" }];
+  }
+  if (cfg.randomPreferred) {
+    return selectNetworkPreferredIPs({
+      networkKey: cfg.networkKey || "GLOBAL",
+      count: Math.max(10, Math.min(Number(cfg.count) || 12, 16)),
+      seed: cfg.randomSeed ?? null
+    });
   }
   const preferred = parsePreferred(cfg.preferred);
   if (preferred.length) return preferred;
@@ -3570,7 +3764,7 @@ function resolveCdnProviderConfigs(cfg) {
       prefixTag: "",
       host: cfHost,
       endpoints: cfEndpoints,
-      omitEarlyData: false
+      omitEarlyData: Boolean(cfg.disableEarlyData)
     },
     tencent: {
       provider: "tencent",
@@ -3578,7 +3772,6 @@ function resolveCdnProviderConfigs(cfg) {
       prefixTag: "\u817E\u8BAF\u4E91-",
       host: txDomain,
       endpoints: txEndpoints,
-      // Tencent Cloud CDN / EdgeOne WAFs often reject base64 Early Data in Sec-WebSocket-Protocol
       omitEarlyData: true
     },
     aliyun: {
@@ -3587,7 +3780,6 @@ function resolveCdnProviderConfigs(cfg) {
       prefixTag: "\u963F\u91CC\u4E91-",
       host: aliDomain,
       endpoints: aliEndpoints,
-      // Aliyun CDN / DCDN / ESA WAFs often reject base64 Early Data in Sec-WebSocket-Protocol
       omitEarlyData: true
     }
   };
@@ -3611,15 +3803,14 @@ function buildNodes(cfg) {
   const regionExits = cfg.regionExits || {};
   const strictRegion = Boolean(cfg.strictRegion);
   const enableFragment = Boolean(cfg.enableFragment);
+  const enableEch = Boolean(cfg.enableEch);
   const regionFilter = cfg.region ? String(cfg.region).split(/[\s,]+/).map((s) => s.trim().toUpperCase()).filter(Boolean) : null;
   const activeRegions = regionFilter?.length ? POPULAR_REGIONS.filter((r) => regionFilter.includes(r.code)) : POPULAR_REGIONS;
   const regionPool = activeRegions.length ? activeRegions : POPULAR_REGIONS;
   const providers = resolveCdnProviderConfigs(cfg);
-  const trojanPassword = String(cfg.password || cfg.trojanPassword || cfg.uuid || "");
-  const ssPassword = String(cfg.ssPassword || cfg.password || cfg.trojanPassword || cfg.uuid || "");
+  const ssPassword = String(cfg.ssPassword || cfg.password || cfg.uuid || "");
   const ssMethod = String(cfg.ssMethod || SS_METHOD);
   const vless = [];
-  const trojan = [];
   const shadowsocks = [];
   for (const prov of providers) {
     const baseEndpoints = prov.endpoints;
@@ -3648,6 +3839,7 @@ function buildNodes(cfg) {
         cdnLabel: prov.label,
         sniHost: provHost,
         omitEarlyData: prov.omitEarlyData,
+        enableEch: tls && enableEch,
         name: vlessName,
         region: region.code,
         regionFlag: region.flag,
@@ -3667,35 +3859,7 @@ function buildNodes(cfg) {
           name: vlessName,
           wsPath: nodeWsPath,
           enableFragment,
-          tls
-        })
-      });
-      const trojanName = `\u5317\u6781\u72D0-${prov.prefixTag}Trojan-${indexStr}-${region.flag}${region.name}-${landingTag}`;
-      trojan.push({
-        type: "trojan",
-        cdn: prov.provider,
-        cdnLabel: prov.label,
-        sniHost: provHost,
-        omitEarlyData: prov.omitEarlyData,
-        name: trojanName,
-        region: region.code,
-        regionFlag: region.flag,
-        regionName: region.name,
-        landingConfigured: Boolean(exitRaw),
-        landingType: exitSpec.kind,
-        address: p.addr,
-        port,
-        tls,
-        wsPath: nodeWsPath,
-        isBest: Boolean(exitRaw) || p.tag === "best" || p.note.includes("\u4F18\u9009"),
-        link: trojanLink({
-          password: trojanPassword,
-          address: p.addr,
-          port,
-          host: provHost,
-          name: trojanName,
-          wsPath: nodeWsPath,
-          enableFragment,
+          enableEch,
           tls
         })
       });
@@ -3747,6 +3911,7 @@ function buildNodes(cfg) {
           cdnLabel: prov.label,
           sniHost: provHost,
           omitEarlyData: prov.omitEarlyData,
+          enableEch: false,
           name: vlessNoTlsName,
           region: region.code,
           regionFlag: region.flag,
@@ -3765,35 +3930,9 @@ function buildNodes(cfg) {
             host: provHost,
             name: vlessNoTlsName,
             wsPath: nodeWsPath,
-            enableFragment: false
-          })
-        });
-        const trojanNoTlsName = `\u5317\u6781\u72D0-${prov.prefixTag}Trojan-${indexStr}-${region.flag}${region.name}-${landingTag}`;
-        trojan.push({
-          type: "trojan",
-          cdn: prov.provider,
-          cdnLabel: prov.label,
-          sniHost: provHost,
-          omitEarlyData: prov.omitEarlyData,
-          name: trojanNoTlsName,
-          region: region.code,
-          regionFlag: region.flag,
-          regionName: region.name,
-          landingConfigured: Boolean(exitRaw),
-          landingType: exitSpec.kind,
-          address: p.addr,
-          port: 80,
-          tls: false,
-          wsPath: nodeWsPath,
-          isBest: false,
-          link: trojanLink({
-            password: trojanPassword,
-            address: p.addr,
-            port: 80,
-            host: provHost,
-            name: trojanNoTlsName,
-            wsPath: nodeWsPath,
-            enableFragment: false
+            enableFragment: false,
+            enableEch: false,
+            tls: false
           })
         });
         const ssNoTlsName = `\u5317\u6781\u72D0-${prov.prefixTag}SS-${indexStr}-${region.flag}${region.name}-${landingTag}`;
@@ -3823,7 +3962,8 @@ function buildNodes(cfg) {
             port: 80,
             host: provHost,
             name: ssNoTlsName,
-            wsPath: nodeWsPath
+            wsPath: nodeWsPath,
+            tls: false
           })
         });
       }
@@ -3833,7 +3973,7 @@ function buildNodes(cfg) {
   return {
     vless,
     vmess: empty,
-    trojan,
+    trojan: empty,
     shadowsocks,
     socks: empty,
     http: empty,
@@ -3846,8 +3986,9 @@ function buildNodes(cfg) {
 function buildShadowsocksNodes(cfg) {
   return buildNodes(cfg).shadowsocks;
 }
-function buildSingboxOutbounds(cfg) {
+function buildSingboxOutboundsArray(cfg) {
   const nodes = buildNodes(cfg);
+  const enableEch = Boolean(cfg.enableEch);
   const outbounds = [];
   for (const n of nodes.vless) {
     const nodeHost = n.sniHost || cfg.host;
@@ -3870,34 +4011,11 @@ function buildSingboxOutbounds(cfg) {
         enabled: true,
         server_name: nodeHost,
         alpn: ["http/1.1"],
-        utls: { enabled: true, fingerprint: "chrome" }
+        utls: { enabled: true, fingerprint: "chrome" },
+        ...enableEch ? { ech: { enabled: true } } : {}
       };
     }
     outbounds.push(outbound);
-  }
-  for (const n of nodes.trojan) {
-    const nodeHost = n.sniHost || cfg.host;
-    const trojanOutbound = {
-      type: "trojan",
-      tag: n.name,
-      server: n.address,
-      server_port: n.port,
-      password: cfg.password || cfg.trojanPassword || cfg.uuid,
-      transport: {
-        type: "ws",
-        path: n.wsPath || normalizeWsPath(cfg.wsPath),
-        headers: { Host: nodeHost }
-      }
-    };
-    if (n.tls !== false) {
-      trojanOutbound.tls = {
-        enabled: true,
-        server_name: nodeHost,
-        alpn: ["http/1.1"],
-        utls: { enabled: true, fingerprint: "chrome" }
-      };
-    }
-    outbounds.push(trojanOutbound);
   }
   for (const n of nodes.shadowsocks) {
     const nodeHost = n.sniHost || cfg.host;
@@ -3913,7 +4031,10 @@ function buildSingboxOutbounds(cfg) {
       plugin_opts: n.tls !== false ? `tls;mux=0;host=${nodeHost};path=${path}` : `mux=0;host=${nodeHost};path=${path}`
     });
   }
-  return JSON.stringify(outbounds, null, 2);
+  return outbounds;
+}
+function buildSingboxOutbounds(cfg) {
+  return JSON.stringify(buildSingboxOutboundsArray(cfg), null, 2);
 }
 function buildSingboxShadowsocksOutbounds(cfg) {
   const ssNodes = buildShadowsocksNodes(cfg);
@@ -3976,7 +4097,7 @@ function buildClashShadowsocksProxies(cfg) {
   return lines.join("\n");
 }
 function buildSingboxClientConfig(cfg) {
-  const outbounds = JSON.parse(buildSingboxOutbounds(cfg));
+  const outbounds = buildSingboxOutboundsArray(cfg);
   if (!outbounds.length) throw new Error("\u6CA1\u6709\u53EF\u7528\u7684\u51FA\u7AD9\u914D\u7F6E");
   const tags = outbounds.map((o) => o.tag);
   return JSON.stringify(
@@ -3987,7 +4108,7 @@ function buildSingboxClientConfig(cfg) {
           {
             tag: "remote-doh",
             type: "https",
-            server: "1.1.1.1",
+            server: "8.8.8.8",
             server_port: 443,
             path: "/dns-query",
             detour: "\u{1F680} \u5317\u6781\u72D0-\u5168\u7403\u5207\u6362"
@@ -4037,8 +4158,272 @@ function buildSingboxClientConfig(cfg) {
     2
   );
 }
+function buildKaringClientConfig(cfg) {
+  const outbounds = buildSingboxOutboundsArray(cfg);
+  if (!outbounds.length) throw new Error("\u6CA1\u6709\u53EF\u7528\u7684\u51FA\u7AD9\u914D\u7F6E");
+  const tags = outbounds.map((o) => o.tag);
+  return JSON.stringify(
+    {
+      log: { level: "warn" },
+      dns: {
+        servers: [
+          {
+            tag: "remote-doh",
+            type: "https",
+            server: "8.8.8.8",
+            server_port: 443,
+            path: "/dns-query",
+            detour: "\u{1F680} Karing-\u5317\u6781\u72D0\u5207\u6362"
+          },
+          {
+            tag: "direct-dns",
+            type: "local"
+          }
+        ],
+        final: "remote-doh",
+        strategy: "prefer_ipv4"
+      },
+      inbounds: [
+        {
+          type: "tun",
+          tag: "tun-in",
+          address: ["172.19.0.1/30", "fdfe:dcba:9876::1/126"],
+          mtu: 1400,
+          auto_route: true,
+          strict_route: false,
+          stack: "mixed"
+        },
+        { type: "mixed", tag: "mixed-in", listen: "127.0.0.1", listen_port: 2080 }
+      ],
+      outbounds: [
+        {
+          type: "selector",
+          tag: "\u{1F680} Karing-\u5317\u6781\u72D0\u5207\u6362",
+          outbounds: ["\u26A1 \u81EA\u52A8\u6D4B\u901F", ...tags],
+          default: "\u26A1 \u81EA\u52A8\u6D4B\u901F"
+        },
+        {
+          type: "urltest",
+          tag: "\u26A1 \u81EA\u52A8\u6D4B\u901F",
+          outbounds: tags,
+          url: "https://www.gstatic.com/generate_204",
+          interval: "5m",
+          tolerance: 50
+        },
+        ...outbounds,
+        { type: "direct", tag: "direct" }
+      ],
+      route: {
+        rules: [
+          { action: "sniff" },
+          { protocol: "dns", action: "hijack-dns" },
+          { ip_is_private: true, outbound: "direct" }
+        ],
+        default_domain_resolver: "direct-dns",
+        final: "\u{1F680} Karing-\u5317\u6781\u72D0\u5207\u6362",
+        auto_detect_interface: true
+      }
+    },
+    null,
+    2
+  );
+}
+function buildNekoboxClientConfig(cfg) {
+  const nodes = buildNodes(cfg);
+  const enableEch = Boolean(cfg.enableEch);
+  const outbounds = [];
+  for (const n of nodes.vless) {
+    const nodeHost = n.sniHost || cfg.host;
+    const outbound = {
+      type: "vless",
+      tag: n.name,
+      server: n.address,
+      server_port: n.port,
+      uuid: cfg.uuid,
+      flow: "",
+      transport: {
+        type: "ws",
+        path: n.wsPath || normalizeWsPath(cfg.wsPath),
+        headers: { Host: nodeHost },
+        ...!n.omitEarlyData ? { max_early_data: 2560, early_data_header_name: "Sec-WebSocket-Protocol" } : {}
+      }
+    };
+    if (n.tls !== false) {
+      outbound.tls = {
+        enabled: true,
+        server_name: nodeHost,
+        alpn: ["http/1.1"],
+        utls: { enabled: true, fingerprint: "chrome" },
+        ...enableEch ? { ech: { enabled: true } } : {}
+      };
+    }
+    outbounds.push(outbound);
+  }
+  for (const n of nodes.shadowsocks) {
+    const nodeHost = n.sniHost || cfg.host;
+    const path = n.wsPath || normalizeWsPath(cfg.wsPath);
+    outbounds.push({
+      type: "shadowsocks",
+      tag: n.name,
+      server: n.address,
+      server_port: n.port,
+      method: n.method || SS_METHOD,
+      password: n.password,
+      plugin: "v2ray-plugin",
+      plugin_opts: n.tls !== false ? `tls;mux=0;host=${nodeHost};path=${path}` : `mux=0;host=${nodeHost};path=${path}`
+    });
+  }
+  if (!outbounds.length) throw new Error("\u6CA1\u6709\u53EF\u7528\u7684 NekoBox \u51FA\u7AD9\u914D\u7F6E");
+  const tags = outbounds.map((o) => o.tag);
+  return JSON.stringify(
+    {
+      log: { level: "warn" },
+      dns: {
+        servers: [
+          {
+            tag: "remote-dns",
+            address: "https://8.8.8.8/dns-query",
+            detour: "\u{1F680} NekoBox-\u5317\u6781\u72D0"
+          },
+          {
+            tag: "local-dns",
+            address: "local",
+            detour: "direct"
+          }
+        ],
+        rules: [{ outbound: "any", server: "local-dns" }],
+        final: "remote-dns",
+        strategy: "prefer_ipv4"
+      },
+      inbounds: [
+        {
+          type: "tun",
+          tag: "tun-in",
+          inet4_address: "172.19.0.1/30",
+          mtu: 1400,
+          auto_route: true,
+          strict_route: false,
+          stack: "system",
+          sniff: true
+        },
+        { type: "mixed", tag: "mixed-in", listen: "127.0.0.1", listen_port: 2080, sniff: true }
+      ],
+      outbounds: [
+        {
+          type: "selector",
+          tag: "\u{1F680} NekoBox-\u5317\u6781\u72D0",
+          outbounds: ["\u26A1 \u81EA\u52A8\u4F18\u9009", ...tags],
+          default: "\u26A1 \u81EA\u52A8\u4F18\u9009"
+        },
+        {
+          type: "urltest",
+          tag: "\u26A1 \u81EA\u52A8\u4F18\u9009",
+          outbounds: tags,
+          url: "https://www.gstatic.com/generate_204",
+          interval: "5m",
+          tolerance: 50
+        },
+        ...outbounds,
+        { type: "direct", tag: "direct" },
+        { type: "dns", tag: "dns-out" },
+        { type: "block", tag: "block" }
+      ],
+      route: {
+        rules: [
+          { protocol: "dns", outbound: "dns-out" },
+          { ip_is_private: true, outbound: "direct" }
+        ],
+        final: "\u{1F680} NekoBox-\u5317\u6781\u72D0",
+        auto_detect_interface: true
+      }
+    },
+    null,
+    2
+  );
+}
+function buildV2rayngClientConfig(cfg) {
+  const nodes = buildNodes(cfg);
+  const enableEch = Boolean(cfg.enableEch);
+  const vlessOutbounds = nodes.vless.map((n) => {
+    const nodeHost = n.sniHost || cfg.host;
+    const useTls = n.tls !== false;
+    return {
+      tag: n.name,
+      protocol: "vless",
+      settings: {
+        vnext: [
+          {
+            address: n.address,
+            port: n.port,
+            users: [{ id: cfg.uuid, encryption: "none" }]
+          }
+        ]
+      },
+      streamSettings: {
+        network: "ws",
+        security: useTls ? "tls" : "none",
+        ...useTls ? {
+          tlsSettings: {
+            serverName: nodeHost,
+            allowInsecure: false,
+            fingerprint: "chrome",
+            alpn: ["http/1.1"],
+            ...enableEch ? { echConfigList: DEFAULT_ECH_CONFIG } : {}
+          }
+        } : {},
+        wsSettings: {
+          path: n.wsPath || normalizeWsPath(cfg.wsPath),
+          host: nodeHost,
+          headers: { Host: nodeHost }
+        }
+      }
+    };
+  });
+  if (!vlessOutbounds.length) throw new Error("\u6CA1\u6709\u53EF\u7528\u7684 v2rayNG \u51FA\u7AD9\u914D\u7F6E");
+  return JSON.stringify(
+    {
+      log: { loglevel: "warning" },
+      dns: {
+        servers: ["https+local://8.8.8.8/dns-query", "localhost"]
+      },
+      inbounds: [
+        {
+          tag: "socks-in",
+          port: 10808,
+          listen: "127.0.0.1",
+          protocol: "socks",
+          sniffing: { enabled: true, destOverride: ["http", "tls"] },
+          settings: { auth: "noauth", udp: true }
+        },
+        {
+          tag: "http-in",
+          port: 10809,
+          listen: "127.0.0.1",
+          protocol: "http",
+          sniffing: { enabled: true, destOverride: ["http", "tls"] },
+          settings: { allowTransparent: false }
+        }
+      ],
+      outbounds: [
+        ...vlessOutbounds,
+        { tag: "direct", protocol: "freedom", settings: {} },
+        { tag: "block", protocol: "blackhole", settings: {} }
+      ],
+      routing: {
+        domainStrategy: "IPIfNonMatch",
+        rules: [
+          { type: "field", ip: ["geoip:private"], outboundTag: "direct" },
+          { type: "field", port: "0-65535", outboundTag: vlessOutbounds[0].tag }
+        ]
+      }
+    },
+    null,
+    2
+  );
+}
 function buildClashMetaProxies(cfg) {
   const nodes = buildNodes(cfg);
+  const enableEch = Boolean(cfg.enableEch);
   const proxies = [];
   for (const n of nodes.vless) {
     const nodeHost = n.sniHost || cfg.host;
@@ -4051,7 +4436,12 @@ function buildClashMetaProxies(cfg) {
       uuid: cfg.uuid,
       cipher: "auto",
       tls: useTls,
-      ...useTls ? { "client-fingerprint": "chrome", servername: nodeHost, alpn: ["http/1.1"] } : {},
+      ...useTls ? {
+        "client-fingerprint": "chrome",
+        servername: nodeHost,
+        alpn: ["http/1.1"],
+        ...enableEch ? { "ech-opts": { enable: true } } : {}
+      } : {},
       network: "ws",
       "ws-opts": {
         path: n.wsPath || normalizeWsPath(cfg.wsPath),
@@ -4060,24 +4450,6 @@ function buildClashMetaProxies(cfg) {
           "max-early-data": 2560,
           "early-data-header-name": "Sec-WebSocket-Protocol"
         } : {}
-      },
-      udp: true
-    });
-  }
-  for (const n of nodes.trojan) {
-    const nodeHost = n.sniHost || cfg.host;
-    const useTls = n.tls !== false;
-    proxies.push({
-      name: n.name,
-      type: "trojan",
-      server: n.address,
-      port: n.port,
-      password: cfg.password || cfg.trojanPassword || cfg.uuid,
-      ...useTls ? { sni: nodeHost, "client-fingerprint": "chrome", alpn: ["http/1.1"] } : {},
-      network: "ws",
-      "ws-opts": {
-        path: n.wsPath || normalizeWsPath(cfg.wsPath),
-        headers: { Host: nodeHost }
       },
       udp: true
     });
@@ -4114,12 +4486,15 @@ function buildClashMetaProxies(cfg) {
     if (p.cipher) yamlLines.push(`    cipher: ${p.cipher}`);
     if (p.tls) yamlLines.push(`    tls: true`);
     if (p.servername) yamlLines.push(`    servername: ${p.servername}`);
-    if (p.sni) yamlLines.push(`    sni: ${p.sni}`);
     if (Array.isArray(p.alpn) && p.alpn.length) {
       yamlLines.push(`    alpn:`);
       for (const a of p.alpn) yamlLines.push(`      - ${a}`);
     }
     if (p["client-fingerprint"]) yamlLines.push(`    client-fingerprint: ${p["client-fingerprint"]}`);
+    if (p["ech-opts"] && p["ech-opts"].enable) {
+      yamlLines.push(`    ech-opts:`);
+      yamlLines.push(`      enable: true`);
+    }
     if (p.network) yamlLines.push(`    network: ${p.network}`);
     if (p["ws-opts"]) {
       yamlLines.push(`    ws-opts:`);
@@ -4176,38 +4551,26 @@ function buildSubscription(cfg, type = "all") {
     case "vless":
       targetNodes = nodes.vless;
       break;
-    case "vmess":
-      targetNodes = nodes.vmess;
-      break;
-    case "trojan":
-      targetNodes = nodes.trojan;
-      break;
     case "ss":
     case "shadowsocks":
       targetNodes = nodes.shadowsocks;
       break;
+    case "vmess":
+    case "trojan":
     case "socks":
     case "socks5":
-      targetNodes = nodes.socks;
-      break;
     case "http":
     case "https":
-      targetNodes = nodes.http;
-      break;
     case "wireguard":
     case "warp":
-      targetNodes = nodes.wireguard;
-      break;
     case "hysteria2":
     case "hy2":
-      targetNodes = nodes.hysteria2;
-      break;
     case "tuic":
-      targetNodes = nodes.tuic;
+      targetNodes = [];
       break;
     case "all":
     default:
-      targetNodes = [...nodes.vless, ...nodes.trojan, ...nodes.shadowsocks];
+      targetNodes = [...nodes.vless, ...nodes.shadowsocks];
       break;
   }
   const plain = targetNodes.map((n) => n.link).join("\n");
@@ -6096,7 +6459,13 @@ function splitEndpointHostPort(endpoint, defaultPort = 2408) {
   }
   return { server: s, port: defaultPort };
 }
-function buildConf({ privateKey, v4, v6, peerPublicKey, endpoint, presharedKey = "", mtu = 1280, dns = "1.1.1.1, 2606:4700:4700::1111" }) {
+function isIpAddress(host) {
+  const clean = String(host || "").replace(/^\[|\]$/g, "").trim();
+  if (!clean) return false;
+  if (/^\d{1,3}(?:\.\d{1,3}){3}$/.test(clean)) return true;
+  return clean.includes(":");
+}
+function buildConf({ privateKey, v4, v6, peerPublicKey, endpoint, presharedKey = "", mtu = 1280, dns = "8.8.8.8, 1.1.1.1" }) {
   const addresses = [v4, v6].filter(Boolean).join(", ");
   const lines = [
     "[Interface]",
@@ -6115,7 +6484,17 @@ function buildConf({ privateKey, v4, v6, peerPublicKey, endpoint, presharedKey =
   ];
   return lines.join("\n");
 }
-function buildVlessWssTls13Outbound({ uuid, host, server = "", port = 443, wsPath = "/?ed=2560", tag = WSS_TUNNEL_TAG }) {
+function buildVlessWssTls13Outbound({
+  uuid,
+  host,
+  server = "",
+  port = 443,
+  wsPath = "/?ed=2560",
+  tag = WSS_TUNNEL_TAG,
+  enableEch = false,
+  omitEarlyData = false,
+  includeDomainResolver = true
+}) {
   const cleanHost = String(host || "").trim() || "your-domain.example.com";
   const targetServer = String(server || "").trim() || cleanHost;
   const path = wsPath.startsWith("/") ? wsPath : `/${wsPath}`;
@@ -6125,30 +6504,46 @@ function buildVlessWssTls13Outbound({ uuid, host, server = "", port = 443, wsPat
     server: targetServer,
     server_port: Number(port) || 443,
     uuid: uuid || "00000000-0000-4000-8000-000000000000",
-    ...!isIpAddress(targetServer) ? { domain_resolver: "direct-dns" } : {},
+    ...includeDomainResolver && !isIpAddress(targetServer) ? { domain_resolver: "direct-dns" } : {},
     tls: {
       enabled: true,
       server_name: cleanHost,
       alpn: ["http/1.1"],
       min_version: "1.3",
-      utls: { enabled: true, fingerprint: "chrome" }
+      utls: { enabled: true, fingerprint: "chrome" },
+      ...enableEch ? { ech: { enabled: true } } : {}
     },
     transport: {
       type: "ws",
       path,
       headers: { Host: cleanHost },
-      max_early_data: 2560,
-      early_data_header_name: "Sec-WebSocket-Protocol"
+      ...!omitEarlyData ? {
+        max_early_data: 2560,
+        early_data_header_name: "Sec-WebSocket-Protocol"
+      } : {}
     }
   };
 }
-function isIpAddress(host) {
-  const clean = String(host || "").replace(/^\[|\]$/g, "").trim();
-  if (!clean) return false;
-  if (/^\d{1,3}(?:\.\d{1,3}){3}$/.test(clean)) return true;
-  return clean.includes(":");
+function buildChainedCountryExitOutbound(regionCode, regionExits = {}, baseDetourTag = "") {
+  const raw = regionExits && regionExits[regionCode] || "";
+  if (!raw) return null;
+  const spec = parseRegionExitSpec(raw);
+  if (!spec.upstreamProxy) return null;
+  const parsed = parseUpstreamProxy(spec.upstreamProxy);
+  if (!parsed) return null;
+  const tag = `\u843D\u5730-${regionCode}-\u51FA\u53E3`;
+  const outbound = {
+    type: parsed.type === "http" ? "http" : "socks",
+    tag,
+    server: parsed.host,
+    server_port: Number(parsed.port) || 1080,
+    ...parsed.username ? { username: parsed.username } : {},
+    ...parsed.password ? { password: parsed.password } : {},
+    ...baseDetourTag ? { detour: baseDetourTag } : {}
+  };
+  return outbound;
 }
-function buildSingbox({
+function prepareWarpRoutingPlan({
   privateKey,
   v4,
   v6,
@@ -6166,88 +6561,172 @@ function buildSingbox({
 }) {
   const { server, port: serverPort } = splitEndpointHostPort(endpoint, 2408);
   const useDetour = Boolean(wssTunnel && tunnel && tunnel.host && tunnel.uuid);
-  const attachEndpointDetour = Boolean(useDetour && udpRelaySupported !== false);
   const avoidList = parseAvoidRegions(avoidRegions);
   const regionCode = normalizeRegionCode(region);
   const regionMeta = regionCode ? getRegionMeta(regionCode) : null;
+  const omitEarlyData = Boolean(tunnel?.disableEarlyData);
+  const enableEch = Boolean(tunnel?.enableEch);
   const tunnelTag = regionMeta ? `${WSS_TUNNEL_TAG}-${regionMeta.code}` : WSS_TUNNEL_TAG;
   const tunnelWsPath = buildRegionWsPath(
-    tunnel?.wsPath || "/?ed=2560",
+    tunnel?.wsPath || (omitEarlyData ? "/" : "/?ed=2560"),
     regionCode,
     strictRegion && Boolean(regionCode),
-    { avoidRegions: regionMeta ? [] : avoidList }
+    {
+      avoidRegions: regionMeta ? [] : avoidList,
+      omitEarlyData
+    }
   );
   const nonAvoidedExits = !regionMeta && avoidList.length > 0 && regionExits ? POPULAR_REGIONS.filter((r) => Boolean(regionExits[r.code]) && !avoidList.includes(r.code)) : [];
   const primaryNonAvoidedTag = nonAvoidedExits.length > 0 ? `${WSS_TUNNEL_TAG}-${nonAvoidedExits[0].code}` : "";
-  const activeDetourTag = primaryNonAvoidedTag || tunnelTag;
+  const attachEndpointDetour = Boolean(useDetour && !regionMeta && udpRelaySupported !== false);
+  const wgDetourTag = attachEndpointDetour ? primaryNonAvoidedTag || tunnelTag : void 0;
+  const directChainedExit = !useDetour && regionMeta ? buildChainedCountryExitOutbound(regionMeta.code, regionExits, name) : null;
+  return {
+    server,
+    serverPort,
+    privateKey,
+    v4,
+    v6,
+    peerPublicKey,
+    reserved,
+    name,
+    useDetour,
+    attachEndpointDetour,
+    wgDetourTag,
+    avoidList,
+    regionCode,
+    regionMeta,
+    omitEarlyData,
+    enableEch,
+    tunnelTag,
+    tunnelWsPath,
+    nonAvoidedExits,
+    primaryNonAvoidedTag,
+    directChainedExit,
+    tunnel
+  };
+}
+function buildModernProfile({
+  plan,
+  includeMixedInbound = false,
+  selectorPrefix = ""
+}) {
   const wgEndpoint = {
     type: "wireguard",
-    tag: name,
+    tag: plan.name,
     system: false,
     mtu: 1280,
-    address: [v4, v6].filter(Boolean),
-    private_key: privateKey,
+    address: [plan.v4, plan.v6].filter(Boolean),
+    private_key: plan.privateKey,
     peers: [
       {
-        address: server,
-        port: serverPort,
-        public_key: peerPublicKey,
+        address: plan.server,
+        port: plan.serverPort,
+        public_key: plan.peerPublicKey,
         allowed_ips: ["0.0.0.0/0", "::/0"],
         persistent_keepalive_interval: 25,
-        reserved
+        reserved: plan.reserved
       }
     ],
-    ...!isIpAddress(server) ? { domain_resolver: "direct-dns" } : {},
-    ...attachEndpointDetour ? { detour: activeDetourTag } : {}
+    ...!isIpAddress(plan.server) ? { domain_resolver: "direct-dns" } : {},
+    ...plan.wgDetourTag ? { detour: plan.wgDetourTag } : {}
   };
   const outbounds = [];
   const tunnelTags = [];
-  if (useDetour) {
-    for (const r of nonAvoidedExits) {
+  if (plan.useDetour) {
+    for (const r of plan.nonAvoidedExits) {
       const rTag = `${WSS_TUNNEL_TAG}-${r.code}`;
       tunnelTags.push(rTag);
       outbounds.push(
         buildVlessWssTls13Outbound({
-          uuid: tunnel.uuid,
-          host: tunnel.host,
-          server: tunnel.server || tunnel.host,
-          port: tunnel.port || 443,
-          wsPath: buildRegionWsPath(tunnel?.wsPath || "/?ed=2560", r.code, false),
-          tag: rTag
+          uuid: plan.tunnel.uuid,
+          host: plan.tunnel.host,
+          server: plan.tunnel.server || plan.tunnel.host,
+          port: plan.tunnel.port || 443,
+          wsPath: buildRegionWsPath(
+            plan.tunnel?.wsPath || (plan.omitEarlyData ? "/" : "/?ed=2560"),
+            r.code,
+            false,
+            { omitEarlyData: plan.omitEarlyData }
+          ),
+          tag: rTag,
+          enableEch: plan.enableEch,
+          omitEarlyData: plan.omitEarlyData
         })
       );
     }
-    tunnelTags.push(tunnelTag);
+    tunnelTags.push(plan.tunnelTag);
     outbounds.push(
       buildVlessWssTls13Outbound({
-        uuid: tunnel.uuid,
-        host: tunnel.host,
-        server: tunnel.server || tunnel.host,
-        port: tunnel.port || 443,
-        wsPath: tunnelWsPath,
-        tag: tunnelTag
+        uuid: plan.tunnel.uuid,
+        host: plan.tunnel.host,
+        server: plan.tunnel.server || plan.tunnel.host,
+        port: plan.tunnel.port || 443,
+        wsPath: plan.tunnelWsPath,
+        tag: plan.tunnelTag,
+        enableEch: plan.enableEch,
+        omitEarlyData: plan.omitEarlyData
       })
     );
   }
+  if (plan.directChainedExit) {
+    outbounds.push(plan.directChainedExit);
+  }
   outbounds.push({ type: "direct", tag: "direct" });
-  const needsSelector = Boolean(useDetour && (regionMeta || avoidList.length > 0 || !attachEndpointDetour));
-  const finalOutbound = needsSelector ? `${name} \xB7 \u5207\u6362\u63A7\u5236` : name;
+  const needsSelector = Boolean(
+    plan.useDetour && (plan.regionMeta || plan.avoidList.length > 0 || !plan.attachEndpointDetour) || plan.directChainedExit
+  );
+  const selectorTag = `${selectorPrefix}${plan.name} \xB7 \u5207\u6362\u63A7\u5236`;
+  const finalOutbound = needsSelector ? selectorTag : plan.name;
   if (needsSelector) {
-    const preferTunnelDefault = Boolean(!attachEndpointDetour && (regionMeta || avoidList.length > 0));
-    const selectorList = preferTunnelDefault ? [...tunnelTags, name] : [name, ...tunnelTags];
+    let selectorList;
+    let defaultTag;
+    if (plan.directChainedExit) {
+      selectorList = [plan.directChainedExit.tag, plan.name];
+      defaultTag = plan.directChainedExit.tag;
+    } else if (plan.regionMeta) {
+      selectorList = [...tunnelTags, plan.name];
+      defaultTag = plan.tunnelTag;
+    } else if (!plan.attachEndpointDetour && plan.avoidList.length > 0) {
+      selectorList = [...tunnelTags, plan.name];
+      defaultTag = tunnelTags[0];
+    } else {
+      selectorList = [plan.name, ...tunnelTags];
+      defaultTag = plan.name;
+    }
     outbounds.unshift({
       type: "selector",
-      tag: finalOutbound,
+      tag: selectorTag,
       outbounds: selectorList,
-      default: preferTunnelDefault ? tunnelTags[0] : name
+      default: defaultTag
     });
   }
   const bootstrapDomains = [
-    ...new Set([server, useDetour ? tunnel.host : ""].filter((h) => h && !isIpAddress(h)))
+    ...new Set(
+      [
+        plan.server,
+        plan.useDetour ? plan.tunnel.host : "",
+        plan.useDetour && plan.tunnel.server ? plan.tunnel.server : ""
+      ].filter((h) => h && !isIpAddress(h))
+    )
   ];
   const dnsRules = [];
   if (bootstrapDomains.length) {
     dnsRules.push({ domain: bootstrapDomains, action: "route", server: "direct-dns" });
+  }
+  const inbounds = [
+    {
+      type: "tun",
+      tag: "tun-in",
+      address: ["172.19.0.1/30", "fdfe:dcba:9876::1/126"],
+      mtu: 1400,
+      auto_route: true,
+      strict_route: false,
+      stack: "mixed"
+    }
+  ];
+  if (includeMixedInbound) {
+    inbounds.push({ type: "mixed", tag: "mixed-in", listen: "127.0.0.1", listen_port: 2080 });
   }
   return JSON.stringify(
     {
@@ -6257,7 +6736,7 @@ function buildSingbox({
           {
             tag: "wg-doh",
             type: "https",
-            server: "1.1.1.1",
+            server: "8.8.8.8",
             server_port: 443,
             path: "/dns-query",
             detour: finalOutbound
@@ -6271,17 +6750,7 @@ function buildSingbox({
         final: "wg-doh",
         strategy: "prefer_ipv4"
       },
-      inbounds: [
-        {
-          type: "tun",
-          tag: "tun-in",
-          address: ["172.19.0.1/30", "fdfe:dcba:9876::1/126"],
-          mtu: 1400,
-          auto_route: true,
-          strict_route: false,
-          stack: "mixed"
-        }
-      ],
+      inbounds,
       endpoints: [wgEndpoint],
       outbounds,
       route: {
@@ -6293,6 +6762,255 @@ function buildSingbox({
         default_domain_resolver: "direct-dns",
         final: finalOutbound,
         auto_detect_interface: true
+      }
+    },
+    null,
+    2
+  );
+}
+function buildSingbox(renderProfile) {
+  const plan = prepareWarpRoutingPlan(renderProfile);
+  return buildModernProfile({ plan, includeMixedInbound: false, selectorPrefix: "" });
+}
+function buildWarpKaringConfig(renderProfile) {
+  const plan = prepareWarpRoutingPlan(renderProfile);
+  return buildModernProfile({ plan, includeMixedInbound: true, selectorPrefix: "Karing-" });
+}
+function buildWarpNekoboxConfig(renderProfile) {
+  const plan = prepareWarpRoutingPlan(renderProfile);
+  const wgOutbound = {
+    type: "wireguard",
+    tag: plan.name,
+    server: plan.server,
+    server_port: plan.serverPort,
+    local_address: [plan.v4, plan.v6].filter(Boolean),
+    private_key: plan.privateKey,
+    peer_public_key: plan.peerPublicKey,
+    reserved: plan.reserved,
+    mtu: 1280,
+    ...plan.wgDetourTag ? { detour: plan.wgDetourTag } : {}
+  };
+  const outbounds = [wgOutbound];
+  const tunnelTags = [];
+  if (plan.useDetour) {
+    for (const r of plan.nonAvoidedExits) {
+      const rTag = `${WSS_TUNNEL_TAG}-${r.code}`;
+      tunnelTags.push(rTag);
+      outbounds.push(
+        buildVlessWssTls13Outbound({
+          uuid: plan.tunnel.uuid,
+          host: plan.tunnel.host,
+          server: plan.tunnel.server || plan.tunnel.host,
+          port: plan.tunnel.port || 443,
+          wsPath: buildRegionWsPath(
+            plan.tunnel?.wsPath || (plan.omitEarlyData ? "/" : "/?ed=2560"),
+            r.code,
+            false,
+            { omitEarlyData: plan.omitEarlyData }
+          ),
+          tag: rTag,
+          enableEch: plan.enableEch,
+          omitEarlyData: plan.omitEarlyData,
+          includeDomainResolver: false
+        })
+      );
+    }
+    tunnelTags.push(plan.tunnelTag);
+    outbounds.push(
+      buildVlessWssTls13Outbound({
+        uuid: plan.tunnel.uuid,
+        host: plan.tunnel.host,
+        server: plan.tunnel.server || plan.tunnel.host,
+        port: plan.tunnel.port || 443,
+        wsPath: plan.tunnelWsPath,
+        tag: plan.tunnelTag,
+        enableEch: plan.enableEch,
+        omitEarlyData: plan.omitEarlyData,
+        includeDomainResolver: false
+      })
+    );
+  }
+  if (plan.directChainedExit) {
+    outbounds.push(plan.directChainedExit);
+  }
+  const needsSelector = Boolean(
+    plan.useDetour && (plan.regionMeta || plan.avoidList.length > 0 || !plan.attachEndpointDetour) || plan.directChainedExit
+  );
+  const selectorTag = `NekoBox-${plan.name}`;
+  const finalOutbound = needsSelector ? selectorTag : plan.name;
+  if (needsSelector) {
+    let selectorList;
+    let defaultTag;
+    if (plan.directChainedExit) {
+      selectorList = [plan.directChainedExit.tag, plan.name];
+      defaultTag = plan.directChainedExit.tag;
+    } else if (plan.regionMeta) {
+      selectorList = [...tunnelTags, plan.name];
+      defaultTag = plan.tunnelTag;
+    } else if (!plan.attachEndpointDetour && plan.avoidList.length > 0) {
+      selectorList = [...tunnelTags, plan.name];
+      defaultTag = tunnelTags[0];
+    } else {
+      selectorList = [plan.name, ...tunnelTags];
+      defaultTag = plan.name;
+    }
+    outbounds.unshift({
+      type: "selector",
+      tag: selectorTag,
+      outbounds: selectorList,
+      default: defaultTag
+    });
+  }
+  outbounds.push({ type: "direct", tag: "direct" });
+  outbounds.push({ type: "dns", tag: "dns-out" });
+  outbounds.push({ type: "block", tag: "block" });
+  return JSON.stringify(
+    {
+      log: { level: "warn" },
+      dns: {
+        servers: [
+          {
+            tag: "remote-dns",
+            address: "https://8.8.8.8/dns-query",
+            detour: finalOutbound
+          },
+          {
+            tag: "local-dns",
+            address: "local",
+            detour: "direct"
+          }
+        ],
+        rules: [{ outbound: "any", server: "local-dns" }],
+        final: "remote-dns",
+        strategy: "prefer_ipv4"
+      },
+      inbounds: [
+        {
+          type: "tun",
+          tag: "tun-in",
+          inet4_address: "172.19.0.1/30",
+          mtu: 1400,
+          auto_route: true,
+          strict_route: false,
+          stack: "system",
+          sniff: true
+        },
+        { type: "mixed", tag: "mixed-in", listen: "127.0.0.1", listen_port: 2080, sniff: true }
+      ],
+      outbounds,
+      route: {
+        rules: [
+          { protocol: "dns", outbound: "dns-out" },
+          { ip_is_private: true, outbound: "direct" }
+        ],
+        final: finalOutbound,
+        auto_detect_interface: true
+      }
+    },
+    null,
+    2
+  );
+}
+function buildWarpV2rayngConfig(renderProfile) {
+  const plan = prepareWarpRoutingPlan(renderProfile);
+  const wgOutbound = {
+    tag: plan.name,
+    protocol: "wireguard",
+    settings: {
+      secretKey: plan.privateKey,
+      address: [plan.v4, plan.v6].filter(Boolean),
+      peers: [
+        {
+          publicKey: plan.peerPublicKey,
+          allowedIPs: ["0.0.0.0/0", "::/0"],
+          endpoint: `${plan.server}:${plan.serverPort}`,
+          keepAlive: 25
+        }
+      ],
+      reserved: plan.reserved,
+      mtu: 1280
+    }
+  };
+  const outbounds = [];
+  let activeTag = plan.name;
+  if (plan.useDetour) {
+    const vlessTag = plan.tunnelTag;
+    const cleanHost = String(plan.tunnel.host || "").trim() || "your-domain.example.com";
+    const targetServer = String(plan.tunnel.server || "").trim() || cleanHost;
+    const vlessOutbound = {
+      tag: vlessTag,
+      protocol: "vless",
+      settings: {
+        vnext: [
+          {
+            address: targetServer,
+            port: Number(plan.tunnel.port) || 443,
+            users: [{ id: plan.tunnel.uuid, encryption: "none" }]
+          }
+        ]
+      },
+      streamSettings: {
+        network: "ws",
+        security: "tls",
+        tlsSettings: {
+          serverName: cleanHost,
+          allowInsecure: false,
+          fingerprint: "chrome",
+          alpn: ["http/1.1"],
+          ...plan.enableEch ? { echConfigList: DEFAULT_ECH_CONFIG } : {}
+        },
+        wsSettings: {
+          path: plan.tunnelWsPath,
+          host: cleanHost,
+          headers: { Host: cleanHost }
+        }
+      }
+    };
+    if (plan.regionMeta || !plan.attachEndpointDetour) {
+      outbounds.push(vlessOutbound, wgOutbound);
+      activeTag = vlessTag;
+    } else {
+      outbounds.push(wgOutbound, vlessOutbound);
+      activeTag = plan.name;
+    }
+  } else {
+    outbounds.push(wgOutbound);
+  }
+  outbounds.push(
+    { tag: "direct", protocol: "freedom", settings: {} },
+    { tag: "block", protocol: "blackhole", settings: {} }
+  );
+  return JSON.stringify(
+    {
+      log: { loglevel: "warning" },
+      dns: {
+        servers: ["https+local://8.8.8.8/dns-query", "localhost"]
+      },
+      inbounds: [
+        {
+          tag: "socks-in",
+          port: 10808,
+          listen: "127.0.0.1",
+          protocol: "socks",
+          sniffing: { enabled: true, destOverride: ["http", "tls"] },
+          settings: { auth: "noauth", udp: true }
+        },
+        {
+          tag: "http-in",
+          port: 10809,
+          listen: "127.0.0.1",
+          protocol: "http",
+          sniffing: { enabled: true, destOverride: ["http", "tls"] },
+          settings: { allowTransparent: false }
+        }
+      ],
+      outbounds,
+      routing: {
+        domainStrategy: "IPIfNonMatch",
+        rules: [
+          { type: "field", ip: ["geoip:private"], outboundTag: "direct" },
+          { type: "field", port: "0-65535", outboundTag: activeTag }
+        ]
       }
     },
     null,
@@ -6390,6 +7108,9 @@ function buildWarpProfileBundle(profile, options = {}) {
   const confFileName = `bjh-warp${safeSuffix}.conf`;
   const zipFileName = `bjh-warp${safeSuffix}.zip`;
   const singboxFileName = `beijihu-warp-singbox${safeSuffix}.json`;
+  const karingFileName = `beijihu-warp-karing${safeSuffix}.json`;
+  const nekoboxFileName = `beijihu-warp-nekobox${safeSuffix}.json`;
+  const v2rayngFileName = `beijihu-warp-v2rayng${safeSuffix}.json`;
   return {
     name,
     endpoint,
@@ -6406,9 +7127,15 @@ function buildWarpProfileBundle(profile, options = {}) {
     confFileName,
     zipFileName,
     singboxFileName,
+    karingFileName,
+    nekoboxFileName,
+    v2rayngFileName,
     conf,
     wireguardConf: conf,
     singbox: buildSingbox(renderProfile),
+    karing: buildWarpKaringConfig(renderProfile),
+    nekobox: buildWarpNekoboxConfig(renderProfile),
+    v2rayng: buildWarpV2rayngConfig(renderProfile),
     link,
     wireguardLink: link,
     qrSvg: buildQrSvg(conf),
@@ -6467,23 +7194,19 @@ input:focus{border-color:var(--accent)}
 .btn-sm{padding:7px 10px;border-radius:8px;border:1px solid var(--border);background:#1e293b;color:var(--text);font-size:12px;cursor:pointer}
 .uuid-hint{margin-top:18px;padding-top:16px;border-top:1px dashed var(--border);font-size:12px;color:var(--muted);line-height:1.6}
 .uuid-hint code{background:#1e293b;padding:2px 6px;border-radius:4px;color:#cbd5e1}
-
 .brand-avatar{width:54px!important;height:54px!important;padding:0!important;object-fit:cover;border-radius:50%!important;border:2px solid rgba(255,255,255,.72);box-shadow:0 8px 24px #fb923c44;flex:none}
 .theme-toggle{font-weight:700;white-space:nowrap}
 .uuid-tools{display:flex;align-items:center;gap:7px;margin-top:9px;flex-wrap:wrap}
 .uuid-tools input{min-width:180px;flex:1;padding:9px 10px;border:1px solid var(--border);border-radius:8px;background:#0f172a;color:var(--text);font:12px ui-monospace,monospace}
 .help-note{font-size:11px;color:var(--muted);margin-top:8px}
 .card{box-shadow:0 22px 60px -25px rgba(0,0,0,.55);border-color:rgba(148,163,184,.18)}
-.node-card,.meta-item,.tab-btn,.pill{transition:background .2s,border-color .2s,transform .2s}
-.node-card:hover{transform:translateY(-1px);border-color:var(--accent)}
-body.theme-light{--bg:#f3f6fc;--card:#ffffffee;--accent:#4f46e5;--accent-2:#7c3aed;--text:#172033;--muted:#5c687b;--border:#d7dfeb;--green:#059669;--yellow:#b45309;--red:#dc2626;background:radial-gradient(ellipse at top,#e8edff 0%,#f6f8fc 56%,#eef2f8 100%);color:var(--text)}
+body.theme-light{--bg:#f3f6fc;--card:#ffffffee;--accent:#4f46e5;--accent-2:#7c3aed;--text:#172033;--muted:#5c687b;--border:#d7dfeb;background:radial-gradient(ellipse at top,#e8edff 0%,#f6f8fc 56%,#eef2f8 100%);color:var(--text)}
 body.theme-light .card{background:rgba(255,255,255,.9);border-color:#dbe3ef;box-shadow:0 18px 44px -25px #34415d44}
-body.theme-light .meta-item,body.theme-light .tab-btn,body.theme-light .pill,body.theme-light .node-card{background:#f5f7fb;color:var(--text);border-color:#dbe3ef}
-body.theme-light input,body.theme-light textarea,body.theme-light pre{background:#fff!important;color:#172033!important;border-color:#d7dfeb!important}
-body.theme-light .tag-proto{background:#eef2ff;color:#4338ca;border-color:#c7d2fe}
-body.theme-light .tag-best{background:#fff7db;color:#92400e;border-color:#fde68a}
+body.theme-light input{background:#fff!important;color:#172033!important;border-color:#d7dfeb!important}
 body.theme-light .uuid-hint code{background:#eef2f7;color:#334155}
-body.theme-light .btn-sm,body.theme-light .card>.theme-toggle{background:#fff;color:#172033;border-color:#b8c5d8}body.theme-light .btn-sm:hover,body.theme-light .card>.theme-toggle:hover{background:#e9eff8;color:#111827}body.theme-light .btn-primary,body.theme-light .btn-primary:hover{background:linear-gradient(135deg,#4f46e5,#6d28d9);color:#fff;border-color:transparent}body.theme-light .err{background:#fff1f2;color:#9f1239;border-color:#fecdd3}.btn-sm:focus-visible,.tab-btn:focus-visible,.pill:focus-visible,.btn:focus-visible{outline:3px solid #a5b4fc;outline-offset:2px}.warp-result-grid{display:grid;grid-template-columns:minmax(0,1fr) 260px;gap:18px;align-items:start}.warp-qr-card{padding:14px;border:1px solid var(--border);border-radius:12px;background:rgba(15,23,42,.48);text-align:center}.warp-qr{display:block;width:min(100%,220px);aspect-ratio:1;margin:8px auto;padding:8px;border-radius:12px;background:#fff;image-rendering:pixelated}.local-proxy-grid{margin:14px 0}.proxy-explainer{font-size:13px;line-height:1.65;margin-bottom:14px}body.theme-light .warp-qr-card{background:#f5f7fb;border-color:#dbe3ef}@media(max-width:760px){.warp-result-grid{grid-template-columns:1fr}.warp-qr-card{max-width:320px;margin:0 auto;width:100%}}@media(max-width:640px){body{padding:14px}.card{padding:16px}.brand h1{font-size:17px}.node-card{align-items:flex-start;flex-direction:column}.node-actions{width:100%}.node-actions button{flex:1}.header-actions{gap:6px}}
+body.theme-light .btn-sm,body.theme-light .card>.theme-toggle{background:#fff;color:#172033;border-color:#b8c5d8}
+body.theme-light .err{background:#fff1f2;color:#9f1239;border-color:#fecdd3}
+@media(max-width:640px){body{padding:14px}.card{padding:20px}.brand h1{font-size:18px}}
 </style>
 </head>
 <body>
@@ -6496,7 +7219,7 @@ body.theme-light .btn-sm,body.theme-light .card>.theme-toggle{background:#fff;co
       <p>\u5317 \u6781 \u6B22 \u8FCE \u4F60</p>
     </div>
   </div>
-  ${errorMessage ? `<div class="err">${errorMessage}</div>` : ""}
+  ${errorMessage ? `<div class="err">${escapeHtml(errorMessage)}</div>` : ""}
   <form method="POST" action="${base}/login">
     <label for="password">\u9762\u677F\u8BBF\u95EE\u5BC6\u7801</label>
     <input id="password" name="password" type="password" required autofocus placeholder="\u8F93\u5165\u5BC6\u7801\u540E\u56DE\u8F66">
@@ -6519,7 +7242,21 @@ generateUuid();
 </body>
 </html>`;
 }
-function panelPage({ uuid, trojanPassword = "", ssPassword = "", host, reqHost = "", wsPath = "", passwordBackend, base = "", subPrefix = "", runtimeSettings = {}, storageHealth = {}, antiDetection = {}, platform = "cloudflare", udpRelaySupported = false }) {
+function panelPage({
+  uuid,
+  ssPassword = "",
+  host,
+  reqHost = "",
+  wsPath = "",
+  passwordBackend,
+  base = "",
+  subPrefix = "",
+  runtimeSettings = {},
+  storageHealth = {},
+  antiDetection = {},
+  platform = "cloudflare",
+  udpRelaySupported = false
+}) {
   const effectiveHost = String(host || reqHost || "");
   const isDefaultWorkersDomain = /\.(?:workers\.dev|pages\.dev)$/i.test(effectiveHost);
   const isLocalHost = /^(?:localhost|127\.0\.0\.1|0\.0\.0\.0)$/i.test(effectiveHost);
@@ -6532,51 +7269,67 @@ function panelPage({ uuid, trojanPassword = "", ssPassword = "", host, reqHost =
 <html lang="zh-CN">
 <head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1">
-<title>\u5317\u6781\u72D0 \xB7 VLESS \u8282\u70B9\u4E2D\u5FC3</title>
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>\u5317\u6781\u72D0 \xB7 VLESS / Shadowsocks / WireGuard \u8282\u70B9\u4E2D\u5FC3</title>
 <meta name="theme-color" content="#111827">
 <style>
 :root{--bg:#0b0f19;--card:#111827dd;--accent:#6366f1;--accent-2:#8b5cf6;--text:#f3f4f6;--muted:#9ca3af;--border:#1f2937;--green:#10b981;--yellow:#f59e0b;--red:#ef4444}
 *{box-sizing:border-box;margin:0;padding:0}
-body{min-height:100vh;background:radial-gradient(ellipse at top,#1e1b4b 0%,#0f172a 45%,#020617 100%);color:var(--text);font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,"PingFang SC",sans-serif;padding:24px}
-.container{max-width:1160px;margin:0 auto}
-header{display:flex;align-items:center;justify-content:space-between;margin-bottom:24px;padding-bottom:16px;border-bottom:1px solid rgba(255,255,255,0.06)}
-.brand{display:flex;align-items:center;gap:12px}
-.brand img{width:42px;height:42px;border-radius:10px}
-.brand h1{font-size:20px;font-weight:700}
-.brand p{font-size:11px;color:var(--muted);letter-spacing:3px}
-.header-actions{display:flex;gap:10px}
-.btn-sm{padding:8px 14px;border-radius:8px;border:1px solid var(--border);background:#1e293b;color:var(--text);font-size:13px;cursor:pointer;text-decoration:none;transition:all .15s}
+body{min-height:100vh;background:radial-gradient(ellipse at top,#1e1b4b 0%,#0f172a 45%,#020617 100%);color:var(--text);font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,"PingFang SC",sans-serif;padding:20px;overflow-x:hidden}
+.container{max-width:1160px;margin:0 auto;width:100%}
+header{display:flex;align-items:center;justify-content:space-between;gap:12px;margin-bottom:18px;padding-bottom:14px;border-bottom:1px solid rgba(255,255,255,0.06);flex-wrap:wrap}
+.brand{display:flex;align-items:center;gap:12px;min-width:0}
+.brand h1{font-size:19px;font-weight:700;line-height:1.3}
+.brand p{font-size:11px;color:var(--muted);letter-spacing:1.5px;margin-top:2px}
+.header-actions{display:flex;gap:8px;align-items:center;flex-wrap:wrap}
+.btn-sm{padding:8px 13px;min-height:38px;border-radius:9px;border:1px solid var(--border);background:#1e293b;color:var(--text);font-size:13px;cursor:pointer;text-decoration:none;transition:all .15s;display:inline-flex;align-items:center;justify-content:center;gap:5px;white-space:nowrap}
 .btn-sm:hover{background:#334155}
 .btn-primary{background:linear-gradient(135deg,var(--accent),var(--accent-2));border:none;color:#fff}
 
-.card{background:var(--card);backdrop-filter:blur(16px);border:1px solid rgba(255,255,255,0.08);border-radius:16px;padding:20px;margin-bottom:20px;box-shadow:0 15px 35px -10px rgba(0,0,0,0.4)}
-.card-title{font-size:15px;font-weight:600;margin-bottom:14px;display:flex;align-items:center;justify-content:space-between}
+.card{background:var(--card);backdrop-filter:blur(16px);border:1px solid rgba(148,163,184,.18);border-radius:16px;padding:18px;margin-bottom:18px;box-shadow:0 22px 60px -25px rgba(0,0,0,.55)}
+.card-title{font-size:15px;font-weight:600;margin-bottom:14px;display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap}
 
-.meta-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:14px}
-.meta-item{background:#0f172a;border:1px solid var(--border);border-radius:10px;padding:12px}
-.meta-label{font-size:12px;color:var(--muted);margin-bottom:6px}
+details.collapsible-card>summary.collapsible-summary,
+details.collapsible-sub>summary.sub-summary{list-style:none;cursor:pointer;user-select:none;display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap}
+details.collapsible-card>summary::-webkit-details-marker,
+details.collapsible-sub>summary::-webkit-details-marker{display:none}
+details.collapsible-card>summary.collapsible-summary{margin-bottom:0;font-size:15px;font-weight:600}
+details.collapsible-card[open]>summary.collapsible-summary{margin-bottom:14px}
+details.collapsible-sub>summary.sub-summary{font-size:13.5px;font-weight:600;margin-bottom:0}
+details.collapsible-sub[open]>summary.sub-summary{margin-bottom:10px;padding-bottom:8px;border-bottom:1px dashed rgba(148,163,184,0.18)}
+.chev-hint{font-size:12px;color:var(--muted);font-weight:500}
+details[open]>summary .chev-open{display:none}
+details:not([open])>summary .chev-close{display:none}
+
+.meta-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:12px}
+.meta-item{background:#0f172a;border:1px solid var(--border);border-radius:12px;padding:12px;min-width:0}
+.meta-label{font-size:12px;color:var(--muted);margin-bottom:6px;font-weight:500}
 .meta-value{font-size:13px;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;word-break:break-all}
 
 .nav-tabs{display:flex;flex-wrap:wrap;gap:8px;margin-bottom:16px}
-.tab-btn{padding:8px 16px;border-radius:8px;border:1px solid var(--border);background:#0f172a;color:var(--muted);font-size:13px;cursor:pointer;font-weight:500;transition:all .15s}
+.tab-btn{padding:9px 14px;min-height:40px;border-radius:10px;border:1px solid var(--border);background:#0f172a;color:var(--muted);font-size:13px;cursor:pointer;font-weight:500;transition:all .15s;white-space:nowrap}
 .tab-btn.active{background:linear-gradient(135deg,var(--accent),var(--accent-2));color:#fff;border-color:transparent}
 
-.filter-bar{display:flex;align-items:center;gap:10px;margin-bottom:14px;flex-wrap:wrap}
-.pill{padding:5px 12px;border-radius:20px;font-size:12px;cursor:pointer;background:#1e293b;border:1px solid var(--border);color:var(--muted)}
+.filter-bar{display:flex;align-items:center;gap:8px;margin-bottom:12px;flex-wrap:wrap}
+.pill{padding:6px 12px;min-height:32px;border-radius:20px;font-size:12px;cursor:pointer;background:#1e293b;border:1px solid var(--border);color:var(--muted);display:inline-flex;align-items:center;gap:4px}
 .pill.active{background:var(--accent);color:#fff;border-color:var(--accent)}
 
+.quick-switch-bar{display:flex;align-items:center;gap:10px;flex-wrap:wrap;padding:12px;border-radius:12px;background:rgba(15,23,42,.72);border:1px solid rgba(99,102,241,.28);margin-bottom:14px}
+.switch-chip{display:inline-flex;align-items:center;gap:8px;padding:7px 12px;border-radius:10px;border:1px solid var(--border);background:#0f172a;cursor:pointer;font-size:13px;color:var(--text)}
+.refresh-alert{display:none;margin-bottom:14px;padding:12px 14px;border-radius:12px;background:rgba(245,158,11,0.16);border:1px solid rgba(245,158,11,0.55);color:#fcd34d;font-size:13px;line-height:1.6;font-weight:600}
+.refresh-alert.show{display:block}
+
 .node-list{display:grid;grid-template-columns:1fr;gap:10px}
-.node-card{background:#0f172a;border:1px solid var(--border);border-radius:10px;padding:14px;display:flex;align-items:center;justify-content:space-between;gap:14px}
+.node-card{background:#0f172a;border:1px solid var(--border);border-radius:12px;padding:14px;display:flex;align-items:center;justify-content:space-between;gap:12px}
 .node-info{flex:1;min-width:0}
-.node-name{font-size:14px;font-weight:600;margin-bottom:4px;display:flex;align-items:center;gap:8px}
+.node-name{font-size:14px;font-weight:600;margin-bottom:4px;display:flex;align-items:center;gap:6px;flex-wrap:wrap}
 .tag-badge{padding:2px 8px;border-radius:10px;font-size:11px;font-weight:600}
 .tag-best{background:rgba(245,158,11,0.2);color:#fbbf24;border:1px solid rgba(245,158,11,0.4)}
 .tag-proto{background:#1e293b;color:#a5b4fc;border:1px solid #3730a3}
-.node-detail{font-size:12px;color:var(--muted);font-family:ui-monospace,monospace}
-.node-actions{display:flex;align-items:center;gap:8px}
+.node-detail{font-size:12px;color:var(--muted);font-family:ui-monospace,monospace;word-break:break-all;line-height:1.5}
+.node-actions{display:flex;align-items:center;gap:8px;flex-shrink:0}
 
-.status-dot{width:8px;height:8px;border-radius:50%;display:inline-block;margin-right:6px}
+.status-dot{width:8px;height:8px;border-radius:50%;display:inline-block;margin-right:4px}
 .dot-idle{background:var(--muted)}
 .dot-ok{background:var(--green)}
 .dot-err{background:var(--red)}
@@ -6584,24 +7337,63 @@ header{display:flex;align-items:center;justify-content:space-between;margin-bott
 textarea,pre{width:100%;background:#0a0f1d;border:1px solid var(--border);border-radius:10px;padding:12px;color:#e2e8f0;font-family:ui-monospace,Menlo,monospace;font-size:12px;line-height:1.5;resize:vertical}
 .sub-bar{display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-top:10px}
 
-footer{text-align:center;font-size:12px;color:var(--muted);margin-top:40px;padding-top:20px;border-top:1px solid rgba(255,255,255,0.06)}
-
-.brand-avatar{width:54px!important;height:54px!important;padding:0!important;object-fit:cover;border-radius:50%!important;border:2px solid rgba(255,255,255,.72);box-shadow:0 8px 24px #fb923c44;flex:none}
+footer{text-align:center;font-size:12px;color:var(--muted);margin-top:32px;padding-top:18px;border-top:1px solid rgba(255,255,255,0.06)}
+.brand-avatar{width:48px!important;height:48px!important;padding:0!important;object-fit:cover;border-radius:50%!important;border:2px solid rgba(255,255,255,.72);box-shadow:0 8px 24px #fb923c44;flex:none}
 .theme-toggle{font-weight:700;white-space:nowrap}
 .uuid-tools{display:flex;align-items:center;gap:7px;margin-top:9px;flex-wrap:wrap}
-.uuid-tools input{min-width:180px;flex:1;padding:9px 10px;border:1px solid var(--border);border-radius:8px;background:#0f172a;color:var(--text);font:12px ui-monospace,monospace}
-.help-note{font-size:11px;color:var(--muted);margin-top:8px}
-.card{box-shadow:0 22px 60px -25px rgba(0,0,0,.55);border-color:rgba(148,163,184,.18)}
+.uuid-tools input{min-width:160px;flex:1;padding:9px 10px;border:1px solid var(--border);border-radius:8px;background:#0f172a;color:var(--text);font:12px ui-monospace,monospace}
+.help-note{font-size:11.5px;color:var(--muted);margin-top:8px;line-height:1.6}
 .node-card,.meta-item,.tab-btn,.pill{transition:background .2s,border-color .2s,transform .2s}
-.node-card:hover{transform:translateY(-1px);border-color:var(--accent)}
+.node-card:hover{border-color:var(--accent)}
+
+.warp-result-grid{display:grid;grid-template-columns:minmax(0,1fr) 250px;gap:16px;align-items:start}
+.warp-qr-card{padding:14px;border:1px solid var(--border);border-radius:12px;background:rgba(15,23,42,.48);text-align:center}
+.warp-qr{display:block;width:min(100%,210px);aspect-ratio:1;margin:8px auto;padding:8px;border-radius:12px;background:#fff;image-rendering:pixelated}
+.local-proxy-grid{margin:14px 0}
+.proxy-explainer{font-size:13px;line-height:1.65;margin-bottom:14px}
+.region-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(270px,1fr));gap:12px}
+.region-card{background:#0f172a;border:1px solid var(--border);border-radius:10px;padding:12px}
+.region-head{display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;font-size:13px;font-weight:600;gap:8px;flex-wrap:wrap}
+.region-input{width:100%;padding:9px 10px;border-radius:8px;border:1px solid var(--border);background:#090d16;color:var(--text);font:12px ui-monospace,monospace;margin-bottom:8px}
+.region-status{font-size:11px;color:var(--muted);line-height:1.5;min-height:18px}
+.sub-controls{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+select.btn-sm{appearance:auto}
+.client-selector-bar{display:flex;gap:8px;flex-wrap:wrap;margin-bottom:12px}
+
 body.theme-light{--bg:#f3f6fc;--card:#ffffffee;--accent:#4f46e5;--accent-2:#7c3aed;--text:#172033;--muted:#5c687b;--border:#d7dfeb;--green:#059669;--yellow:#b45309;--red:#dc2626;background:radial-gradient(ellipse at top,#e8edff 0%,#f6f8fc 56%,#eef2f8 100%);color:var(--text)}
-body.theme-light .card{background:rgba(255,255,255,.9);border-color:#dbe3ef;box-shadow:0 18px 44px -25px #34415d44}
-body.theme-light .meta-item,body.theme-light .tab-btn,body.theme-light .pill,body.theme-light .node-card{background:#f5f7fb;color:var(--text);border-color:#dbe3ef}
+body.theme-light .card{background:rgba(255,255,255,.92);border-color:#dbe3ef;box-shadow:0 18px 44px -25px #34415d44}
+body.theme-light .meta-item,body.theme-light .tab-btn,body.theme-light .pill,body.theme-light .node-card,body.theme-light .region-card,body.theme-light .quick-switch-bar,body.theme-light .switch-chip{background:#f5f7fb;color:var(--text);border-color:#dbe3ef}
 body.theme-light input,body.theme-light textarea,body.theme-light pre{background:#fff!important;color:#172033!important;border-color:#d7dfeb!important}
 body.theme-light .tag-proto{background:#eef2ff;color:#4338ca;border-color:#c7d2fe}
 body.theme-light .tag-best{background:#fff7db;color:#92400e;border-color:#fde68a}
 body.theme-light .uuid-hint code{background:#eef2f7;color:#334155}
-body.theme-light .btn-sm,body.theme-light .card>.theme-toggle{background:#fff;color:#172033;border-color:#b8c5d8}body.theme-light .btn-sm:hover,body.theme-light .card>.theme-toggle:hover{background:#e9eff8;color:#111827}body.theme-light .btn-primary,body.theme-light .btn-primary:hover{background:linear-gradient(135deg,#4f46e5,#6d28d9);color:#fff;border-color:transparent}body.theme-light .err{background:#fff1f2;color:#9f1239;border-color:#fecdd3}.btn-sm:focus-visible,.tab-btn:focus-visible,.pill:focus-visible,.btn:focus-visible{outline:3px solid #a5b4fc;outline-offset:2px}.warp-result-grid{display:grid;grid-template-columns:minmax(0,1fr) 260px;gap:18px;align-items:start}.warp-qr-card{padding:14px;border:1px solid var(--border);border-radius:12px;background:rgba(15,23,42,.48);text-align:center}.warp-qr{display:block;width:min(100%,220px);aspect-ratio:1;margin:8px auto;padding:8px;border-radius:12px;background:#fff;image-rendering:pixelated}.local-proxy-grid{margin:14px 0}.proxy-explainer{font-size:13px;line-height:1.65;margin-bottom:14px}body.theme-light .warp-qr-card{background:#f5f7fb;border-color:#dbe3ef}.region-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(300px,1fr));gap:12px}.region-card{background:#0f172a;border:1px solid var(--border);border-radius:10px;padding:12px}.region-head{display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;font-size:13px;font-weight:600}.region-input{width:100%;padding:8px 10px;border-radius:8px;border:1px solid var(--border);background:#090d16;color:var(--text);font:12px ui-monospace,monospace;margin-bottom:8px}.region-status{font-size:11px;color:var(--muted);line-height:1.5;min-height:18px}.sub-controls{display:flex;align-items:center;gap:8px;flex-wrap:wrap}select.btn-sm{appearance:auto}body.theme-light .region-card{background:#f5f7fb;border-color:#dbe3ef}@media(max-width:760px){.warp-result-grid{grid-template-columns:1fr}.warp-qr-card{max-width:320px;margin:0 auto;width:100%}}@media(max-width:640px){body{padding:14px}.card{padding:16px}.brand h1{font-size:17px}.node-card{align-items:flex-start;flex-direction:column}.node-actions{width:100%}.node-actions button{flex:1}.header-actions{gap:6px}}
+body.theme-light .btn-sm{background:#fff;color:#172033;border-color:#b8c5d8}
+body.theme-light .btn-sm:hover{background:#e9eff8;color:#111827}
+body.theme-light .btn-primary,body.theme-light .btn-primary:hover{background:linear-gradient(135deg,#4f46e5,#6d28d9);color:#fff;border-color:transparent}
+body.theme-light .warp-qr-card{background:#f5f7fb;border-color:#dbe3ef}
+body.theme-light .refresh-alert{background:#fffbeb;color:#92400e;border-color:#f59e0b}
+.btn-sm:focus-visible,.tab-btn:focus-visible,.pill:focus-visible{outline:3px solid #a5b4fc;outline-offset:2px}
+
+@media(max-width:760px){
+  .warp-result-grid{grid-template-columns:1fr}
+  .warp-qr-card{max-width:300px;margin:0 auto;width:100%}
+  .nav-tabs{flex-wrap:nowrap;overflow-x:auto;-webkit-overflow-scrolling:touch;padding-bottom:6px;scrollbar-width:thin}
+}
+@media(max-width:640px){
+  body{padding:10px}
+  .card{padding:14px;border-radius:14px;margin-bottom:14px}
+  header{margin-bottom:12px;padding-bottom:10px}
+  .brand h1{font-size:16px}
+  .brand p{font-size:10px;letter-spacing:1px}
+  .card-title{flex-direction:column;align-items:flex-start}
+  .sub-controls,.sub-bar,.quick-switch-bar{width:100%}
+  .sub-controls>*,.sub-bar>*{flex:1 1 auto}
+  .node-card{align-items:flex-start;flex-direction:column}
+  .node-actions{width:100%}
+  .node-actions button{flex:1}
+  select.btn-sm,.region-input{width:100%!important;max-width:none!important}
+  .meta-grid,.region-grid{grid-template-columns:1fr}
+}
 </style>
 </head>
 <body>
@@ -6610,8 +7402,8 @@ body.theme-light .btn-sm,body.theme-light .card>.theme-toggle{background:#fff;co
     <div class="brand">
       <img class="brand-avatar" src="${FOX_AVATAR}" alt="\u5317\u6781\u72D0\u5934\u50CF">
       <div>
-        <h1>\u5317\u6781\u72D0 \xB7 VLESS / Trojan / Shadowsocks \u8282\u70B9\u4E2D\u5FC3</h1>
-        <p>VLESS \xB7 Trojan \xB7 Shadowsocks (WS + TLS 1.3) \xB7 \u591A\u5E73\u53F0\u90E8\u7F72</p>
+        <h1>\u5317\u6781\u72D0 \xB7 VLESS / Shadowsocks / WARP \u8282\u70B9\u4E2D\u5FC3</h1>
+        <p>VLESS \xB7 Shadowsocks (WS + TLS 1.3 + ECH) \xB7 \u591A\u5E73\u53F0\u591A\u5BA2\u6237\u7AEF</p>
       </div>
     </div>
     <div class="header-actions">
@@ -6620,68 +7412,77 @@ body.theme-light .btn-sm,body.theme-light .card>.theme-toggle{background:#fff;co
     </div>
   </header>
 
-  <div class="card">
-    <div class="card-title">
+  <details class="card collapsible-card" id="envInfoDetails" open>
+    <summary class="card-title collapsible-summary">
       <span>\u{1F511} \u5F53\u524D\u73AF\u5883\u4FE1\u606F (${escapeHtml(String(platform).toUpperCase())})</span>
-      <div class="sub-controls">
-        <span style="font-size:12px;color:var(--muted);">\u5B58\u50A8\u540E\u7AEF: ${escapeHtml(passwordBackend)}</span>
-        <button class="btn-sm" type="button" onclick="refreshStorageHealth()">\u{1F504} \u5237\u65B0\u5B58\u50A8\u72B6\u6001</button>
+      <span class="chev-hint">
+        <span style="margin-right:8px;">\u5B58\u50A8: ${escapeHtml(passwordBackend)}</span>
+        <span class="chev-open">\u70B9\u51FB\u6536\u8D77 \u25B4</span>
+        <span class="chev-close">\u70B9\u51FB\u5C55\u5F00 \u25BE</span>
+      </span>
+    </summary>
+    <div class="collapsible-body">
+      <div class="sub-bar" style="margin-top:0;margin-bottom:12px;">
+        <button class="btn-sm" type="button" onclick="refreshStorageHealth()">\u{1F504} \u5237\u65B0 KV / \u6570\u636E\u5E93\u72B6\u6001</button>
       </div>
-    </div>
-    <div class="meta-grid">
-      <div class="meta-item">
-        <div class="meta-label">\u7528\u6237 UUID</div>
-        <div class="meta-value">${uuid}</div>
-      </div>
-      <div class="meta-item">
-        <div class="meta-label">\u7ED1\u5B9A\u57DF\u540D (SNI / Host)</div>
-        <div class="meta-value">${escapeHtml(host)}</div>
-      </div>
-      <div class="meta-item">
-        <div class="meta-label">KV / \u6570\u636E\u5E93\u771F\u5B9E\u8FDE\u63A5\u72B6\u6001</div>
-        <div class="meta-value" style="font-family:inherit;display:flex;flex-direction:column;gap:6px;">
-          <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
-            <span class="status-dot ${healthDotClass(kvHealth)}" id="kvStatusDot" style="margin-right:2px;"></span>
-            <span style="font-weight:600;font-size:12px;">KV\uFF1A</span>
-            <span id="kvStatusText" style="font-size:12px;color:${kvHealth.state === "connected" ? "var(--green)" : kvHealth.state === "error" ? "var(--red)" : "var(--muted)"};">${escapeHtml(kvHealth.label)}</span>
+      <div class="meta-grid">
+        <div class="meta-item">
+          <div class="meta-label">\u7528\u6237 UUID</div>
+          <div class="meta-value">${uuid}</div>
+        </div>
+        <div class="meta-item">
+          <div class="meta-label">\u7ED1\u5B9A\u57DF\u540D (SNI / Host)</div>
+          <div class="meta-value">${escapeHtml(host)}</div>
+        </div>
+        <div class="meta-item">
+          <div class="meta-label">KV / \u6570\u636E\u5E93\u771F\u5B9E\u8FDE\u63A5\u72B6\u6001</div>
+          <div class="meta-value" style="font-family:inherit;display:flex;flex-direction:column;gap:6px;">
+            <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+              <span class="status-dot ${healthDotClass(kvHealth)}" id="kvStatusDot" style="margin-right:2px;"></span>
+              <span style="font-weight:600;font-size:12px;">KV\uFF1A</span>
+              <span id="kvStatusText" style="font-size:12px;color:${kvHealth.state === "connected" ? "var(--green)" : kvHealth.state === "error" ? "var(--red)" : "var(--muted)"};">${escapeHtml(kvHealth.label)}</span>
+            </div>
+            <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+              <span class="status-dot ${healthDotClass(dbHealth)}" id="dbStatusDot" style="margin-right:2px;"></span>
+              <span style="font-weight:600;font-size:12px;">\u6570\u636E\u5E93\uFF1A</span>
+              <span id="dbStatusText" style="font-size:12px;color:${dbHealth.state === "connected" ? "var(--green)" : dbHealth.state === "error" ? "var(--red)" : "var(--muted)"};">${escapeHtml(dbHealth.label)}</span>
+            </div>
           </div>
-          <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
-            <span class="status-dot ${healthDotClass(dbHealth)}" id="dbStatusDot" style="margin-right:2px;"></span>
-            <span style="font-weight:600;font-size:12px;">\u6570\u636E\u5E93\uFF1A</span>
-            <span id="dbStatusText" style="font-size:12px;color:${dbHealth.state === "connected" ? "var(--green)" : dbHealth.state === "error" ? "var(--red)" : "var(--muted)"};">${escapeHtml(dbHealth.label)}</span>
+        </div>
+        <div class="meta-item">
+          <div class="meta-label">\u591A\u534F\u8BAE / \u591A CDN \u8BA2\u9605\u5730\u5740 (VLESS / Shadowsocks)</div>
+          <div class="meta-value" style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
+            <select id="subTypeSelect" class="btn-sm" onchange="updateSubUrl()" aria-label="\u8BA2\u9605\u534F\u8BAE\u7C7B\u578B">
+              <option value="all" selected>\u7EFC\u5408 (VLESS + Shadowsocks)</option>
+              <option value="vless">\u4EC5 VLESS</option>
+              <option value="ss">\u4EC5 Shadowsocks</option>
+            </select>
+            <select id="subCdnSelect" class="btn-sm" onchange="onSubCdnChange()" aria-label="\u8BA2\u9605 CDN \u5E73\u53F0">
+              <option value="" ${!runtimeSettings.cdnMode || runtimeSettings.cdnMode === "cloudflare" ? "selected" : ""}>\u9ED8\u8BA4 CDN \u7B56\u7565</option>
+              <option value="cloudflare">Cloudflare</option>
+              <option value="tencent" ${runtimeSettings.cdnMode === "tencent" ? "selected" : ""}>\u817E\u8BAF\u4E91 CDN/EdgeOne</option>
+              <option value="aliyun" ${runtimeSettings.cdnMode === "aliyun" ? "selected" : ""}>\u963F\u91CC\u4E91 CDN/ESA</option>
+              <option value="all" ${runtimeSettings.cdnMode === "all" ? "selected" : ""}>\u5168 CDN \u878D\u5408</option>
+            </select>
+            <input type="text" id="subUrl" readonly value="${subPrefix}/sub/${uuid}?type=all&count=12" style="flex:1;min-width:160px;background:transparent;border:none;color:var(--text);font-size:12px;">
+            <button class="btn-sm btn-primary" type="button" onclick="copyFullSub()">\u590D\u5236\u8BA2\u9605</button>
           </div>
         </div>
       </div>
-      <div class="meta-item">
-        <div class="meta-label">\u591A\u534F\u8BAE / \u591A CDN \u8BA2\u9605\u5730\u5740 (VLESS / Trojan / SS)</div>
-        <div class="meta-value" style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
-          <select id="subTypeSelect" class="btn-sm" onchange="updateSubUrl()" aria-label="\u8BA2\u9605\u534F\u8BAE\u7C7B\u578B">
-            <option value="all" selected>\u7EFC\u5408 (VLESS + Trojan + SS)</option>
-            <option value="vless">\u4EC5 VLESS</option>
-            <option value="trojan">\u4EC5 Trojan</option>
-            <option value="ss">\u4EC5 Shadowsocks</option>
-          </select>
-          <select id="subCdnSelect" class="btn-sm" onchange="onSubCdnChange()" aria-label="\u8BA2\u9605 CDN \u5E73\u53F0">
-            <option value="" ${!runtimeSettings.cdnMode || runtimeSettings.cdnMode === "cloudflare" ? "selected" : ""}>\u9ED8\u8BA4 CDN \u7B56\u7565</option>
-            <option value="cloudflare">Cloudflare</option>
-            <option value="tencent" ${runtimeSettings.cdnMode === "tencent" ? "selected" : ""}>\u817E\u8BAF\u4E91 CDN/EdgeOne</option>
-            <option value="aliyun" ${runtimeSettings.cdnMode === "aliyun" ? "selected" : ""}>\u963F\u91CC\u4E91 CDN/ESA</option>
-            <option value="all" ${runtimeSettings.cdnMode === "all" ? "selected" : ""}>\u5168 CDN \u878D\u5408</option>
-          </select>
-          <input type="text" id="subUrl" readonly value="${subPrefix}/sub/${uuid}?type=all&count=12" style="flex:1;min-width:160px;background:transparent;border:none;color:var(--text);font-size:12px;">
-          <button class="btn-sm btn-primary" onclick="copyFullSub()">\u590D\u5236\u8BA2\u9605</button>
-        </div>
-      </div>
     </div>
+  </details>
+
+  <div id="subRefreshNotice" class="refresh-alert" role="status">
+    \u26A0\uFE0F <strong>\u5386\u53F2\u8282\u70B9\u5DF2\u8FC7\u6709\u6548\u671F\uFF0C\u8BF7\u5728\u5BF9\u5E94\u8F6F\u4EF6\uFF08v2rayNG / Karing / NekoBox / sing-box / Clash\uFF09\u5237\u65B0\u8BA2\u9605\u3002</strong>
   </div>
 
   <div class="nav-tabs">
-    <button class="tab-btn active" onclick="switchTab('nodes',this)">\u{1F310} \u5168\u90E8\u8282\u70B9 (<span id="nodeCountBadge">36</span>)</button>
+    <button class="tab-btn active" onclick="switchTab('nodes',this)">\u{1F310} \u5168\u90E8\u8282\u70B9 (<span id="nodeCountBadge">24</span>)</button>
     <button class="tab-btn" onclick="switchTab('ss',this)">\u{1F510} Shadowsocks (<span id="ssCountBadge">12</span>)</button>
     <button class="tab-btn" onclick="switchTab('china',this)">\u{1F1E8}\u{1F1F3} \u5927\u9646\u4F18\u9009\u4E0E PROXYIP</button>
     <button class="tab-btn" onclick="switchTab('landing',this)">\u{1F30D} \u56FD\u5BB6\u843D\u5730 IP \u5207\u6362</button>
     <button class="tab-btn" onclick="switchTab('wireguard',this)">\u{1F6E1}\uFE0F WireGuard / WARP \u96A7\u9053</button>
-    <button class="tab-btn" onclick="switchTab('clients',this)">\u{1F4D1} \u5BA2\u6237\u7AEF\u914D\u7F6E (sing-box / Clash)</button>
+    <button class="tab-btn" onclick="switchTab('clients',this)">\u{1F4D1} \u5BA2\u6237\u7AEF JSON / Clash</button>
     <button class="tab-btn" onclick="switchTab('guide',this)">\u{1F4D6} \u90E8\u7F72\u4E0E\u4F7F\u7528\u6307\u5357</button>
     <button class="tab-btn" onclick="switchTab('settings',this)">\u2699\uFE0F \u8BBE\u7F6E</button>
   </div>
@@ -6690,7 +7491,7 @@ body.theme-light .btn-sm,body.theme-light .card>.theme-toggle{background:#fff;co
   <div id="tab-nodes" class="tab-content">
     <div class="card">
       <div class="card-title">
-        <span>VLESS / Trojan / Shadowsocks over WebSocket + TLS \u591A\u533A\u57DF\u8282\u70B9</span>
+        <span>VLESS / Shadowsocks over WebSocket + TLS \u591A\u533A\u57DF\u8282\u70B9</span>
         <div class="sub-controls">
           <select id="nodeCountSelect" class="btn-sm" onchange="onSubConfigChange()" aria-label="\u8BA2\u9605\u8282\u70B9\u6570\u91CF">
             <option value="10">\u6BCF\u534F\u8BAE 10 \u8282\u70B9\uFF0810 \u4E2A\u4F18\u9009 IP\uFF09</option>
@@ -6699,16 +7500,29 @@ body.theme-light .btn-sm,body.theme-light .card>.theme-toggle{background:#fff;co
             <option value="36">\u6BCF\u534F\u8BAE 36 \u8282\u70B9</option>
             <option value="50">\u6BCF\u534F\u8BAE 50 \u8282\u70B9</option>
           </select>
-          <button class="btn-sm btn-primary" onclick="loadNodes()">\u{1F504} \u91CD\u65B0\u751F\u6210</button>
-          <button class="btn-sm" onclick="testAllLatency()">\u26A1 \u4ECE\u672C\u673A\u6D4B\u8BD5\u96A7\u9053</button>
-          <button class="btn-sm" onclick="copyAllCurrent()">\u{1F4CB} \u590D\u5236\u5F53\u524D\u8282\u70B9</button>
+          <button class="btn-sm btn-primary" type="button" onclick="loadNodes()">\u{1F504} \u91CD\u65B0\u751F\u6210</button>
+          <button class="btn-sm" type="button" onclick="testAllLatency()">\u26A1 \u4ECE\u672C\u673A\u6D4B\u8BD5\u96A7\u9053</button>
+          <button class="btn-sm" type="button" onclick="copyAllCurrent()">\u{1F4CB} \u590D\u5236\u5F53\u524D\u8282\u70B9</button>
         </div>
       </div>
+
+      <div class="quick-switch-bar">
+        <label class="switch-chip">
+          <input type="checkbox" id="quickEchToggle" ${runtimeSettings.enableEch ? "checked" : ""} onchange="toggleEchQuick(this.checked)" style="width:auto;">
+          <span>\u{1F510} ECH \u5F00\u5173 (Encrypted Client Hello)</span>
+        </label>
+        <label class="switch-chip">
+          <input type="checkbox" id="quickRandomToggle" ${runtimeSettings.randomPreferred ? "checked" : ""} onchange="toggleRandomPreferredQuick(this.checked)" style="width:auto;">
+          <span>\u{1F3B2} \u4E00\u952E\u5F00\u542F\u968F\u673A\u4F18\u9009\uFF08\u6309\u8BA2\u9605\u7F51\u7EDC\u81EA\u52A8\u4E0B\u53D1\u5B98\u65B9\u4F18\u9009\uFF09</span>
+        </label>
+        <button class="btn-sm btn-primary" type="button" onclick="toggleRandomPreferredQuick(!document.getElementById('quickRandomToggle').checked, true)">\u26A1 \u4E00\u952E\u5207\u6362\u968F\u673A\u4F18\u9009\u5E76\u4FDD\u5B58</button>
+        <span id="detectedNetBadge" style="font-size:12px;color:var(--muted);">\u5F53\u524D\u63A2\u6D4B\u7F51\u7EDC: \u81EA\u52A8</span>
+      </div>
+
       <div id="protoFilterBar" class="filter-bar" style="margin-bottom:8px;">
         <span style="font-size:12px;color:var(--muted);">\u6309\u534F\u8BAE\u7B5B\u9009\uFF1A</span>
         <span class="pill active" onclick="filterProto('ALL',this)">\u5168\u90E8\u534F\u8BAE</span>
         <span class="pill" onclick="filterProto('vless',this)">VLESS (WS+TLS)</span>
-        <span class="pill" onclick="filterProto('trojan',this)">Trojan (WS+TLS)</span>
         <span class="pill" onclick="filterProto('ss',this)">Shadowsocks (WS+TLS)</span>
       </div>
       <div id="cdnFilterBar" class="filter-bar" style="margin-bottom:8px;">
@@ -6723,7 +7537,7 @@ body.theme-light .btn-sm,body.theme-light .card>.theme-toggle{background:#fff;co
         <span class="pill active" onclick="filterRegion('ALL',this)">\u5168\u90E8</span>
       </div>
       <div id="nodeList" class="node-list">\u52A0\u8F7D\u4E2D\u2026</div>
-      <p class="help-note">\u9ED8\u8BA4\u5DF2\u4E3A VLESS / Trojan / Shadowsocks \u5185\u7F6E <strong>10 \u4E2A Cloudflare \u4F18\u9009 IP</strong> \u5E76\u81EA\u52A8\u5206\u914D 12 \u4E2A\u70ED\u95E8\u56FD\u5BB6\u6807\u7B7E\uFF0C\u4E5F\u53EF\u5728\u300C\u{1F1E8}\u{1F1F3} \u5927\u9646\u4F18\u9009\u4E0E PROXYIP\u300D\u5207\u6362\u751F\u6210 <strong>\u817E\u8BAF\u4E91 CDN / EdgeOne</strong> \u4E0E <strong>\u963F\u91CC\u4E91 CDN / ESA</strong> \u8282\u70B9\uFF08\u81EA\u52A8\u517C\u5BB9\u56FD\u5185 CDN WAF\uFF09\u3002\u5982\u9700\u5207\u6362\u5355\u4E2A\u56FD\u5BB6\u7684\u771F\u5B9E\u51FA\u7AD9 IP\uFF0C\u8BF7\u524D\u5F80\u300C\u{1F30D} \u56FD\u5BB6\u843D\u5730 IP \u5207\u6362\u300D\u7ED1\u5B9A\u8BE5\u56FD\u51FA\u53E3\u3002</p>
+      <p class="help-note">\u9ED8\u8BA4\u5DF2\u4E3A VLESS / Shadowsocks \u5185\u7F6E <strong>10 \u4E2A Cloudflare \u4F18\u9009 IP</strong>\uFF08\u5F00\u542F\u4E0A\u65B9\u300C\u968F\u673A\u4F18\u9009\u300D\u540E\uFF0C\u4F1A\u5728\u6BCF\u6B21\u8BA2\u9605\u62C9\u53D6\u65F6\u6839\u636E\u7535\u4FE1/\u8054\u901A/\u79FB\u52A8/\u5168\u7403\u7F51\u7EDC\u52A8\u6001\u5206\u914D\u5B98\u65B9\u4F18\u9009 IP\uFF09\u3002\u5982\u9700\u5207\u6362\u5355\u4E2A\u56FD\u5BB6\u7684\u771F\u5B9E\u51FA\u7AD9 IP\uFF0C\u8BF7\u524D\u5F80\u300C\u{1F30D} \u56FD\u5BB6\u843D\u5730 IP \u5207\u6362\u300D\u7ED1\u5B9A\u8BE5\u56FD\u51FA\u53E3\u3002</p>
     </div>
   </div>
 
@@ -6733,7 +7547,7 @@ body.theme-light .btn-sm,body.theme-light .card>.theme-toggle{background:#fff;co
       <div class="card-title">
         <span>\u{1F1E8}\u{1F1F3} \u4E2D\u56FD\u5927\u9646\u53EF\u7528\u6027\u4E0E\u300C\u771F\u8FDE\u63A5\u300D\u5168\u94FE\u8DEF\u8BCA\u65AD</span>
         <div class="sub-controls">
-          <button class="btn-sm btn-primary" onclick="runTrueConnDiag()">\u{1FA7A} \u4E00\u952E\u6267\u884C\u771F\u8FDE\u63A5\u8BCA\u65AD</button>
+          <button class="btn-sm btn-primary" type="button" onclick="runTrueConnDiag()">\u{1FA7A} \u4E00\u952E\u6267\u884C\u771F\u8FDE\u63A5\u8BCA\u65AD</button>
         </div>
       </div>
       <div class="meta-item" style="margin-bottom:14px;">
@@ -6750,13 +7564,13 @@ body.theme-light .btn-sm,body.theme-light .card>.theme-toggle{background:#fff;co
           <div class="meta-value" id="diagCfCdn">\u70B9\u51FB\u53F3\u4E0A\u89D2\u6309\u94AE\u68C0\u6D4B PROXYIP/NAT64 \u662F\u5426\u751F\u6548\u2026</div>
         </div>
       </div>
-      <p class="help-note">\u8BF4\u660E\uFF1A\u5728 v2rayN / Clash \u4E2D\u51FA\u73B0\u300CTCP \u901A\u4F46\u771F\u8FDE\u63A5\u5931\u8D25(-1)\u300D\u5E38\u89C1\u539F\u56E0\u6709\u4E8C\uFF1A\u2460 <strong>\u5165\u53E3\u88AB\u5899</strong>\uFF08\u9700\u7ED1\u5B9A\u81EA\u5B9A\u4E49\u57DF\u540D + \u914D\u7F6E\u5927\u9646\u4F18\u9009 IP\uFF09\uFF1B\u2461 <strong>\u8BBF\u95EE\u4E86\u5957\u7528 Cloudflare CDN \u7684\u7F51\u7AD9</strong>\uFF08\u5982 ChatGPT / 1.1.1.1 / CF \u5B98\u7F51\uFF09\uFF0CWorkers \u76F4\u8FDE\u88AB CF \u62E6\u622A\uFF0C\u5FC5\u987B\u914D\u7F6E\u53EF\u7528\u7684 <code>PROXYIP</code> \u6216\u5F00\u542F <code>NAT64</code> \u515C\u5E95\u7A7F\u900F\u3002</p>
+      <p class="help-note">\u8BF4\u660E\uFF1A\u5728 v2rayNG / Karing / NekoBox / Clash \u4E2D\u51FA\u73B0\u300CTCP \u901A\u4F46\u771F\u8FDE\u63A5\u5931\u8D25(-1)\u300D\u5E38\u89C1\u539F\u56E0\u6709\u4E8C\uFF1A\u2460 <strong>\u9ED8\u8BA4\u57DF\u540D/SNI \u88AB\u5899</strong>\uFF08\u8BF7\u7ED1\u5B9A\u81EA\u5B9A\u4E49\u57DF\u540D + \u914D\u7F6E\u4F18\u9009 IP \u6216\u5F00\u542F ECH\uFF09\uFF1B\u2461 <strong>\u8BBF\u95EE\u4E86\u5957\u7528 Cloudflare CDN \u7684\u7F51\u7AD9</strong>\uFF08\u5982 ChatGPT / 1.1.1.1\uFF09\uFF0CWorkers \u76F4\u8FDE\u88AB CF \u62E6\u622A\uFF0C\u5FC5\u987B\u914D\u7F6E\u53EF\u7528\u7684 <code>PROXYIP</code> \u6216\u5F00\u542F <code>NAT64</code> \u515C\u5E95\u7A7F\u900F\u3002</p>
     </div>
 
     <div class="card">
       <div class="card-title">
-        <span>\u2699\uFE0F \u5927\u9646\u4F18\u5316\u53C2\u6570\u4E0E PROXYIP \u5B9E\u6D4B\u4FDD\u5B58</span>
-        <button class="btn-sm btn-primary" onclick="saveChinaSettings()">\u{1F4BE} \u4FDD\u5B58\u5E76\u5237\u65B0\u8282\u70B9</button>
+        <span>\u2699\uFE0F \u5927\u9646\u4F18\u5316\u3001ECH\u3001\u968F\u673A\u4F18\u9009\u4E0E WebSocket \u8DEF\u5F84\u8BBE\u7F6E</span>
+        <button class="btn-sm btn-primary" type="button" onclick="saveChinaSettings()">\u{1F4BE} \u4FDD\u5B58\u5E76\u5237\u65B0\u8282\u70B9</button>
       </div>
       <div class="meta-grid" style="margin-bottom:12px;">
         <div class="meta-item">
@@ -6772,6 +7586,17 @@ body.theme-light .btn-sm,body.theme-light .card>.theme-toggle{background:#fff;co
           <div id="proxyIpDiagMsg" class="help-note"></div>
         </div>
       </div>
+      <div class="meta-grid" style="margin-bottom:12px;">
+        <div class="meta-item">
+          <div class="meta-label">\u81EA\u5B9A\u4E49 WebSocket \u8DEF\u5F84 (WS_PATH\uFF0C\u4F8B\u5982 /vless \u6216\u7559\u7A7A\u9ED8\u8BA4)</div>
+          <input class="region-input" style="margin:0;" id="cfgWsPath" type="text" placeholder="\u4F8B\u5982 /vless\uFF08\u7559\u7A7A\u5219\u9ED8\u8BA4 /?ed=2560\uFF09" value="${escapeHtml(runtimeSettings.wsPath || "")}">
+          <div class="help-note">\u63A8\u8350\u4E0E\u300C\u5173\u95ED Early Data (?ed=2560)\u300D\u642D\u914D\u4F7F\u7528\uFF0C\u751F\u6210\u6807\u51C6\u5E72\u51C0\u8DEF\u5F84\uFF1A<code>path=%2Fvless&amp;security=tls&amp;encryption=none&amp;insecure=0&amp;allowInsecure=0</code>\u3002</div>
+        </div>
+        <div class="meta-item">
+          <div class="meta-label">NAT64 IPv6 \u81EA\u52A8\u7A7F\u900F\u515C\u5E95\uFF08\u65E0 PROXYIP \u65F6\u63A8\u8350\u5F00\u542F\uFF09</div>
+          <input class="region-input" style="margin:0;" id="cfgNat64" type="text" placeholder="\u586B true \u542F\u7528\u9ED8\u8BA4\u524D\u7F00\uFF0C\u6216\u81EA\u5B9A\u4E49 IPv6 \u524D\u7F00" value="${escapeHtml(runtimeSettings.nat64 || "")}">
+        </div>
+      </div>
       <div class="meta-item" style="margin-bottom:12px;">
         <div class="card-title" style="margin-bottom:8px;">
           <span style="font-size:13px;">\u4E2D\u56FD\u5927\u9646\u4F18\u9009\u63A5\u5165\u5165\u53E3 (PREFERRED_IPS\uFF0C\u7559\u7A7A\u81EA\u52A8\u4F7F\u7528 10 \u4E2A\u5185\u7F6E Cloudflare \u4F18\u9009 IP)</span>
@@ -6783,21 +7608,27 @@ body.theme-light .btn-sm,body.theme-light .card>.theme-toggle{background:#fff;co
         <textarea id="cfgPreferredIPs" rows="5" placeholder="\u7559\u7A7A\u9ED8\u8BA4\u81EA\u52A8\u751F\u6210 10 \u4E2A CF \u4F18\u9009 IP\uFF1B\u82E5\u4E3A Docker/VPS \u4E0D\u5957 Cloudflare CDN \u8BF7\u70B9\u51FB\u53F3\u4E0A\u89D2\u300C\u8BBE\u4E3A\u76F4\u8FDE\u539F\u57DF\u540D\u300D">${escapeHtml(runtimeSettings.preferredIPs || "")}</textarea>
         <div class="help-note">\u8FDE\u63A5\u5730\u5740\u51B3\u5B9A\u5BA2\u6237\u7AEF\u7B2C\u4E00\u6B65\u8FDE\u5230\u54EA\u4E2A CDN \u5165\u53E3 IP\uFF1BTLS SNI \u4E0E HTTP Host \u81EA\u52A8\u4FDD\u6301\u4E3A\u4F60\u4E0A\u9762\u7ED1\u5B9A\u7684\u57DF\u540D\u3002</div>
       </div>
-      <div class="meta-grid" style="margin-bottom:12px;">
-        <div class="meta-item">
-          <div class="meta-label">NAT64 IPv6 \u81EA\u52A8\u7A7F\u900F\u515C\u5E95\uFF08\u65E0 PROXYIP \u65F6\u63A8\u8350\u5F00\u542F\uFF09</div>
-          <input class="region-input" style="margin:0;" id="cfgNat64" type="text" placeholder="\u586B true \u542F\u7528\u9ED8\u8BA4\u524D\u7F00\uFF0C\u6216\u81EA\u5B9A\u4E49 IPv6 \u524D\u7F00" value="${escapeHtml(runtimeSettings.nat64 || "")}">
-        </div>
-        <div class="meta-item" style="display:flex;flex-direction:column;gap:8px;justify-content:center;">
-          <label style="display:flex;align-items:center;gap:8px;font-size:13px;cursor:pointer;margin:0;">
-            <input type="checkbox" id="cfgEnableFragment" ${runtimeSettings.enableFragment ? "checked" : ""} style="width:auto;">
-            <span>\u542F\u7528 TLS Fragment \u6297 SNI \u963B\u65AD\uFF08\u5199\u5165 vless:// \u53C2\u6570\uFF09</span>
-          </label>
-          <label style="display:flex;align-items:center;gap:8px;font-size:13px;cursor:pointer;margin:0;">
-            <input type="checkbox" id="cfgIncludeNoTls" ${runtimeSettings.includeNoTls ? "checked" : ""} style="width:auto;">
-            <span>\u989D\u5916\u751F\u6210 80 \u7AEF\u53E3\u514D TLS WS \u5907\u7528\u8282\u70B9\uFF08\u5E94\u5BF9\u6781\u7AEF SNI \u5E72\u6270\uFF09</span>
-          </label>
-        </div>
+      <div class="meta-item" style="margin-bottom:12px;display:flex;flex-direction:column;gap:10px;">
+        <label style="display:flex;align-items:center;gap:8px;font-size:13px;cursor:pointer;margin:0;">
+          <input type="checkbox" id="cfgEnableEch" ${runtimeSettings.enableEch ? "checked" : ""} style="width:auto;">
+          <span>\u{1F510} \u542F\u7528 ECH (Encrypted Client Hello)\uFF1A\u9690\u85CF\u771F\u5B9E SNI\uFF0C\u5199\u5165 <code>ech=cloudflare-ech.com+https://dns.alidns.com/dns-query</code>\uFF08v2rayNG / sing-box / Karing / Clash\uFF09</span>
+        </label>
+        <label style="display:flex;align-items:center;gap:8px;font-size:13px;cursor:pointer;margin:0;">
+          <input type="checkbox" id="cfgRandomPreferred" ${runtimeSettings.randomPreferred ? "checked" : ""} style="width:auto;">
+          <span>\u{1F3B2} \u542F\u7528\u8BA2\u9605\u300C\u968F\u673A\u4F18\u9009\u300D\uFF1A\u6BCF\u6B21\u62C9\u53D6\u8BA2\u9605\u6839\u636E\u8BF7\u6C42\u7AEF\u7F51\u7EDC\uFF08\u7535\u4FE1 / \u8054\u901A / \u79FB\u52A8 / \u5168\u7403\uFF09\u81EA\u52A8\u968F\u673A\u5206\u914D\u5BF9\u5E94\u5B98\u65B9 Cloudflare \u4F18\u9009 IP</span>
+        </label>
+        <label style="display:flex;align-items:center;gap:8px;font-size:13px;cursor:pointer;margin:0;">
+          <input type="checkbox" id="cfgDisableEarlyData" ${runtimeSettings.disableEarlyData ? "checked" : ""} style="width:auto;">
+          <span>\u{1F9F9} \u5173\u95ED Early Data (?ed=2560)\uFF1A\u6D88\u9664 <code>Sec-WebSocket-Protocol</code> \u5927\u5934\uFF0C\u4F7F\u8DEF\u5F84\u5E72\u51C0\u517C\u5BB9\u56FD\u5185\u4E25\u683C\u7F51\u5173\u4E0E\u6240\u6709 Xray/sing-box \u5BA2\u6237\u7AEF</span>
+        </label>
+        <label style="display:flex;align-items:center;gap:8px;font-size:13px;cursor:pointer;margin:0;">
+          <input type="checkbox" id="cfgEnableFragment" ${runtimeSettings.enableFragment ? "checked" : ""} style="width:auto;">
+          <span>\u{1F9E9} \u542F\u7528 TLS Fragment \u6297 SNI \u963B\u65AD\uFF08\u5199\u5165 vless:// \u53C2\u6570\uFF09</span>
+        </label>
+        <label style="display:flex;align-items:center;gap:8px;font-size:13px;cursor:pointer;margin:0;">
+          <input type="checkbox" id="cfgIncludeNoTls" ${runtimeSettings.includeNoTls ? "checked" : ""} style="width:auto;">
+          <span>\u{1F310} \u989D\u5916\u751F\u6210 80 \u7AEF\u53E3\u514D TLS WS \u5907\u7528\u8282\u70B9\uFF08\u5E94\u5BF9\u6781\u7AEF SNI \u5E72\u6270\uFF09</span>
+        </label>
       </div>
       <div id="chinaSaveMsg" class="help-note"></div>
     </div>
@@ -6805,9 +7636,9 @@ body.theme-light .btn-sm,body.theme-light .card>.theme-toggle{background:#fff;co
     <div class="card">
       <div class="card-title">
         <span>\u2601\uFE0F \u591A CDN \u771F\u8FDE\u63A5\u4EE3\u7406\u751F\u6210\uFF08Cloudflare / \u817E\u8BAF\u4E91 CDN\xB7EdgeOne / \u963F\u91CC\u4E91 CDN\xB7ESA\uFF09</span>
-        <button class="btn-sm btn-primary" onclick="saveChinaSettings()">\u{1F4BE} \u4FDD\u5B58 CDN \u914D\u7F6E\u5E76\u751F\u6210\u8282\u70B9</button>
+        <button class="btn-sm btn-primary" type="button" onclick="saveChinaSettings()">\u{1F4BE} \u4FDD\u5B58 CDN \u914D\u7F6E\u5E76\u751F\u6210\u8282\u70B9</button>
       </div>
-      <p class="help-note" style="margin-top:0;margin-bottom:12px;">\u652F\u6301 VLESS / Trojan / Shadowsocks \u76F4\u63A5\u751F\u6210\u7ECF\u7531 <strong>\u817E\u8BAF\u4E91 CDN / EdgeOne</strong> \u4E0E <strong>\u963F\u91CC\u4E91 CDN / DCDN / ESA</strong> \u52A0\u901F\u7684\u6709\u6548\u771F\u8FDE\u63A5\u8282\u70B9\u3002\u7A0B\u5E8F\u4F1A\u81EA\u52A8\u5C06\u817E\u8BAF\u4E91\u4E0E\u963F\u91CC\u4E91\u8282\u70B9\u7684 <code>Host/SNI</code> \u6307\u5411\u4E0B\u65B9\u57DF\u540D\uFF0C\u5E76\u81EA\u52A8\u79FB\u9664\u4F1A\u89E6\u53D1\u56FD\u5185 CDN WAF \u62E6\u622A\u7684 <code>?ed=2560</code>\uFF08<code>Sec-WebSocket-Protocol</code> \u5927\u5934\uFF09\uFF0C\u8BA9\u4E09\u534F\u8BAE\u7A33\u5B9A\u63E1\u624B\u901A\u8FC7\u3002</p>
+      <p class="help-note" style="margin-top:0;margin-bottom:12px;">\u652F\u6301 VLESS / Shadowsocks \u76F4\u63A5\u751F\u6210\u7ECF\u7531 <strong>\u817E\u8BAF\u4E91 CDN / EdgeOne</strong> \u4E0E <strong>\u963F\u91CC\u4E91 CDN / DCDN / ESA</strong> \u52A0\u901F\u7684\u6709\u6548\u771F\u8FDE\u63A5\u8282\u70B9\u3002\u7A0B\u5E8F\u4F1A\u81EA\u52A8\u5C06\u817E\u8BAF\u4E91\u4E0E\u963F\u91CC\u4E91\u8282\u70B9\u7684 <code>Host/SNI</code> \u6307\u5411\u4E0B\u65B9\u57DF\u540D\uFF0C\u5E76\u81EA\u52A8\u79FB\u9664\u4F1A\u89E6\u53D1\u56FD\u5185 CDN WAF \u62E6\u622A\u7684 <code>?ed=2560</code>\u3002</p>
       <div class="meta-item" style="margin-bottom:12px;">
         <div class="meta-label">\u9ED8\u8BA4\u8282\u70B9\u751F\u6210 CDN \u6A21\u5F0F (CDN_MODE)</div>
         <select id="cfgCdnMode" class="btn-sm" style="width:100%;max-width:360px;">
@@ -6831,7 +7662,6 @@ body.theme-light .btn-sm,body.theme-light .card>.theme-toggle{background:#fff;co
           <textarea id="cfgAliyunPreferredIPs" rows="3" placeholder="\u683C\u5F0F\uFF1AIP:443#\u963F\u91CC\u4E91\u4F18\u900901\uFF08\u9017\u53F7\u6216\u6362\u884C\u5206\u9694\uFF0C\u7559\u7A7A\u81EA\u52A8\u76F4\u8FDE\u57DF\u540D\uFF09">${escapeHtml(runtimeSettings.aliyunPreferredIPs || "")}</textarea>
         </div>
       </div>
-      <div class="help-note">\u{1F4A1} <strong>\u817E\u8BAF\u4E91 / \u963F\u91CC\u4E91 CDN \u63A7\u5236\u53F0\u771F\u8FDE\u63A5\u914D\u7F6E\u8981\u70B9\uFF1A</strong>\u2460 \u63A7\u5236\u53F0\u5F00\u542F <strong>HTTPS (TLS 1.2/1.3)</strong> \u4E0E <strong>WebSocket</strong> \u8F6C\u53D1\uFF1B\u2461 \u56DE\u6E90 Host \u4FDD\u6301\u4E3A\u4F60\u7684\u6E90\u7AD9\u57DF\u540D\uFF08\u5982 Worker/Docker \u57DF\u540D\uFF09\uFF1B\u2462 \u82E5\u5F00\u542F\u4E86 URL \u53C2\u6570\u8FC7\u6EE4/\u7F13\u5B58\u53BB\u53C2\uFF0C\u8BF7\u8BBE\u7F6E\u4E3A\u300C\u4FDD\u7559\u5168\u90E8 Query/Path\u300D\uFF0C\u786E\u4FDD <code>/region=JP</code> \u6B63\u5E38\u900F\u4F20\u3002</div>
     </div>
 
     <div class="card">
@@ -6847,21 +7677,22 @@ body.theme-light .btn-sm,body.theme-light .card>.theme-toggle{background:#fff;co
       <div id="builtinProxyIpGrid" class="region-grid"></div>
     </div>
 
-    <div class="card">
-      <div class="card-title"><span>\u{1F4D8} \u8BE6\u7EC6\u6613\u61C2\u6559\u7A0B\uFF1A\u5982\u4F55\u83B7\u53D6\u81EA\u5DF1\u7684 PROXYIP\uFF1F</span></div>
+    <details class="card collapsible-card">
+      <summary class="card-title collapsible-summary">
+        <span>\u{1F4D8} \u8BE6\u7EC6\u6613\u61C2\u6559\u7A0B\uFF1A\u5982\u4F55\u83B7\u53D6\u81EA\u5DF1\u7684 PROXYIP\uFF1F</span>
+        <span class="chev-hint"><span class="chev-open">\u6536\u8D77 \u25B4</span><span class="chev-close">\u5C55\u5F00\u9605\u8BFB \u25BE</span></span>
+      </summary>
       <div style="font-size:13px;line-height:1.8;color:var(--text);">
         <p><strong>1. \u4EC0\u4E48\u662F PROXYIP\uFF1F\u548C\u300C\u4F18\u9009 IP\u300D\u6709\u4EC0\u4E48\u533A\u522B\uFF1F</strong><br>
         \u2022 <strong>\u4F18\u9009 IP\uFF08PREFERRED_IPS\uFF09</strong>\uFF1A\u51B3\u5B9A\u300C\u4F60\u7684\u624B\u673A/\u7535\u8111 \u2192 Cloudflare \u8FB9\u7F18\u300D\u8FD9\u6BB5\u8DEF\u66F4\u5FEB\u3001\u4E0D\u88AB\u5899\uFF0C\u51B3\u5B9A\u5BA2\u6237\u7AEF\u8FDE\u63A5\u5730\u5740\u3002<br>
-        \u2022 <strong>PROXYIP</strong>\uFF1A\u51B3\u5B9A\u300CCloudflare Workers \u2192 \u76EE\u6807\u7F51\u7AD9\uFF08\u5C24\u5176\u662F\u5957\u4E86 Cloudflare CDN \u7684\u7F51\u7AD9\u5982 ChatGPT\u30011.1.1.1\u3001\u90E8\u5206\u6D4B\u901F\u7AD9\uFF09\u300D\u8FD9\u540E\u534A\u6BB5\u8DEF\u600E\u4E48\u7ED5\u5F00 CF \u5185\u7F51\u9650\u5236\u3002\u6CA1\u6709 PROXYIP\uFF0C\u8BBF\u95EE CF CDN \u7AD9\u70B9\u5C31\u4F1A\u76F4\u63A5\u8FD4\u56DE 0 \u5B57\u8282\uFF08\u8868\u73B0\u4E3A\u201C\u6709\u5EF6\u8FDF\u65E0\u771F\u8FDE\u63A5\u201D\uFF09\u3002</p>
-        <p style="margin-top:8px;"><strong>2. \u56DB\u79CD\u6700\u7B80\u5355\u83B7\u53D6 PROXYIP \u7684\u9014\u5F84\uFF08\u7531\u7B80\u5230\u96BE\uFF09\uFF1A</strong><br>
-        \u2460 <strong>\u76F4\u63A5\u4F7F\u7528\u4E0A\u65B9 10 \u4E2A\u5185\u7F6E PROXYIP\uFF08\u96F6\u95E8\u69DB\u63A8\u8350\uFF09</strong>\uFF1A\u5DF2\u7ECF\u8986\u76D6\u901A\u7528\u3001\u7F8E/\u65B0/\u65E5/\u6E2F/\u97E9\u4E0E\u963F\u91CC\u4E91/\u7532\u9AA8\u6587/DO \u7EBF\u8DEF\uFF0C\u5B9E\u6D4B\u7EFF\u8272\u5373\u53EF\u76F4\u63A5\u7528\u3002<br>
-        \u2461 <strong>\u7F51\u7EDC\u7A7A\u95F4\u6D4B\u7ED8\u641C\u7D22\uFF08FOFA / Hunter / Quake\uFF09</strong>\uFF1A\u641C\u7D22\u5F00\u653E\u4E86 443/80 \u7AEF\u53E3\u7684 Cloudflare \u53CD\u4EE3\u8282\u70B9\uFF0C\u4F8B\u5982 FOFA \u641C\u7D22\u8BED\u53E5\uFF1A<br>
-        <code>server=="cloudflare" &amp;&amp; port=="443" &amp;&amp; header="Forbidden" &amp;&amp; country!="CN"</code> \u6216 <code>body="Direct IP access not allowed" &amp;&amp; port=="443" &amp;&amp; country!="CN"</code>\u3002\u628A\u641C\u5230\u7684 <code>IP:\u7AEF\u53E3</code> \u586B\u8FDB\u4E0A\u65B9\u8F93\u5165\u6846\u70B9\u300C\u5B9E\u6D4B\u300D\uFF0C\u663E\u793A \u2705 \u5373\u4E3A\u6709\u6548 PROXYIP\u3002<br>
-        \u2462 <strong>\u7528\u5F00\u6E90\u6D4B\u901F\u5DE5\u5177\u6279\u91CF\u7B5B\u9009</strong>\uFF1A\u5728\u7535\u8111\u6216\u6D77\u5916\u673A\u5668\u8FD0\u884C CloudflareST / CheckProxyIP \u7B49\u5DE5\u5177\uFF0C\u5BF9 AWS / Oracle / DigitalOcean / Hetzner IP \u6BB5\u505A\u6279\u91CF <code>cp.cloudflare.com</code> \u8FDE\u901A\u6027\u7B5B\u9009\u3002<br>
-        \u2463 <strong>1 \u5206\u949F\u81EA\u5EFA\u72EC\u4EAB\u6C38\u4E0D\u5931\u6548 PROXYIP\uFF08\u6700\u7A33\uFF09</strong>\uFF1A\u5982\u679C\u4F60\u6709\u4E00\u53F0\u4FBF\u5B9C\u7684\u6D77\u5916\u5C0F\u9E21 VPS\uFF0C\u5728 VPS \u4E0A\u88C5\u597D Nginx\uFF08\u542F\u7528 stream \u6A21\u5757\uFF09\u505A 443/80 SNI \u900F\u660E\u8F6C\u53D1\uFF0C\u628A\u8FD9\u53F0 VPS \u7684 IP \u586B\u5165 <code>PROXYIP</code>\uFF0C\u5168\u7F51\u53EA\u6709\u4F60\u4E00\u4E2A\u4EBA\u7528\uFF0C\u6C38\u8FDC\u4E0D\u4F1A\u88AB CF \u5C01\u9501\u6216\u9650\u901F\u3002</p>
-        <p style="margin-top:8px;"><strong>3. \u4E34\u65F6\u61D2\u4EBA\u4FDD\u5E95\u65B9\u6848\uFF1A</strong>\u5982\u679C\u4E00\u65F6\u6CA1\u6709\u597D\u7528\u7684 PROXYIP\uFF0C\u76F4\u63A5\u5728\u4E0A\u9762\u300CNAT64\u300D\u586B <code>true</code> \u5E76\u4FDD\u5B58\uFF0C\u53EF\u81EA\u52A8\u901A\u8FC7 IPv6 NAT64 \u7F51\u5173\u7A7F\u900F\u5927\u90E8\u5206\u4EC5\u652F\u6301 IPv4 \u7684\u76EE\u6807\u3002</p>
+        \u2022 <strong>PROXYIP</strong>\uFF1A\u51B3\u5B9A\u300CCloudflare Workers \u2192 \u76EE\u6807\u7F51\u7AD9\uFF08\u5C24\u5176\u662F\u5957\u4E86 Cloudflare CDN \u7684\u7F51\u7AD9\u5982 ChatGPT\u30011.1.1.1\uFF09\u300D\u8FD9\u540E\u534A\u6BB5\u8DEF\u600E\u4E48\u7ED5\u5F00 CF \u5185\u7F51\u9650\u5236\u3002\u6CA1\u6709 PROXYIP\uFF0C\u8BBF\u95EE CF CDN \u7AD9\u70B9\u5C31\u4F1A\u76F4\u63A5\u8FD4\u56DE 0 \u5B57\u8282\uFF08\u8868\u73B0\u4E3A\u201C\u6709\u5EF6\u8FDF\u65E0\u771F\u8FDE\u63A5\u201D\uFF09\u3002</p>
+        <p style="margin-top:8px;"><strong>2. \u56DB\u79CD\u6700\u7B80\u5355\u83B7\u53D6 PROXYIP \u7684\u9014\u5F84\uFF1A</strong><br>
+        \u2460 <strong>\u76F4\u63A5\u4F7F\u7528\u4E0A\u65B9 10 \u4E2A\u5185\u7F6E PROXYIP\uFF08\u96F6\u95E8\u69DB\u63A8\u8350\uFF09</strong>\u3002<br>
+        \u2461 <strong>\u7F51\u7EDC\u7A7A\u95F4\u6D4B\u7ED8\u641C\u7D22\uFF08FOFA / Hunter / Quake\uFF09</strong>\uFF1A\u641C\u7D22 <code>server=="cloudflare" &amp;&amp; port=="443" &amp;&amp; header="Forbidden" &amp;&amp; country!="CN"</code> \u5E76\u7C98\u8D34\u8FDB\u4E0A\u65B9\u5B9E\u6D4B\u3002<br>
+        \u2462 <strong>\u7528\u5F00\u6E90\u6D4B\u901F\u5DE5\u5177\u6279\u91CF\u7B5B\u9009</strong>\uFF08CloudflareST / CheckProxyIP\uFF09\u3002<br>
+        \u2463 <strong>1 \u5206\u949F\u5728\u6D77\u5916 VPS \u81EA\u5EFA\u72EC\u4EAB PROXYIP</strong>\uFF1ANginx stream 443 \u8F6C\u53D1\uFF08<code>proxy_pass $ssl_preread_server_name:443</code>\uFF09\u3002</p>
       </div>
-    </div>
+    </details>
   </div>
 
   <!-- TAB 1.5: LANDING IP & ANTI-IP-CHECK -->
@@ -6870,19 +7701,18 @@ body.theme-light .btn-sm,body.theme-light .card>.theme-toggle{background:#fff;co
       <div class="card-title">
         <span>\u{1F30D} \u5168\u7403\u843D\u5730 IP \u4E0E\u9632 IP \u68C0\u6D4B\u4E2D\u5FC3</span>
         <div class="sub-controls">
-          <button class="btn-sm" onclick="checkCoreRegions()">\u{1F50D} \u4E00\u952E\u68C0\u6D4B\u6838\u5FC3 6 \u56FD\u51FA\u53E3 IP</button>
-          <button class="btn-sm btn-primary" onclick="saveRegions()">\u{1F4BE} \u4FDD\u5B58\u843D\u5730\u914D\u7F6E</button>
+          <button class="btn-sm" type="button" onclick="checkCoreRegions()">\u{1F50D} \u4E00\u952E\u68C0\u6D4B\u6838\u5FC3 6 \u56FD\u51FA\u53E3 IP</button>
+          <button class="btn-sm btn-primary" type="button" onclick="saveRegions()">\u{1F4BE} \u4FDD\u5B58\u843D\u5730\u914D\u7F6E</button>
         </div>
       </div>
       <div class="meta-item" style="margin-bottom:14px;">
-        <div class="meta-label" style="color:var(--accent);">\u{1F504} VLESS / Trojan / SS \u8282\u70B9\u5982\u4F55\u66F4\u6362\u56FD\u5BB6\u843D\u5730 IP\uFF1F\uFF08\u8BE6\u7EC6\u64CD\u4F5C\u8BF4\u660E\uFF09</div>
+        <div class="meta-label" style="color:var(--accent);">\u{1F504} VLESS / Shadowsocks / WARP \u8282\u70B9\u5982\u4F55\u66F4\u6362\u56FD\u5BB6\u843D\u5730 IP\uFF1F\uFF08\u8BE6\u7EC6\u64CD\u4F5C\u8BF4\u660E\uFF09</div>
         <div style="font-size:12.5px;line-height:1.7;">
-          <strong>\u65B9\u6CD5 A \xB7 \u5BA2\u6237\u7AEF\u76F4\u63A5\u5207\u6362\u56FD\u5BB6\u8282\u70B9\uFF1A</strong>\u8BA2\u9605\u9ED8\u8BA4\u751F\u6210 12 \u4E2A\u56FD\u5BB6/\u5730\u533A\u8282\u70B9\uFF08\u8DEF\u5F84\u5206\u522B\u5E26\u6709 <code>?region=US</code>\u3001<code>region=JP</code>\u3001<code>region=EG</code> \u7B49\uFF09\uFF0C\u5728\u5BA2\u6237\u7AEF\u76F4\u63A5\u70B9\u9009\u5BF9\u5E94\u56FD\u5BB6\u540D\u5B57\u7684\u8282\u70B9\u5373\u53EF\u6309\u56FD\u5BB6\u6807\u7B7E\u8DEF\u7531\u3002<br>
-          <strong>\u65B9\u6CD5 B \xB7 \u771F\u6B63\u628A\u51FA\u53E3 IP \u6362\u6210\u6307\u5B9A\u56FD\u5BB6\u7684\u7EAF\u51C0\u4F4F\u5B85 IP\uFF08\u63A8\u8350\uFF09\uFF1A</strong>\u5728\u4E0B\u65B9\u5BF9\u5E94\u56FD\u5BB6\u5361\u7247\uFF08\u5982 \u{1F1FA}\u{1F1F8}\u7F8E\u56FD\u3001\u{1F1EF}\u{1F1F5}\u65E5\u672C\u3001\u{1F1F8}\u{1F1EC}\u65B0\u52A0\u5761\u3001\u{1F1ED}\u{1F1F0}\u9999\u6E2F\u3001\u{1F1EC}\u{1F1E7}\u82F1\u56FD\u3001\u{1F1EA}\u{1F1EC}\u57C3\u53CA\uFF09\u586B\u5165\u4F60\u51C6\u5907\u597D\u7684\u8BE5\u56FD\u51FA\u53E3\uFF1A<br>
+          <strong>\u65B9\u6CD5 A \xB7 \u5728\u4E0B\u65B9\u56FD\u5BB6\u5361\u7247\u586B\u5199\u8BE5\u56FD\u4EE3\u7406\uFF08SOCKS5/HTTP/ProxyIP\uFF09\uFF1A</strong><br>
           \u2022 <code>socks5://\u7528\u6237\u540D:\u5BC6\u7801@IP:\u7AEF\u53E3</code>\uFF08\u63A8\u8350\u4F4F\u5B85/ISP SOCKS5\uFF0C\u89E3\u9501\u6D41\u5A92\u4F53\u4E0E\u9632\u98CE\u63A7\u6700\u4F73\uFF09<br>
           \u2022 <code>http://\u7528\u6237\u540D:\u5BC6\u7801@IP:\u7AEF\u53E3</code> \u6216 <code>IP:\u7AEF\u53E3</code>\uFF08\u8BE5\u56FD\u53EF\u7528 ProxyIP\uFF09\u6216 <code>nat64:IPv6\u524D\u7F00</code><br>
-          \u586B\u5165\u540E\u70B9\u51FB\u53F3\u4E0A\u89D2 <strong>\u300C\u{1F4BE} \u4FDD\u5B58\u843D\u5730\u914D\u7F6E\u300D</strong>\uFF08\u5EFA\u8BAE\u5E73\u53F0\u7ED1\u5B9A <code>KV</code> \u4EE5\u6C38\u4E45\u4FDD\u5B58\uFF09\uFF0C\u518D\u70B9\u5361\u7247\u4E0A\u7684 <strong>\u300C\u68C0\u6D4B\u51FA\u53E3 IP\u300D</strong> \u9A8C\u8BC1\u5F52\u5C5E\u5730\u4E0E ASN\u3002\u5982\u9700\u5F3A\u5236\u53EA\u8D70\u8BE5\u56FD\u4E0D\u56DE\u9000\uFF0C\u8BF7\u8BBE\u7F6E\u73AF\u5883\u53D8\u91CF <code>LANDING_FIRST=true</code> \u4E0E <code>STRICT_REGION=true</code>\u3002<br>
-          <strong>\u65B9\u6CD5 C \xB7 \u5355\u6761\u8282\u70B9\u8DEF\u5F84\u4E34\u65F6\u8986\u76D6\uFF08\u514D\u6539\u540E\u53F0\uFF09\uFF1A</strong>\u5728\u5BA2\u6237\u7AEF\u7F16\u8F91\u4EFB\u610F\u8282\u70B9\u7684 WebSocket <code>path</code>\uFF0C\u6539\u4E3A <code>/?ed=2560&amp;region=JP&amp;strict=1</code>\uFF08\u5207\u6362\u9884\u8BBE\u56FD\u5BB6\uFF09\uFF0C\u6216\u76F4\u63A5\u5199 <code>/?ed=2560&amp;socks5=user:pass@1.2.3.4:1080</code> / <code>/?ed=2560&amp;proxyip=1.2.3.4:443</code> \u5373\u53EF\u5355\u8282\u70B9\u72EC\u7ACB\u51FA\u7AD9\uFF01
+          \u586B\u5165\u540E\u70B9\u51FB\u53F3\u4E0A\u89D2 <strong>\u300C\u{1F4BE} \u4FDD\u5B58\u843D\u5730\u914D\u7F6E\u300D</strong>\uFF08\u5982\u8981\u5728\u9762\u677F\u91CD\u542F/\u8DE8\u8BBE\u5907\u6301\u4E45\u7559\u5B58\u9700\u7ED1\u5B9A <code>KV</code> \u6216 <code>D1 \u6570\u636E\u5E93</code>\uFF1B\u4E0D\u7ED1\u5B9A\u65F6\u53EF\u901A\u8FC7\u73AF\u5883\u53D8\u91CF <code>EXIT_US</code> / <code>EXIT_JP</code> \u7B49\u6C38\u4E45\u751F\u6548\uFF09\uFF0C\u518D\u70B9 <strong>\u300C\u68C0\u6D4B\u51FA\u53E3 IP\u300D</strong> \u6838\u9A8C\u771F\u5B9E\u5F52\u5C5E\u5730\u4E0E ASN\u3002<br>
+          <strong>\u65B9\u6CD5 B \xB7 \u5207\u6362\u540E\u540C\u6B65\u751F\u6548\u4E8E WireGuard / sing-box / Karing / NekoBox / v2rayNG\uFF1A</strong>\u6240\u6709\u8282\u70B9\u8DEF\u5F84\u4F1A\u81EA\u52A8\u5E26\u4E0A <code>/region=\u56FD\u5BB6\u4EE3\u7801</code> \u6307\u5411\u5BF9\u5E94\u56FD\u5BB6\u51FA\u53E3\u3002
         </div>
       </div>
       <div id="regionGrid" class="region-grid">\u52A0\u8F7D\u5730\u533A\u914D\u7F6E\u4E2D\u2026</div>
@@ -6895,115 +7725,146 @@ body.theme-light .btn-sm,body.theme-light .card>.theme-toggle{background:#fff;co
     <div class="card">
       <div class="card-title">
         <span>\u{1F6E1}\uFE0F Cloudflare WARP WireGuard \u6CE8\u518C\u4E0E\u591A\u56FD\u843D\u5730\u96A7\u9053</span>
-        <span style="font-size:12px;color:var(--muted);">\u5148\u9009\u6A21\u5F0F/\u907F\u5F00\u56FD\u5BB6 \u2192 \u4E0B\u65B9\u914D\u7F6E\u6587\u4EF6\u6846\u4E00\u952E\u6CE8\u518C\u751F\u6210</span>
+        <span style="font-size:12px;color:var(--muted);">\u6240\u6709\u9009\u533A\u652F\u6301\u624B\u673A\u4E00\u952E\u5C55\u5F00/\u6536\u62E2</span>
       </div>
 
       <div class="meta-grid" style="margin-bottom:14px;">
-        <div class="meta-item" style="border-color:rgba(16,185,129,0.4);">
-          <label style="display:flex;align-items:center;gap:8px;font-size:13px;font-weight:600;color:var(--text);cursor:pointer;margin-bottom:6px;">
+        <details class="meta-item collapsible-sub" style="border-color:rgba(16,185,129,0.4);" open>
+          <summary class="sub-summary">
+            <span>\u{1F512} HTTPS / TLS 1.3 + WebSocket \u96A7\u9053\u4E0E\u63A5\u5165\u5730\u5740</span>
+            <span class="chev-hint"><span class="chev-open">\u6536\u8D77 \u25B4</span><span class="chev-close">\u5C55\u5F00 \u25BE</span></span>
+          </summary>
+          <label style="display:flex;align-items:center;gap:8px;font-size:13px;font-weight:600;color:var(--text);cursor:pointer;margin-bottom:8px;">
             <input type="checkbox" id="cfgWgWssTunnel" ${runtimeSettings.wgWssTunnel !== false ? "checked" : ""} onchange="onWarpOptionChange()" style="width:auto;">
-            <span>\u5168\u90E8 WireGuard \u6D41\u91CF\u8D70 HTTPS/TLS 1.3 + WebSocket (TCP 443) \u96A7\u9053</span>
+            <span>\u5168\u90E8\u6D41\u91CF\u8D70 HTTPS/TLS 1.3 + WebSocket (TCP 443) \u96A7\u9053</span>
           </label>
-          <div style="font-size:12px;color:var(--muted);line-height:1.6;">\u5F00\u542F\u540E\uFF0C\u5BFC\u51FA\u7684 <code>sing-box</code> \u4F1A\u628A WireGuard \u5957\u5165\u6807\u51C6 <code>VLESS + WS + TLS 1.3 (TCP 443 / alpn: http/1.1)</code> \u96A7\u9053\u4E2D\uFF0C\u4F2A\u88C5\u4E3A\u666E\u901A\u7F51\u9875 HTTPS \u8BBF\u95EE\uFF0C\u5F7B\u5E95\u89E3\u51B3\u539F\u751F WireGuard UDP \u7AEF\u53E3\u88AB\u5C01\u9501\u7684\u95EE\u9898\u3002</div>
-          <div style="margin-top:8px;display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+          <div style="font-size:12px;color:var(--muted);line-height:1.6;">\u5F00\u542F\u540E\uFF0C\u5BFC\u51FA\u7684\u5B89\u5353 JSON\uFF08sing-box / Karing / NekoBox / v2rayNG\uFF09\u4F1A\u5C01\u88C5\u4E3A\u6807\u51C6 <code>VLESS + WS + TLS 1.3 (TCP 443 / alpn: http/1.1)</code>\uFF0C\u4F2A\u88C5\u4E3A\u666E\u901A\u7F51\u9875 HTTPS \u8BBF\u95EE\u5E76\u652F\u6301\u771F\u6B63\u5207\u6362 12 \u56FD\u843D\u5730 IP\uFF0C\u89E3\u51B3\u539F\u751F WireGuard UDP \u7AEF\u53E3\u88AB\u5C01\u9501\u4E0E\u56FD\u5BB6\u4E0D\u751F\u6548\u7684\u95EE\u9898\u3002</div>
+          <div style="margin-top:10px;display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
             <span style="font-size:12px;color:var(--muted);">\u5BF9\u7AEF\u63A5\u5165\u5730\u5740 (Endpoint)\uFF1A</span>
             <select id="warpEndpointSelect" class="btn-sm" onchange="onWarpOptionChange()" aria-label="\u9009\u62E9 WARP Endpoint">
               ${WARP_ENDPOINTS.map((ep, idx) => `<option value="${escapeHtml(ep)}">${escapeHtml(ep)}${idx === 0 ? " (\u9ED8\u8BA4\u57DF\u540D)" : " (\u4F18\u9009 Anycast IP \xB7 \u514D DNS)"}</option>`).join("")}
             </select>
           </div>
-        </div>
-        <div id="warpRegionSection" class="meta-item" style="border-color:rgba(99,102,241,0.45);">
-          <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:8px;flex-wrap:wrap;">
-            <span style="font-size:13px;font-weight:600;">\u{1F30D} WARP \u8282\u70B9\u843D\u5730\u56FD\u5BB6/\u5730\u533A\u9009\u62E9</span>
-            <select id="warpRegionSelect" class="btn-sm" onchange="selectWarpRegion(this.value)" aria-label="\u9009\u62E9 WARP \u843D\u5730\u56FD\u5BB6">
+        </details>
+
+        <details id="warpRegionSection" class="meta-item collapsible-sub" style="border-color:rgba(99,102,241,0.45);" open>
+          <summary class="sub-summary">
+            <span>\u{1F30D} WARP \u8282\u70B9\u843D\u5730\u56FD\u5BB6/\u5730\u533A\u9009\u62E9</span>
+            <span class="chev-hint"><span class="chev-open">\u6536\u8D77 \u25B4</span><span class="chev-close">\u5C55\u5F00 \u25BE</span></span>
+          </summary>
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:10px;flex-wrap:wrap;">
+            <select id="warpRegionSelect" class="btn-sm" onchange="selectWarpRegion(this.value)" aria-label="\u9009\u62E9 WARP \u843D\u5730\u56FD\u5BB6" style="width:100%;">
               <option value="">\u{1F310} WARP \u9ED8\u8BA4\u667A\u80FD\u8C03\u5EA6 (Cloudflare)</option>
               ${POPULAR_REGIONS.map((r) => `<option value="${r.code}" ${runtimeSettings.warpRegion === r.code ? "selected" : ""}>${r.flag} ${escapeHtml(r.name)} (${r.code})</option>`).join("")}
             </select>
           </div>
+          <div id="warpRegionQuickPills" class="filter-bar" style="margin-bottom:8px;"></div>
           <label style="display:flex;align-items:center;gap:8px;font-size:12.5px;color:var(--text);cursor:pointer;margin-bottom:8px;">
             <input type="checkbox" id="warpStrictRegion" onchange="onWarpOptionChange()" style="width:auto;">
             <span>\u4E25\u683C\u9501\u533A\uFF1A\u4EC5\u8D70\u6240\u9009\u56FD\u5BB6\u843D\u5730\u51FA\u53E3\uFF0C\u4E0D\u901A\u65F6\u4E0D\u56DE\u9000\u5230\u5176\u5B83\u5730\u533A\uFF08\u9632\u6B62 IP \u6F02\u79FB\uFF09</span>
           </label>
           <div id="warpRegionStatus" class="help-note" style="margin-top:0;font-size:12px;"></div>
-        </div>
+          <div class="help-note" style="margin-top:6px;">
+            <strong>\u{1F4BE} \u662F\u5426\u9700\u8981 KV \u6216\u6570\u636E\u5E93\uFF1F</strong>\u73AF\u5883\u53D8\u91CF\uFF08<code>EXIT_US</code>\u3001<code>EXIT_JP</code>\u3001<code>WARP_REGION</code> \u7B49\uFF09<strong>\u65E0\u9700 KV/\u6570\u636E\u5E93\u5373\u53EF\u6C38\u4E45\u751F\u6548</strong>\uFF1B\u4F46\u5982\u679C\u5728\u7F51\u9875\u7AEF<strong>\u5728\u7EBF\u7F16\u8F91\u4FDD\u5B58\u5404\u56FD\u5BB6\u843D\u5730 IP\u3001\u4FDD\u5B58\u9ED8\u8BA4\u9009\u4E2D/\u907F\u5F00\u56FD\u5BB6\u5E76\u5728\u591A\u8BBE\u5907\u540C\u6B65</strong>\uFF0C\u5FC5\u987B\u7ED1\u5B9A <code>KV</code> \u6216 <code>D1 \u6570\u636E\u5E93</code>\uFF08Docker \u6302\u8F7D <code>/data</code> \u5377\u5373\u53EF\uFF09\u3002
+          </div>
+        </details>
       </div>
 
-      <div id="warpAvoidSection" class="meta-item" style="margin-bottom:14px;border-color:rgba(245,158,11,0.45);">
-        <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;margin-bottom:8px;">
-          <span style="font-size:13px;font-weight:600;">\u{1F6AB} WARP \u9ED8\u8BA4\u667A\u80FD\u8C03\u5EA6 \xB7 \u907F\u5F00\u6307\u5B9A\u56FD\u5BB6\u843D\u5730 IP</span>
-          <div class="sub-controls">
-            <button class="btn-sm" type="button" onclick="clearAvoidRegions()">\u6E05\u7A7A\u907F\u5F00\u5217\u8868</button>
-            <button class="btn-sm btn-primary" type="button" onclick="saveAvoidRegions()">\u{1F4BE} \u4FDD\u5B58\u907F\u5F00\u56FD\u5BB6</button>
-          </div>
-        </div>
+      <details id="warpAvoidSection" class="meta-item collapsible-sub" style="margin-bottom:14px;border-color:rgba(245,158,11,0.45);">
+        <summary class="sub-summary">
+          <span>\u{1F6AB} WARP \u9ED8\u8BA4\u667A\u80FD\u8C03\u5EA6 \xB7 \u907F\u5F00\u6307\u5B9A\u56FD\u5BB6\u843D\u5730 IP</span>
+          <span class="chev-hint"><span class="chev-open">\u6536\u8D77 \u25B4</span><span class="chev-close">\u5C55\u5F00 \u25BE</span></span>
+        </summary>
         <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-bottom:8px;">
-          <input class="region-input" style="margin:0;flex:1;min-width:200px;" id="warpAvoidRegionsInput" type="text" placeholder="\u8F93\u5165\u9700\u907F\u5F00\u7684\u4E24\u4F4D\u56FD\u5BB6\u4EE3\u7801\uFF0C\u9017\u53F7\u5206\u9694\uFF0C\u4F8B\u5982\uFF1ACN,HK,RU" value="${escapeHtml((runtimeSettings.warpAvoidRegions || []).join(","))}">
+          <input class="region-input" style="margin:0;flex:1;min-width:180px;" id="warpAvoidRegionsInput" type="text" placeholder="\u8F93\u5165\u9700\u907F\u5F00\u7684\u4E24\u4F4D\u56FD\u5BB6\u4EE3\u7801\uFF0C\u9017\u53F7\u5206\u9694\uFF0C\u4F8B\u5982\uFF1ACN,HK,RU" value="${escapeHtml((runtimeSettings.warpAvoidRegions || []).join(","))}">
+          <button class="btn-sm" type="button" onclick="clearAvoidRegions()">\u6E05\u7A7A</button>
+          <button class="btn-sm btn-primary" type="button" onclick="saveAvoidRegions()">\u{1F4BE} \u4FDD\u5B58\u907F\u5F00\u56FD\u5BB6</button>
         </div>
         <div id="warpAvoidPills" class="filter-bar" style="margin-bottom:8px;"></div>
         <div id="warpAvoidSaveMsg" class="help-note" style="margin-top:0;margin-bottom:6px;"></div>
         <div class="help-note" style="margin-top:0;line-height:1.65;">
-          <strong>\u751F\u6548\u539F\u7406\uFF1A</strong>\u5728\u300C\u{1F310} WARP \u9ED8\u8BA4\u667A\u80FD\u8C03\u5EA6\u300D\u6A21\u5F0F\u4E0B\uFF0C\u4FDD\u5B58\u907F\u5F00\u56FD\u5BB6\uFF08\u5982 <code>CN,HK</code>\uFF09\u540E\uFF0C\u751F\u6210\u7684 <code>sing-box</code> \u96A7\u9053\u8DEF\u5F84\u4F1A\u81EA\u52A8\u9644\u5E26 <code>/avoid=CN,HK</code> \u53C2\u6570\uFF08\u81EA\u52A8\u8FC7\u6EE4\u5F52\u5C5E\u88AB\u907F\u5F00\u56FD\u5BB6\u7684 PROXYIP\uFF0C\u5E76\u4F18\u5148\u901A\u8FC7\u672A\u907F\u5F00\u7684\u5DF2\u914D\u7F6E\u56FD\u5BB6\u843D\u5730\u51FA\u7AD9\uFF09\u3002<br>
-          <strong>\u662F\u5426\u9700\u8981\u7ED1\u5B9A KV \u548C\u6570\u636E\u5E93\uFF1F</strong><strong>\u4E0D\u5F3A\u5236\u9700\u8981</strong>\uFF1A\u672A\u7ED1\u5B9A KV/D1 \u65F6\u53EF\u4FDD\u5B58\u5728\u5F53\u524D\u6D4F\u89C8\u5668\u672C\u5730\u4E0E\u8FD0\u884C\u671F\u5185\u5B58\uFF08\u6216\u73AF\u5883\u53D8\u91CF <code>WARP_AVOID_REGIONS</code>\uFF09\uFF1B\u4F46<strong>\u5982\u9700\u6C38\u4E45\u4FDD\u5B58\u3001\u907F\u514D\u91CD\u542F/\u91CD\u65B0\u90E8\u7F72\u4E22\u5931\uFF0C\u5E76\u5728\u591A\u53F0\u8BBE\u5907\u95F4\u540C\u6B65\u300C\u5386\u53F2\u8BB0\u5F55\u300D\u4E0E\u300C\u907F\u5F00\u56FD\u5BB6\u914D\u7F6E\u300D\uFF0C\u5219\u5FC5\u987B\u7ED1\u5B9A Cloudflare <code>KV</code> \u6216 <code>D1 \u6570\u636E\u5E93 (DB)</code></strong>\uFF08Docker \u90E8\u7F72\u6302\u8F7D <code>/data</code> \u5377\u5373\u53EF\uFF09\u3002
+          <strong>\u751F\u6548\u539F\u7406\uFF1A</strong>\u5728\u300C\u{1F310} WARP \u9ED8\u8BA4\u667A\u80FD\u8C03\u5EA6\u300D\u6A21\u5F0F\u4E0B\uFF0C\u4FDD\u5B58\u907F\u5F00\u56FD\u5BB6\uFF08\u5982 <code>CN,HK</code>\uFF09\u540E\uFF0C\u96A7\u9053\u8DEF\u5F84\u81EA\u52A8\u9644\u5E26 <code>/avoid=CN,HK</code>\uFF0C\u8FC7\u6EE4\u88AB\u907F\u5F00\u56FD\u5BB6\u7684 PROXYIP \u5E76\u4F18\u9009\u5176\u4ED6\u53EF\u7528\u51FA\u7AD9\u3002<br>
+          <strong>\u662F\u5426\u9700\u8981\u7ED1\u5B9A KV / \u6570\u636E\u5E93\uFF1F</strong><strong>\u4E0D\u5F3A\u5236</strong>\uFF08\u73AF\u5883\u53D8\u91CF <code>WARP_AVOID_REGIONS</code> \u6216\u5F53\u524D\u6D4F\u89C8\u5668\u7F13\u5B58\u4E5F\u53EF\u751F\u6548\uFF09\uFF1B\u5982\u9700\u7F51\u9875\u7AEF\u8DE8\u8BBE\u5907\u6C38\u4E45\u4FDD\u5B58\u4E0E\u540C\u6B65\uFF0C\u8BF7\u7ED1\u5B9A <code>KV</code> \u6216 <code>D1 \u6570\u636E\u5E93 (DB)</code>\u3002
         </div>
-      </div>
+      </details>
 
-      <div id="warpRegionPills" class="filter-bar" style="margin-bottom:12px;"></div>
-
-      <div class="meta-item" style="margin-bottom:14px;">
-        <div class="meta-label" style="color:var(--accent);">\u{1F4D8} \u4F7F\u7528\u8BF4\u660E\uFF1A\u5982\u4F55\u8BA9\u6CE8\u518C\u7684 WireGuard / WARP \u8282\u70B9\u4F7F\u7528\u591A\u56FD\u843D\u5730 IP\uFF1F</div>
+      <details class="meta-item collapsible-sub" style="margin-bottom:14px;">
+        <summary class="sub-summary" style="color:var(--accent);">
+          <span>\u{1F4D8} \u4F7F\u7528\u8BF4\u660E\uFF1A\u5982\u4F55\u8BA9 WireGuard / \u65B0\u7248 sing-box \u771F\u6B63\u4F7F\u7528\u9009\u5B9A\u56FD\u5BB6\u843D\u5730 IP\uFF1F</span>
+          <span class="chev-hint"><span class="chev-open">\u6536\u8D77 \u25B4</span><span class="chev-close">\u5C55\u5F00\u9605\u8BFB \u25BE</span></span>
+        </summary>
         <div style="font-size:12.5px;line-height:1.75;color:var(--text);">
-          <strong>1. \u539F\u751F WARP \u8C03\u5EA6\uFF08\u9ED8\u8BA4\uFF09\uFF1A</strong>\u70B9\u51FB WireGuard \u6807\u51C6\u914D\u7F6E\u6587\u4EF6\u6846\u4E0B\u65B9\u7684 <strong>\u300C\u26A1 \u6CE8\u518C / \u751F\u6210 WARP \u8282\u70B9\u300D</strong>\uFF0C\u5373\u53EF\u514D\u8D39\u7533\u8BF7\u72EC\u7ACB WARP \u51ED\u8BC1\uFF08\u542B\u6807\u51C6 <code>.conf</code>\u3001<code>.zip</code>\u3001\u4E8C\u7EF4\u7801\u53CA\u65B0\u7248 <code>sing-box</code> 1.12/1.13/1.14+ JSON\uFF09\uFF0C\u5E76\u81EA\u52A8\u5B58\u5165\u4E0B\u65B9\u5386\u53F2\u8BB0\u5F55\u3002<br>
-          <strong>2. \u50CF VLESS \u4E00\u6837\u5207\u6362\u6307\u5B9A\u56FD\u5BB6\u843D\u5730\uFF1A</strong>\u5148\u5728 <strong>\u300C\u{1F30D} \u56FD\u5BB6\u843D\u5730 IP \u5207\u6362\u300D</strong> \u9875\u4E3A\u5BF9\u5E94\u56FD\u5BB6\u586B\u597D\u4EE3\u7406\u51FA\u53E3\uFF08SOCKS5/HTTP/ProxyIP\uFF09\uFF0C\u518D\u5728\u4E0A\u65B9\u4E0B\u62C9\u6846\u6216\u5FEB\u6377\u6807\u7B7E\u4E2D\u70B9\u9009\u76EE\u6807\u56FD\u5BB6\uFF0C\u5E76\u4FDD\u6301\u5F00\u542F <strong>\u300CTCP 443 HTTPS/TLS 1.3 + WS \u96A7\u9053\u300D</strong>\uFF01<br>
-          <strong>3. \u5207\u6362\u539F\u7406\u4E0E\u514D\u91CD\u6CE8\u518C\uFF1A</strong>\u5DF2\u6CE8\u518C\u6216\u4ECE\u5386\u53F2\u8F7D\u5165\u51ED\u8BC1\u540E\uFF0C\u70B9\u9009\u4EFB\u610F\u56FD\u5BB6\u6807\u7B7E\u3001\u8C03\u6574\u907F\u5F00\u56FD\u5BB6\u6216\u66F4\u6362 Endpoint \u4F1A<strong>\u76F4\u63A5\u79D2\u5207\u914D\u7F6E</strong>\uFF0C\u65E0\u9700\u91CD\u65B0\u5411 Cloudflare \u6CE8\u518C\uFF0C\u4E5F\u4E0D\u4F1A\u4E22\u5931\u539F\u5BC6\u94A5\u3002
+          <strong>1. \u539F\u751F WARP \u8C03\u5EA6\uFF08\u9ED8\u8BA4\uFF09\uFF1A</strong>\u5C55\u5F00\u4E0B\u65B9 WireGuard \u914D\u7F6E\u6587\u4EF6\u6846\u5E76\u70B9\u51FB <strong>\u300C\u26A1 \u6CE8\u518C / \u751F\u6210 WARP \u8282\u70B9\u300D</strong>\uFF0C\u7CFB\u7EDF\u4F1A\u81EA\u52A8\u751F\u6210\u5B8C\u6574\u51ED\u8BC1\u5E76<strong>\u8FFD\u52A0\u4FDD\u5B58\u5230\u4E0B\u65B9\u5386\u53F2\u8BB0\u5F55\uFF08\u4E0D\u4F1A\u8986\u76D6\u65E7\u8282\u70B9\uFF09</strong>\u3002<br>
+          <strong>2. \u4E3A\u4EC0\u4E48\u4E4B\u524D\u5F00\u542F\u843D\u5730 IP \u540E\u4E0D\u80FD\u7528\uFF1F\u672C\u7248\u5DF2\u5F7B\u5E95\u4FEE\u590D\uFF1A</strong><br>
+          \u2022 \u4FEE\u590D\u4E86\u65E7\u7248\u628A WARP UDP \u5957\u8FDB\u56FD\u5BB6 VLESS WSS\uFF08\u9020\u6210\u56DE\u73AF\u6216\u56DE\u9000 Cloudflare WARP \u672C\u673A IP\u3001\u4E14 Cloudflare Workers \u4E0D\u652F\u6301 UDP \u8F6C\u53D1\uFF09\u7684\u95EE\u9898\uFF1B\u9009\u62E9\u6307\u5B9A\u56FD\u5BB6\u65F6\uFF0C\u5BFC\u51FA\u7684\u914D\u7F6E\u4F1A\u9ED8\u8BA4\u76F4\u8FDE\u5BF9\u5E94\u7684 <strong><code>\u5317\u6781\u72D0-WSS-TLS13-443-&lt;\u56FD\u5BB6\u4EE3\u7801&gt;</code></strong>\uFF08\u6216\u76F4\u8FDE\u4E0B\u4E32\u8054 <code>\u843D\u5730-&lt;\u56FD\u5BB6&gt;-\u51FA\u53E3</code>\uFF09\uFF0C\u771F\u6B63\u5207\u6362\u5230\u4F60\u5728 <strong>\u300C\u{1F30D} \u56FD\u5BB6\u843D\u5730 IP \u5207\u6362\u300D</strong> \u7ED1\u5B9A\u597D\u7684\u8BE5\u56FD\u51FA\u53E3 IP\uFF01<br>
+          \u2022 \u4FEE\u590D\u4E86 <code>wg-doh</code> \u6307\u5411 <code>1.1.1.1</code> \u5728\u65E0 PROXYIP \u65F6\u88AB CF \u62E6\u622A\u5BFC\u81F4\u65E0\u7F51\u7684\u95EE\u9898\uFF0C\u73B0\u7EDF\u4E00\u5347\u7EA7\u4E3A <strong><code>8.8.8.8/dns-query</code></strong>\u3002<br>
+          <strong>3. \u5B89\u5353\u591A\u5BA2\u6237\u7AEF\u72EC\u7ACB JSON \u652F\u6301\uFF1A</strong>\u4E0B\u65B9\u63D0\u4F9B <strong>sing-box / Karing / NekoBox / v2rayNG</strong> \u72EC\u7ACB\u663E\u793A\u9009\u533A\u4E0E\u4E00\u952E\u4E0B\u8F7D\uFF0C\u56DB\u79CD\u5BA2\u6237\u7AEF\u7ED3\u6784\u4E92\u4E0D\u6DF7\u6DC6\u3002
         </div>
-      </div>
+      </details>
 
       <div id="warpResult">
-        <div class="warp-result-grid">
-          <div>
-            <div class="meta-label">WireGuard \u6807\u51C6\u914D\u7F6E\u6587\u4EF6 (.conf / .zip)</div>
-            <textarea id="warpConf" rows="10" readonly placeholder="\u70B9\u51FB\u4E0B\u65B9\u300C\u26A1 \u6CE8\u518C / \u751F\u6210 WARP \u8282\u70B9\u300D\u5373\u53EF\u514D\u8D39\u5411 Cloudflare \u7533\u8BF7\u5168\u65B0 WireGuard \u51ED\u8BC1\uFF0C\u6216\u4ECE\u4E0B\u65B9\u5386\u53F2\u8BB0\u5F55\u4E00\u952E\u8F7D\u5165\u65E7\u914D\u7F6E\u2026"></textarea>
-            <div class="sub-bar">
-              <button class="btn-sm btn-primary" onclick="genWarp()">\u26A1 \u6CE8\u518C / \u751F\u6210 WARP \u8282\u70B9</button>
-              <button class="btn-sm" onclick="copyWarpConf()">\u4E00\u952E\u590D\u5236 .conf</button>
-              <button class="btn-sm" onclick="downloadWarpConf()">\u2B07\uFE0F \u4E0B\u8F7D .conf \u6587\u4EF6</button>
-              <button class="btn-sm" onclick="downloadWarpZip()">\u{1F4E6} \u4E0B\u8F7D .zip \u538B\u7F29\u5305</button>
-              <button class="btn-sm" onclick="copyWarpLink()">\u590D\u5236\u5206\u4EAB\u94FE\u63A5</button>
+        <details class="meta-item collapsible-sub" style="margin-bottom:14px;" open>
+          <summary class="sub-summary">
+            <span>\u{1F4C4} WireGuard \u6807\u51C6\u914D\u7F6E\u6587\u4EF6 (.conf / .zip) \u4E0E\u6CE8\u518C\u751F\u6210</span>
+            <span class="chev-hint"><span class="chev-open">\u6536\u8D77 \u25B4</span><span class="chev-close">\u5C55\u5F00 \u25BE</span></span>
+          </summary>
+          <div class="warp-result-grid">
+            <div>
+              <textarea id="warpConf" rows="10" readonly placeholder="\u70B9\u51FB\u4E0B\u65B9\u300C\u26A1 \u6CE8\u518C / \u751F\u6210 WARP \u8282\u70B9\u300D\u5373\u53EF\u514D\u8D39\u5411 Cloudflare \u7533\u8BF7\u5168\u65B0 WireGuard \u51ED\u8BC1\uFF0C\u6216\u4ECE\u4E0B\u65B9\u5386\u53F2\u8BB0\u5F55\u4E00\u952E\u8F7D\u5165\u65E7\u914D\u7F6E\u2026"></textarea>
+              <div class="sub-bar">
+                <button class="btn-sm btn-primary" type="button" onclick="genWarp()">\u26A1 \u6CE8\u518C / \u751F\u6210 WARP \u8282\u70B9</button>
+                <button class="btn-sm" type="button" onclick="copyWarpConf()">\u4E00\u952E\u590D\u5236 .conf</button>
+                <button class="btn-sm" type="button" onclick="downloadWarpConf()">\u2B07\uFE0F \u4E0B\u8F7D .conf</button>
+                <button class="btn-sm" type="button" onclick="downloadWarpZip()">\u{1F4E6} \u4E0B\u8F7D .zip</button>
+                <button class="btn-sm" type="button" onclick="copyWarpLink()">\u590D\u5236\u5206\u4EAB\u94FE\u63A5</button>
+              </div>
+              <p class="help-note" style="margin-top:8px;">\u5BFC\u51FA\u6587\u4EF6\u91C7\u7528 <code>bjh-warp.conf</code> \u77ED\u6587\u4EF6\u540D\uFF08\u2264 15 \u5B57\u7B26 ASCII\uFF0C\u7B26\u5408\u5B98\u65B9 WireGuard \u5B89\u5353\u7248\u5BFC\u5165\u89C4\u8303\uFF09\u3002</p>
             </div>
-            <p class="help-note" style="margin-top:8px;">\u5BFC\u51FA\u6587\u4EF6\u91C7\u7528 <code>bjh-warp.conf</code> \u77ED\u6587\u4EF6\u540D\uFF08\u2264 15 \u5B57\u7B26 ASCII\uFF0C\u7B26\u5408\u5B98\u65B9 WireGuard \u5B89\u5353\u7248\u63A5\u53E3\u547D\u540D\u89C4\u8303\uFF09\uFF0C\u53EF\u5728\u5B98\u65B9 WireGuard \u5BA2\u6237\u7AEF\u76F4\u63A5\u9009\u62E9\u300C\u4ECE\u6587\u4EF6\u6216\u538B\u7F29\u5305\u5BFC\u5165\u300D\u3002</p>
+            <div class="warp-qr-card">
+              <div class="meta-label">WireGuard \u5BA2\u6237\u7AEF\u626B\u7801\u5BFC\u5165</div>
+              <img id="warpQr" class="warp-qr" alt="WireGuard \u914D\u7F6E\u4E8C\u7EF4\u7801" style="display:none;">
+              <p id="warpQrNote" class="help-note">\u751F\u6210\u8282\u70B9\u6216\u8F7D\u5165\u5386\u53F2\u540E\u81EA\u52A8\u663E\u793A\u4E8C\u7EF4\u7801\uFF08\u6807\u51C6 .conf \u4EC5\u652F\u6301\u539F\u751F UDP 2408\uFF1B\u5982\u9700\u8FC7\u5899\u4E0E\u6307\u5B9A\u56FD\u5BB6 IP\uFF0C\u8BF7\u7528\u4E0B\u65B9\u5B89\u5353 JSON \u9009\u533A\uFF09\u3002</p>
+            </div>
           </div>
-          <div class="warp-qr-card">
-            <div class="meta-label">WireGuard \u5BA2\u6237\u7AEF\u626B\u7801\u5BFC\u5165</div>
-            <img id="warpQr" class="warp-qr" alt="WireGuard \u914D\u7F6E\u4E8C\u7EF4\u7801" style="display:none;">
-            <p id="warpQrNote" class="help-note">\u751F\u6210\u8282\u70B9\u6216\u8F7D\u5165\u5386\u53F2\u540E\u81EA\u52A8\u663E\u793A\u4E8C\u7EF4\u7801\uFF08\u7F16\u7801\u6807\u51C6 .conf\uFF0C\u4E0D\u542B WARP reserved \u5B57\u8282\uFF1B\u5982\u9700\u9632 UDP \u5C01\u9501\u53CA\u56FD\u5BB6\u843D\u5730\u5207\u6362\u8BF7\u4F7F\u7528\u4E0B\u65B9 sing-box \u914D\u7F6E\uFF09\u3002</p>
+        </details>
+
+        <details class="card collapsible-sub" style="margin:0 0 14px;padding:14px;" open>
+          <summary class="sub-summary">
+            <span>\u{1F4F1} \u5B89\u5353\u5BA2\u6237\u7AEF JSON \u4E13\u5C5E\u914D\u7F6E\u9009\u533A\uFF08\u7EDD\u4E0D\u6DF7\u653E \xB7 \u4E00\u952E\u5207\u6362\u4E0E\u4E0B\u8F7D\uFF09</span>
+            <span class="chev-hint"><span class="chev-open">\u6536\u8D77 \u25B4</span><span class="chev-close">\u5C55\u5F00 \u25BE</span></span>
+          </summary>
+          <div id="warpClientSelectorBar" class="client-selector-bar">
+            <button class="tab-btn active" type="button" data-client="singbox" onclick="selectWarpClientFormat('singbox', this)">sing-box (SFA 1.12\u20131.14+)</button>
+            <button class="tab-btn" type="button" data-client="karing" onclick="selectWarpClientFormat('karing', this)">Karing (\u5B89\u5353/\u5168\u5E73\u53F0)</button>
+            <button class="tab-btn" type="button" data-client="nekobox" onclick="selectWarpClientFormat('nekobox', this)">NekoBox (\u5B89\u5353 NB4A)</button>
+            <button class="tab-btn" type="button" data-client="v2rayng" onclick="selectWarpClientFormat('v2rayng', this)">v2rayNG (Xray JSON)</button>
           </div>
-        </div>
-        <div class="card" style="margin:16px 0 0;padding:14px;">
-          <div class="card-title">
-            <span>\u65B0\u7248 sing-box WireGuard \u914D\u7F6E\uFF08\u517C\u5BB9 1.12 / 1.13 / 1.14+ \u4E0E Android SFA \u5BFC\u5165\uFF09</span>
+          <div class="card-title" style="margin-bottom:8px;">
+            <span id="warpClientTitle" style="font-size:13px;">\u5F53\u524D\u663E\u793A\uFF1Asing-box (SFA 1.12\u20131.14+) \u72EC\u7ACB\u914D\u7F6E\u6587\u4EF6</span>
             <div class="sub-controls">
-              <button class="btn-sm" onclick="downloadWarpSingbox()">\u2B07\uFE0F \u4E0B\u8F7D sing-box \u914D\u7F6E (.json)</button>
-              <button class="btn-sm btn-primary" onclick="copyText('warpSingbox')">\u590D\u5236 sing-box JSON</button>
+              <button class="btn-sm" type="button" onclick="downloadActiveWarpClientJson()">\u2B07\uFE0F \u4E0B\u8F7D <span id="warpClientFileNameBadge">beijihu-warp-singbox.json</span></button>
+              <button class="btn-sm btn-primary" type="button" onclick="copyText('warpClientViewer')">\u{1F4CB} \u590D\u5236\u5F53\u524D JSON</button>
             </div>
           </div>
-          <textarea id="warpSingbox" rows="18" readonly>\u751F\u6210 WARP \u914D\u7F6E\u540E\u663E\u793A\uFF1B\u5305\u542B\u65B0\u7248 typed DNS (type: https / local)\u3001default_domain_resolver\u3001WARP reserved \u5B57\u8282\u3001Android TUN \u4E0E\u591A\u56FD/\u907F\u5F00\u56FD\u5BB6\u8DEF\u5F84\u5207\u6362\u3002</textarea>
-          <p class="help-note"><strong>\u5B89\u5353\u624B\u673A (sing-box for Android / SFA 1.12\u20131.14+) \u5BFC\u5165\u6B65\u9AA4\uFF1A</strong>\u70B9\u51FB\u300C\u2B07\uFE0F \u4E0B\u8F7D sing-box \u914D\u7F6E (.json)\u300D\u2192 \u6253\u5F00 <strong>sing-box (SFA)</strong> \u2192 <strong>Profiles \u2192 New \u2192 Local \u2192 Import File</strong> \u9009\u62E9\u8BE5 <code>.json</code> \u6587\u4EF6\u5373\u53EF\u8FDE\u63A5\u3002\u914D\u7F6E\u5DF2\u5347\u7EA7\u4E3A\u65B0\u7248\u89C4\u8303\uFF1A<code>type: https</code> + <code>type: local</code> DNS\uFF08\u79FB\u9664\u5DF2\u5E9F\u5F03 <code>address</code>\u3001<code>outbound: ["any"]</code> \u4E0E\u7A7A <code>direct</code> detour\uFF09\u3001<code>route.default_domain_resolver</code>\u3001<code>hijack-dns</code> \u53CA WireGuard <code>domain_resolver</code>\u3002${udpRelaySupported ? "\u5F53\u524D\u8FD0\u884C\u73AF\u5883\u652F\u6301\u5B8C\u6574 UDP-over-WSS \u8F6C\u53D1\uFF0CWireGuard UDP \u6D41\u91CF\u5C06\u76F4\u63A5\u901A\u8FC7 443 WSS TLS 1.3 \u96A7\u9053\u7A7F\u900F\u3002" : "\u5F53\u524D\u5904\u4E8E Cloudflare Workers/Pages \u65E0\u539F\u751F UDP Socket \u73AF\u5883\uFF0C\u914D\u7F6E\u5DF2\u81EA\u52A8\u9644\u5E26\u300C\u5207\u6362\u63A7\u5236\u300D\u9009\u62E9\u7EC4\uFF0C\u652F\u6301\u5728\u539F\u751F WARP \u4E0E TCP 443 VLESS WSS \u591A\u56FD\u843D\u5730\u95F4\u4E00\u952E\u5207\u6362\uFF08\u9632\u6B62\u51FA\u9519\u65AD\u8FDE\uFF09\u3002"}</p>
-        </div>
+          <textarea id="warpClientViewer" rows="16" readonly>\u751F\u6210 WARP \u914D\u7F6E\u540E\u5728\u6B64\u5355\u72EC\u663E\u793A\u6240\u9009\u5BA2\u6237\u7AEF\u7684\u5B8C\u6574 JSON\uFF08\u7EDD\u4E0D\u4E0E\u5176\u4ED6\u8F6F\u4EF6\u914D\u7F6E\u6DF7\u6DC6\uFF09\u3002</textarea>
+          <p id="warpClientHelp" class="help-note"><strong>sing-box (SFA 1.12\u20131.14+)\uFF1A</strong>\u4E0B\u8F7D\u540E\u5728\u5B89\u5353 sing-box \u2192 Profiles \u2192 New \u2192 Local \u2192 Import File \u5BFC\u5165\u5373\u53EF\uFF1B\u5DF2\u4FEE\u590D DNS <code>8.8.8.8</code> \u4E0E\u591A\u56FD\u843D\u5730\u76F4\u8FBE\u8DEF\u7531\u3002</p>
+        </details>
       </div>
 
-      <div class="card" style="margin:16px 0 0;padding:14px;">
-        <div class="card-title">
-          <span>\u{1F558} WireGuard &amp; \u65B0\u7248 sing-box \u5386\u53F2\u8BB0\u5F55\uFF08\u4FDD\u5B58 / \u5220\u9664 / \u8DE8\u8BBE\u5907\u540C\u6B65\uFF09</span>
-          <div class="sub-controls">
-            <span id="warpHistorySyncBadge" style="font-size:12px;color:var(--muted);">\u8BFB\u53D6\u5386\u53F2\u4E2D\u2026</span>
-            <button class="btn-sm" type="button" onclick="saveCurrentWarpToHistory()">\u{1F4BE} \u4FDD\u5B58\u5F53\u524D\u914D\u7F6E</button>
-            <button class="btn-sm btn-primary" type="button" onclick="syncWarpHistoryNow(true)">\u{1F504} \u7ACB\u5373\u4E91\u7AEF\u540C\u6B65</button>
-            <button class="btn-sm" type="button" onclick="clearWarpHistoryAll()">\u{1F9F9} \u6E05\u7A7A\u5386\u53F2</button>
-          </div>
+      <details class="card collapsible-sub" style="margin:0;padding:14px;" open>
+        <summary class="sub-summary">
+          <span>\u{1F558} WireGuard &amp; \u591A\u5BA2\u6237\u7AEF\u5386\u53F2\u8BB0\u5F55\uFF08\u751F\u6210\u65B0\u8282\u70B9\u4E0D\u4E22\u5931\u65E7\u8BB0\u5F55\uFF09</span>
+          <span class="chev-hint"><span class="chev-open">\u6536\u8D77 \u25B4</span><span class="chev-close">\u5C55\u5F00 \u25BE</span></span>
+        </summary>
+        <div class="sub-bar" style="margin-top:0;margin-bottom:10px;">
+          <span id="warpHistorySyncBadge" style="font-size:12px;color:var(--muted);">\u8BFB\u53D6\u5386\u53F2\u4E2D\u2026</span>
+          <button class="btn-sm" type="button" onclick="saveCurrentWarpToHistory()">\u{1F4BE} \u4FDD\u5B58\u5F53\u524D\u914D\u7F6E</button>
+          <button class="btn-sm btn-primary" type="button" onclick="syncWarpHistoryNow(true)">\u{1F504} \u7ACB\u5373\u4E91\u7AEF\u540C\u6B65</button>
+          <button class="btn-sm" type="button" onclick="clearWarpHistoryAll()">\u{1F9F9} \u6E05\u7A7A\u5386\u53F2</button>
         </div>
-        <p class="help-note" style="margin-top:0;margin-bottom:10px;">\u6BCF\u6B21\u6CE8\u518C\u65B0 WARP \u8282\u70B9\u4F1A\u81EA\u52A8\u4FDD\u5B58\u8BE5\u7EC4\u51ED\u8BC1\u3001\u6807\u51C6 <code>.conf</code> \u4E0E\u65B0\u7248 <code>sing-box JSON</code>\uFF1B\u53EF\u968F\u65F6<strong>\u4E00\u952E\u8F7D\u5165\u6062\u590D</strong>\u3001\u5355\u72EC\u4E0B\u8F7D <code>.conf</code>/<code>.json</code> \u6216<strong>\u5220\u9664</strong>\u3002\u7ED1\u5B9A Cloudflare <code>KV</code> / <code>D1 \u6570\u636E\u5E93</code>\uFF08\u6216 Docker <code>/data</code>\uFF09\u540E\u81EA\u52A8\u591A\u8BBE\u5907\u4E91\u7AEF\u540C\u6B65\u3002</p>
+        <p class="help-note" style="margin-top:0;margin-bottom:10px;">\u6BCF\u6B21\u6CE8\u518C\u751F\u6210\u65B0 WARP \u8282\u70B9\u65F6\u4F1A\u81EA\u52A8\u8FFD\u52A0\u4FDD\u5B58\uFF08\u6700\u591A\u4FDD\u7559 30 \u6761\uFF09\uFF0C\u518D\u4E5F\u4E0D\u4F1A\u6E05\u7A7A\u5386\u53F2\u8001\u8282\u70B9\uFF01\u7ED1\u5B9A Cloudflare <code>KV</code> / <code>D1 \u6570\u636E\u5E93</code>\uFF08\u6216 Docker <code>/data</code>\uFF09\u540E\u81EA\u52A8\u8DE8\u8BBE\u5907\u4E91\u7AEF\u53CC\u5411\u540C\u6B65\u3002</p>
         <div id="warpHistoryList" class="node-list">\u6B63\u5728\u52A0\u8F7D\u5386\u53F2\u8BB0\u5F55\u2026</div>
-      </div>
+      </details>
     </div>
   </div>
 
@@ -7011,36 +7872,51 @@ body.theme-light .btn-sm,body.theme-light .card>.theme-toggle{background:#fff;co
   <div id="tab-clients" class="tab-content" style="display:none;">
     <div class="card">
       <div class="card-title">
-        <span>sing-box \u5B8C\u6574\u591A\u534F\u8BAE\u914D\u7F6E (config.json\uFF0C\u542B\u672C\u5730 1080/2080 + \u8FDC\u7A0B DoH \u9632\u6CC4\u9732)</span>
+        <span>\u{1F4F1} \u5B89\u5353 / \u684C\u9762\u5BA2\u6237\u7AEF\u72EC\u7ACB JSON \u9009\u533A\uFF08sing-box / Karing / NekoBox / v2rayNG \u7EDD\u4E0D\u6DF7\u653E\uFF09</span>
+      </div>
+      <div id="nodesClientSelectorBar" class="client-selector-bar">
+        <button class="tab-btn active" type="button" data-client="singbox" onclick="selectNodesClientFormat('singbox', this)">sing-box (1.12+ \u5B8C\u6574\u914D\u7F6E)</button>
+        <button class="tab-btn" type="button" data-client="karing" onclick="selectNodesClientFormat('karing', this)">Karing (TUN + Mixed)</button>
+        <button class="tab-btn" type="button" data-client="nekobox" onclick="selectNodesClientFormat('nekobox', this)">NekoBox (\u5B89\u5353 NB4A)</button>
+        <button class="tab-btn" type="button" data-client="v2rayng" onclick="selectNodesClientFormat('v2rayng', this)">v2rayNG (Xray-core)</button>
+      </div>
+      <div class="card-title" style="margin-bottom:8px;">
+        <span id="nodesClientTitle" style="font-size:13px;">\u5F53\u524D\u663E\u793A\uFF1Asing-box \u5B8C\u6574\u914D\u7F6E (config.json)</span>
         <div class="sub-controls">
-          <button class="btn-sm" onclick="downloadClientConfig()">\u2B07\uFE0F \u4E0B\u8F7D config.json</button>
-          <button class="btn-sm btn-primary" onclick="copyText('singboxClientJson')">\u590D\u5236\u5B8C\u6574\u914D\u7F6E</button>
+          <button class="btn-sm" type="button" onclick="downloadActiveNodesClientJson()">\u2B07\uFE0F \u4E0B\u8F7D <span id="nodesClientFileNameBadge">beijihu-singbox-config.json</span></button>
+          <button class="btn-sm btn-primary" type="button" onclick="copyText('nodesClientViewer')">\u{1F4CB} \u590D\u5236\u5F53\u524D JSON</button>
         </div>
       </div>
-      <textarea id="singboxClientJson" rows="12" readonly>\u70B9\u51FB\u751F\u6210\u540E\u83B7\u53D6\u2026</textarea>
+      <textarea id="nodesClientViewer" rows="16" readonly>\u6B63\u5728\u751F\u6210\u5BA2\u6237\u7AEF\u914D\u7F6E\u2026</textarea>
+      <p id="nodesClientHelp" class="help-note">\u4E0D\u540C\u5B89\u5353\u8F6F\u4EF6\u6838\u5FC3\u683C\u5F0F\u5DEE\u5F02\u6781\u5927\uFF0C\u8BF7\u53EA\u4E0B\u8F7D\u4E0E\u81EA\u5DF1 App \u5339\u914D\u7684 JSON \u6587\u4EF6\u5BFC\u5165\uFF08NekoBox \u7528\u65E7\u7248 DNS \u5B57\u6BB5\uFF0Cv2rayNG \u7528 Xray JSON\uFF0Csing-box / Karing \u7528\u65B0\u7248 Typed DNS\uFF09\u3002</p>
     </div>
-    <div class="card">
-      <div class="card-title">
-        <span>sing-box Outbounds \u8282\u70B9\u5217\u8868 (JSON)</span>
-        <button class="btn-sm" onclick="copyText('singboxJson')">\u590D\u5236 JSON</button>
+
+    <details class="card collapsible-card">
+      <summary class="card-title collapsible-summary">
+        <span>Clash Meta (Mihomo) YAML &amp; sing-box Outbounds \u7247\u6BB5</span>
+        <span class="chev-hint"><span class="chev-open">\u6536\u8D77 \u25B4</span><span class="chev-close">\u5C55\u5F00\u67E5\u770B \u25BE</span></span>
+      </summary>
+      <div class="sub-controls" style="margin-bottom:8px;">
+        <button class="btn-sm" type="button" onclick="copyText('clashYaml')">\u590D\u5236 Clash YAML</button>
+        <button class="btn-sm" type="button" onclick="copyText('singboxJson')">\u590D\u5236 sing-box Outbounds</button>
       </div>
+      <div class="meta-label">Clash Meta (Mihomo) \u914D\u7F6E (YAML)</div>
+      <textarea id="clashYaml" rows="8" readonly style="margin-bottom:12px;">\u70B9\u51FB\u751F\u6210\u540E\u83B7\u53D6\u2026</textarea>
+      <div class="meta-label">sing-box Outbounds \u7247\u6BB5 (JSON)</div>
       <textarea id="singboxJson" rows="8" readonly>\u70B9\u51FB\u751F\u6210\u540E\u83B7\u53D6\u2026</textarea>
-    </div>
-    <div class="card">
-      <div class="card-title">
-        <span>Clash Meta (Mihomo) \u591A\u534F\u8BAE Proxy \u914D\u7F6E (YAML)</span>
-        <button class="btn-sm" onclick="copyText('clashYaml')">\u590D\u5236 YAML</button>
-      </div>
-      <textarea id="clashYaml" rows="8" readonly>\u70B9\u51FB\u751F\u6210\u540E\u83B7\u53D6\u2026</textarea>
-    </div>
-    <div class="card">
-      <div class="card-title">
+    </details>
+
+    <details class="card collapsible-card">
+      <summary class="card-title collapsible-summary">
         <span>\u26A1 \u53EF\u9009\u589E\u5F3A\uFF1A\u81EA\u5EFA\u72EC\u7ACB VPS VLESS + XTLS-Vision \u5BA2\u6237\u7AEF\u6A21\u677F (JSON)</span>
-        <button class="btn-sm" onclick="copyText('xrayVisionJson')">\u590D\u5236\u6A21\u677F</button>
+        <span class="chev-hint"><span class="chev-open">\u6536\u8D77 \u25B4</span><span class="chev-close">\u5C55\u5F00\u67E5\u770B \u25BE</span></span>
+      </summary>
+      <div class="sub-controls" style="margin-bottom:8px;">
+        <button class="btn-sm" type="button" onclick="copyText('xrayVisionJson')">\u590D\u5236\u6A21\u677F</button>
       </div>
       <textarea id="xrayVisionJson" rows="12" readonly>${escapeHtml(buildXrayVisionTemplate({ uuid, domain: effectiveHost }))}</textarea>
-      <p class="help-note">\u8BF4\u660E\uFF1ACloudflare Pages / Workers CDN\uFF08<code>_worker.js</code>\uFF09\u7531 Cloudflare \u8FB9\u7F18\u7EC8\u6B62 TLS 1.3 \u540E\u4EE5 WebSocket \u8F6C\u53D1\uFF0C\u56E0\u6B64\u539F\u751F CDN \u8282\u70B9\u9ED8\u8BA4\u4F7F\u7528 <strong>VLESS / Trojan / Shadowsocks + WS + TLS 1.3</strong>\uFF1B\u82E5\u4F60\u53E6\u6709\u72EC\u7ACB\u6D77\u5916 VPS\uFF08\u76F4\u8FDE\u4E0D\u5957 Cloudflare CDN\uFF09\uFF0C\u53EF\u4F7F\u7528\u4E0A\u65B9 <code>flow: xtls-rprx-vision</code> \u6D88\u9664 TLS-in-TLS \u5D4C\u5957\u7279\u5F81\u3002</p>
-    </div>
+      <p class="help-note">Cloudflare Pages / Workers CDN\uFF08<code>_worker.js</code>\uFF09\u4F7F\u7528 <strong>VLESS / Shadowsocks + WS + TLS 1.3</strong>\uFF1B\u72EC\u7ACB\u6D77\u5916 VPS\uFF08\u76F4\u8FDE\u4E0D\u5957 Cloudflare CDN\uFF09\u53EF\u4F7F\u7528\u4E0A\u65B9 <code>xtls-rprx-vision</code>\u3002</p>
+    </details>
   </div>
 
   <!-- TAB 4: SHADOWSOCKS NODES -->
@@ -7049,19 +7925,19 @@ body.theme-light .btn-sm,body.theme-light .card>.theme-toggle{background:#fff;co
       <div class="card-title">
         <span>\u{1F510} Shadowsocks (AEAD aes-128-gcm + v2ray-plugin WS + TLS 1.3) \u8282\u70B9</span>
         <div class="sub-controls">
-          <button class="btn-sm" onclick="copySsSub()">\u590D\u5236 Shadowsocks \u8BA2\u9605</button>
-          <button class="btn-sm btn-primary" onclick="copyAllSs()">\u{1F4CB} \u590D\u5236\u5168\u90E8 ss:// \u8282\u70B9</button>
+          <button class="btn-sm" type="button" onclick="copySsSub()">\u590D\u5236 Shadowsocks \u8BA2\u9605</button>
+          <button class="btn-sm btn-primary" type="button" onclick="copyAllSs()">\u{1F4CB} \u590D\u5236\u5168\u90E8 ss:// \u8282\u70B9</button>
         </div>
       </div>
-      <p class="help-note proxy-explainer">\u5DF2\u7531\u65E7\u7248 SOCKS \u5168\u9762\u5347\u7EA7\u4E3A\u8FB9\u7F18\u76F4\u8FDE <strong>Shadowsocks (AEAD <code>aes-128-gcm</code> + <code>v2ray-plugin</code> WebSocket + TLS 1.3)</strong>\uFF01\u65E0\u9700\u672C\u5730\u8FD0\u884C\u6865\u63A5\u8FDB\u7A0B\uFF0C\u76F4\u63A5\u590D\u5236\u4E0B\u65B9 <code>ss://</code> \u94FE\u63A5\u6216\u8BA2\u9605\u5BFC\u5165 <strong>Clash Meta (Mihomo)\u3001Shadowrocket\u3001v2rayN\u3001NekoBox\u3001sing-box</strong> \u5373\u53EF\u76F4\u8FDE\u4F7F\u7528\uFF0C\u540C\u6837\u4EAB\u53D7 10 \u4E2A\u4F18\u9009 IP\u300110 \u4E2A\u5185\u7F6E PROXYIP \u7A7F\u900F\u4E0E\u5206\u56FD\u5BB6\u843D\u5730\u51FA\u7AD9\u3002</p>
+      <p class="help-note proxy-explainer">\u76F4\u63A5\u590D\u5236\u4E0B\u65B9 <code>ss://</code> \u94FE\u63A5\u6216\u8BA2\u9605\u5BFC\u5165 <strong>Clash Meta (Mihomo)\u3001Karing\u3001Shadowrocket\u3001v2rayN\u3001NekoBox\u3001sing-box</strong> \u5373\u53EF\u76F4\u8FDE\u4F7F\u7528\uFF0C\u652F\u6301\u4F18\u9009 IP\u3001\u968F\u673A\u4F18\u9009\u3001PROXYIP \u7A7F\u900F\u4E0E 12 \u56FD\u72EC\u7ACB\u843D\u5730\u3002</p>
       <div class="meta-grid local-proxy-grid">
         <div class="meta-item"><div class="meta-label">\u52A0\u5BC6\u534F\u8BAE (Cipher)</div><div class="meta-value">aes-128-gcm (AEAD)</div></div>
         <div class="meta-item"><div class="meta-label">\u4F20\u8F93\u63D2\u4EF6 (SIP003 Plugin)</div><div class="meta-value">v2ray-plugin (WebSocket + TLS 1.3)</div></div>
         <div class="meta-item"><div class="meta-label">\u8FDE\u63A5\u5BC6\u7801 (SS_PASSWORD)</div><div class="meta-value">${escapeHtml(ssPassword || uuid)}</div></div>
       </div>
       <div class="sub-bar" style="margin-bottom:14px;">
-        <input type="text" id="ssSubUrl" readonly value="${subPrefix}/sub/${uuid}?type=ss&count=12" style="flex:1;min-width:220px;padding:8px 10px;border-radius:8px;border:1px solid var(--border);background:#0f172a;color:var(--text);font:12px ui-monospace,monospace;">
-        <button class="btn-sm" onclick="testAllSs()">\u26A1 \u672C\u673A\u5B9E\u6D4B\u5168\u90E8 SS</button>
+        <input type="text" id="ssSubUrl" readonly value="${subPrefix}/sub/${uuid}?type=ss&count=12" style="flex:1;min-width:180px;padding:8px 10px;border-radius:8px;border:1px solid var(--border);background:#0f172a;color:var(--text);font:12px ui-monospace,monospace;">
+        <button class="btn-sm" type="button" onclick="testAllSs()">\u26A1 \u672C\u673A\u5B9E\u6D4B\u5168\u90E8 SS</button>
       </div>
       <div id="ssNodeList" class="node-list" style="margin-bottom:16px;">\u6B63\u5728\u751F\u6210 Shadowsocks \u8282\u70B9\u2026</div>
     </div>
@@ -7070,8 +7946,8 @@ body.theme-light .btn-sm,body.theme-light .card>.theme-toggle{background:#fff;co
       <div class="card-title">
         <span>Shadowsocks \u5BA2\u6237\u7AEF\u5BFC\u5165\u914D\u7F6E (Clash Meta YAML / sing-box Outbounds JSON)</span>
         <div class="sub-controls">
-          <button class="btn-sm" onclick="copyText('ssClashYaml')">\u590D\u5236 Clash YAML</button>
-          <button class="btn-sm" onclick="copyText('ssSingboxJson')">\u590D\u5236 sing-box JSON</button>
+          <button class="btn-sm" type="button" onclick="copyText('ssClashYaml')">\u590D\u5236 Clash YAML</button>
+          <button class="btn-sm" type="button" onclick="copyText('ssSingboxJson')">\u590D\u5236 sing-box JSON</button>
         </div>
       </div>
       <textarea id="ssClashYaml" rows="10" readonly style="margin-bottom:12px;">\u6B63\u5728\u751F\u6210 Clash Shadowsocks \u914D\u7F6E\u2026</textarea>
@@ -7092,31 +7968,13 @@ body.theme-light .btn-sm,body.theme-light .card>.theme-toggle{background:#fff;co
         <div class="meta-item"><div class="meta-label">\u4E25\u683C\u9501\u533A\u9632\u6CC4\u9732 (STRICT_REGION)</div><div class="meta-value">${antiDetection.strictRegion ? "\u2705 \u5DF2\u5F00\u542F\uFF08\u7981\u6B62\u8DE8\u533A\u56DE\u9000\uFF09" : "\u81EA\u52A8\u6545\u969C\u8F6C\u79FB\uFF08\u672A\u901A\u65F6\u56DE\u9000\u515C\u5E95\uFF09"}</div></div>
       </div>
       <div style="font-size:13px;line-height:1.85;color:var(--text);">
-        <p><strong>\u{1F680} \u591A\u5E73\u53F0\u90E8\u7F72\u652F\u6301\u4E00\u89C8\uFF1A</strong><br>
-        \u2022 <strong>Cloudflare Workers</strong>\uFF08<code>wrangler.toml</code> + <code>npm run deploy</code>\uFF09\uFF1A\u539F\u751F\u652F\u6301 VLESS / Trojan / Shadowsocks \u4E09\u534F\u8BAE WS+TLS\u3001KV/D1 \u6301\u4E45\u5316\u4E0E <code>PROXYIP</code> \u7A7F\u900F\u3002<br>
-        \u2022 <strong>Cloudflare Pages</strong>\uFF08\u6784\u5EFA <code>npm run build</code> \u2192 \u8F93\u51FA\u76EE\u5F55 <code>public</code>\uFF0C\u542B <code>public/_worker.js</code> \u4E0E <code>public/_routes.json</code>\uFF09\uFF1A\u5DF2\u4FEE\u590D <code>Sec-WebSocket-Protocol</code> \u5927\u5934\u56DE\u663E\u4E0E static \u8DEF\u7531\u62E6\u622A\u95EE\u9898\uFF0C\u4E0E Workers \u4EAB\u6709\u5B8C\u5168\u4E00\u81F4\u7684 VLESS / Trojan / Shadowsocks \u4E09\u534F\u8BAE\u771F\u8FDE\u63A5\u80FD\u529B\u3002</p>
-        <p style="margin-top:8px;">\u2022 <strong>Docker / Docker Compose (+ Caddy \u81EA\u52A8 HTTPS)</strong>\uFF1A\u91C7\u7528\u8F7B\u91CF\u7EA7\u539F\u751F <code>node server.mjs</code>\uFF08<code>Dockerfile</code>\u3001<code>docker-compose.yml</code>\u3001<code>docker-compose.caddy.yml</code>\uFF09\uFF0C\u5B8C\u6574\u652F\u6301\u4E09\u534F\u8BAE WebSocket\uFF0C\u6302\u8F7D <code>/data</code> \u5377\u6301\u4E45\u5316\u914D\u7F6E\uFF1B\u82E5\u4E0D\u7528 CF CDN \u76F4\u8FDE VPS\uFF0C\u53EF\u5C06 <code>PREFERRED_IPS=direct</code>\u3002<br>
-        \u2022 <strong>Vercel</strong>\uFF08<code>vercel.json</code> + <code>api/index.js</code>\uFF09\uFF1A\u53EF\u4E00\u952E\u90E8\u7F72\u63A7\u5236\u9762\u677F\u3001<code>/sub/&lt;UUID&gt;</code> \u8BA2\u9605\u4E2D\u5FC3\u3001WARP \u6CE8\u518C\u4E0E\u771F\u8FDE\u63A5/\u51FA\u53E3 IP \u68C0\u6D4B\u63A5\u53E3\uFF1B\u56E0 Vercel \u65E0\u670D\u52A1\u5668\u51FD\u6570\u5E73\u53F0\u4E0D\u5F00\u653E\u5165\u7AD9\u957F\u671F WebSocket \u5347\u7EA7\uFF0C\u5EFA\u8BAE\u5728\u9762\u677F <code>DOMAIN</code> \u586B\u5199\u4F60\u7ED1\u5B9A\u7684 Cloudflare Workers/Pages \u6216 Docker \u57DF\u540D\u5171\u540C\u4F7F\u7528\u3002<br>
-        \u2022 <strong>Render / Railway / Fly.io / Zeabur / Node VPS</strong>\uFF1A\u5DF2\u5185\u7F6E <code>render.yaml</code>\u3001<code>railway.json</code>\u3001<code>fly.toml</code>\uFF0C\u5747\u76F4\u63A5\u8FD0\u884C <code>node server.mjs</code>\uFF08\u7AEF\u53E3\u9ED8\u8BA4 <code>8787</code>\uFF09\u3002</p>
-        <p style="margin-top:8px;"><strong>\u{1F510} \u4E09\u534F\u8BAE\u771F\u8FDE\u63A5\u4E0E\u6297\u5C01\u9501\u5185\u6838\uFF1A</strong>\u540C\u7AEF\u53E3\u81EA\u52A8\u8BC6\u522B <strong>VLESS</strong>\uFF080-RTT Early Data\uFF09\u3001<strong>Trojan</strong>\uFF08SHA-224\uFF09\u4E0E <strong>Shadowsocks</strong>\uFF08AEAD <code>aes-128-gcm</code> + <code>v2ray-plugin</code> \u5206\u7247\u4FDD\u62A4\uFF09\uFF0C\u5185\u7F6E <code>PROXYIP</code> DoH \u591A IP \u6C60\u5C55\u5F00\u4E0E Cloudflare IPv4 \u76F4\u8FDE\u5FEB\u901F\u5207\u7EBF\uFF1BWARP \u9009\u533A\u652F\u6301 <strong>HTTPS/TLS 1.3 + WebSocket 443</strong> \u5C01\u88C5\u4E0E\u4E00\u952E\u5207\u6362 12 \u56FD\u843D\u5730 IP\u3002</p>
-        <p style="margin-top:8px;"><strong>\u5FC5\u914D\u4E0E KV/\u6570\u636E\u5E93\u6307\u793A\u706F\u8BF4\u660E\uFF1A</strong>\u90E8\u7F72\u65F6<strong>\u5FC5\u987B\u914D\u7F6E</strong> <code>UUID</code> \u4E0E <code>PASSWORD</code>\uFF08Secret\uFF09\uFF1B\u9876\u90E8\u72B6\u6001\u6307\u793A\u706F\u4F1A\u5B9E\u65F6\u63A2\u6D4B <code>KV</code> \u4E0E <code>D1 \u6570\u636E\u5E93</code> \u662F\u5426\u771F\u6B63\u8FDE\u901A\uFF08\u7EFF\u8272\u4EE3\u8868\u53EF\u7528\uFF0C\u7070\u8272\u8868\u793A\u672A\u7ED1\u5B9A\u53EF\u514D\u5E93\u8FD0\u884C\uFF0C\u7ED1\u5B9A\u540E\u53EF\u6C38\u4E45\u4FDD\u5B58\u6539\u5BC6\u3001\u4F18\u9009\u914D\u7F6E\u4E0E\u56FD\u5BB6\u843D\u5730 IP\uFF09\u3002</p>
-      </div>
-    </div>
-
-    <div class="card">
-      <div class="card-title">\u{1F6E1}\uFE0F WireGuard / WARP \u8BE6\u7EC6\u4F7F\u7528\u8BF4\u660E\uFF08\u5B98\u65B9\u7AEF + \u5B89\u5353\u624B\u673A sing-box \u6587\u4EF6\u5BFC\u5165\uFF09</div>
-      <div style="font-size:13px;line-height:1.85;color:var(--text);">
-        <p><strong>1. \u5B98\u65B9 WireGuard \u5BA2\u6237\u7AEF\u5BFC\u5165\uFF08<code>.conf</code> / <code>.zip</code> / \u626B\u7801\uFF09\uFF1A</strong><br>
-        \u2022 \u8FDB\u5165 <strong>\u300C\u{1F6E1}\uFE0F WireGuard / WARP \u96A7\u9053\u300D</strong> \u9875\u7B7E \u2192 \u70B9\u51FB <strong>\u300C\u26A1 \u6CE8\u518C / \u751F\u6210 WARP \u8282\u70B9\u300D</strong>\u3002<br>
-        \u2022 \u70B9\u51FB <strong>\u300C\u2B07\uFE0F \u4E0B\u8F7D .conf \u6587\u4EF6\u300D</strong> \u6216 <strong>\u300C\u{1F4E6} \u4E0B\u8F7D .zip \u538B\u7F29\u5305\u300D</strong>\uFF08\u538B\u7F29\u5305\u5185\u56FA\u5B9A\u4F7F\u7528\u7B26\u5408 Android \u5185\u6838 15 \u5B57\u7B26\u4E0A\u9650\u7684 <code>bjh-warp.conf</code> \u547D\u540D\uFF09\uFF0C\u5728\u5B89\u5353\u5B98\u65B9 WireGuard App \u4E2D\u70B9\u51FB\u53F3\u4E0B\u89D2 <strong>\u300C+ \u2192 \u4ECE\u6587\u4EF6\u6216\u538B\u7F29\u5305\u5BFC\u5165\u300D</strong> \u5373\u53EF\uFF1B\u7535\u8111\u7AEF\u4E5F\u53EF\u76F4\u63A5\u5BFC\u5165\u6216\u5FAE\u4FE1/\u76F8\u673A\u626B\u7801\u3002<br>
-        \u2022 <em>\u9002\u7528\u63D0\u9192\uFF1A</em>\u5B98\u65B9 WireGuard \u5BA2\u6237\u7AEF\u53EA\u8D70\u539F\u751F UDP 2408 \u7AEF\u53E3\uFF0C\u4E0D\u8BC6\u522B WARP <code>reserved</code> \u5B57\u8282\u53CA WebSocket TLS \u4F2A\u88C5\uFF0C\u5728\u90E8\u5206\u8FD0\u8425\u5546\u665A\u9AD8\u5CF0\u6216\u9AD8\u5BA1\u67E5\u7F51\u7EDC\u4E0B\u53EF\u80FD\u88AB UDP \u9650\u901F/\u5C4F\u853D\u3002</p>
-        <p style="margin-top:10px;"><strong>2. \u5B89\u5353\u624B\u673A sing-box for Android (SFA) \u6587\u4EF6\u5BFC\u5165\uFF08\u5F3A\u70C8\u63A8\u8350\uFF09\uFF1A</strong><br>
-        \u2022 \u5728 WireGuard \u6587\u672C\u6846\u4E0B\u65B9\u70B9\u51FB\u6CE8\u518C\u540E\uFF0C\u53EF\u9009\u5148\u5207\u6362\u4E0A\u65B9 <strong>\u300C\u{1F30D} WARP \u8282\u70B9\u843D\u5730\u56FD\u5BB6/\u5730\u533A\u9009\u62E9\u300D</strong> \u6216\u914D\u7F6E <strong>\u300C\u{1F6AB} \u907F\u5F00\u6307\u5B9A\u56FD\u5BB6\u843D\u5730 IP\u300D</strong>\uFF0C\u518D\u70B9\u51FB <strong>\u300C\u2B07\uFE0F \u4E0B\u8F7D sing-box \u914D\u7F6E (.json)\u300D</strong>\u3002<br>
-        \u2022 \u6253\u5F00\u5B89\u5353\u7AEF <strong>sing-box (SFA 1.12 / 1.13 / 1.14+)</strong> \u2192 \u5E95\u90E8\u5207\u5230 <strong>Profiles</strong> \u2192 \u70B9\u51FB <strong>New \u2192 Type: Local \u2192 Import File</strong> \u9009\u62E9\u4E0B\u8F7D\u7684 <code>beijihu-warp-singbox*.json</code>\u3002<br>
-        \u2022 \u8BE5\u6587\u4EF6\u4E25\u683C\u6309\u65B0\u7248 <code>sing-box 1.12\u20131.14+</code> \u67B6\u6784\u751F\u6210\uFF1A\u91C7\u7528 Typed DNS\uFF08<code>type: https</code> + <code>type: local</code>\uFF09\u3001<code>route.default_domain_resolver</code>\u3001<code>hijack-dns</code>\u3001WireGuard <code>domain_resolver</code>\u3001\u65E0\u51B2\u7A81 Android TUN\uFF08\u7701\u7565 <code>interface_name</code>\u3001<code>stack: mixed</code>\uFF09\u4EE5\u53CA WARP <code>reserved</code> \u5B57\u8282\uFF1B\u5B8C\u5168\u79FB\u9664\u4E86\u5DF2\u5E9F\u5F03/\u5220\u9664\u7684\u65E7\u7248 <code>address</code>\u3001<code>outbound: ["any"]</code> \u4E0E <code>dns-out</code>\u3002</p>
-        <p style="margin-top:10px;"><strong>3. \u5386\u53F2\u8BB0\u5F55\u540C\u6B65\u3001\u907F\u5F00\u56FD\u5BB6\u4E0E\u591A CDN \u751F\u6210\u8BF4\u660E\uFF1A</strong><br>
-        \u2022 <strong>\u5386\u53F2\u8BB0\u5F55\u4E0E\u907F\u5F00\u56FD\u5BB6\u662F\u5426\u9700\u8981 KV / \u6570\u636E\u5E93\uFF1F</strong>\u672A\u7ED1\u5B9A KV/D1 \u65F6\u53EF\u4FDD\u5B58\u5728\u5F53\u524D\u6D4F\u89C8\u5668\u672C\u5730\u4E0E\u8FD0\u884C\u671F\u5185\u5B58\uFF1B<strong>\u82E5\u9700\u8DE8\u8BBE\u5907\u4E91\u7AEF\u540C\u6B65 WireGuard/sing-box \u5386\u53F2\u8BB0\u5F55\u3001\u5220\u9664\u8BB0\u5F55\u540C\u6B65\u6216\u6C38\u4E45\u4FDD\u5B58\u907F\u5F00\u56FD\u5BB6\u89C4\u5219</strong>\uFF0C\u5EFA\u8BAE\u7ED1\u5B9A Cloudflare <code>KV</code> \u6216 <code>D1 \u6570\u636E\u5E93 (DB)</code>\uFF08Docker \u6302\u8F7D <code>/data</code> \u5373\u53EF\uFF09\u3002<br>
-        \u2022 <strong>\u591A CDN \u771F\u8FDE\u63A5\u8282\u70B9\uFF08Cloudflare / \u817E\u8BAF\u4E91 CDN\xB7EdgeOne / \u963F\u91CC\u4E91 CDN\xB7ESA\uFF09\uFF1A</strong>\u5728\u300C\u{1F1E8}\u{1F1F3} \u5927\u9646\u4F18\u9009\u4E0E PROXYIP\u300D\u586B\u5165\u817E\u8BAF\u4E91\u6216\u963F\u91CC\u4E91\u52A0\u901F\u57DF\u540D\uFF08\u63A8\u8350\u628A\u6E90\u7AD9\u8BBE\u4E3A\u4F60\u7684 Worker/Docker \u57DF\u540D\u5E76\u5F00\u542F WebSocket + HTTPS + \u4FDD\u7559\u56DE\u6E90 Host\uFF09\uFF0C\u7CFB\u7EDF\u4F1A\u81EA\u52A8\u4E3A\u817E\u8BAF\u4E91/\u963F\u91CC\u4E91\u8282\u70B9\u53BB\u6389\u6613\u89E6\u53D1\u56FD\u5185 WAF \u62E6\u622A\u7684 <code>?ed=2560</code>\uFF0C\u751F\u6210 VLESS / Trojan / Shadowsocks \u4E09\u534F\u8BAE\u771F\u8FDE\u63A5\u8282\u70B9\u3002</p>
+        <p><strong>\u{1F680} \u591A\u5E73\u53F0\u90E8\u7F72\u652F\u6301\u4E0E\u5927\u9646\u771F\u8FDE\u63A5\u4FEE\u590D\u8981\u70B9\uFF1A</strong><br>
+        \u2022 <strong>Cloudflare Workers / Pages</strong>\uFF1A\u652F\u6301 <strong>VLESS</strong> \u4E0E <strong>Shadowsocks</strong>\uFF08\u5DF2\u53BB\u6389 Trojan \u751F\u6210\uFF09\uFF0C\u652F\u6301\u81EA\u5B9A\u4E49 <code>WS_PATH</code>\uFF08\u5982 <code>/vless</code>\uFF09\u3001<strong>ECH \u5F00\u5173</strong>\u3001<strong>\u4E00\u952E\u300C\u968F\u673A\u4F18\u9009\u300D\uFF08\u7535\u4FE1/\u8054\u901A/\u79FB\u52A8\u6309\u9700\u5206\u914D\uFF09</strong>\u300110 \u4E2A\u5185\u7F6E <code>PROXYIP</code> \u7A7F\u900F\u4E0E 12 \u56FD\u843D\u5730\u51FA\u7AD9\u3002<br>
+        \u2022 <strong>Docker / Docker Compose (+ Caddy) / Railway / Render / Fly.io</strong>\uFF1A\u539F\u751F <code>node server.mjs</code>\uFF0C\u6302\u8F7D <code>/data</code> \u5377\u5373\u53EF\u6C38\u4E45\u4FDD\u5B58\u8BBE\u7F6E\u4E0E WARP \u5386\u53F2\u3002<br>
+        \u2022 <strong>Vercel</strong>\uFF1A\u6258\u7BA1\u63A7\u5236\u53F0\u4E0E <code>/sub/&lt;UUID&gt;</code> \u8BA2\u9605\u4E2D\u5FC3\uFF08\u9700\u914D\u5408 Workers/Docker \u96A7\u9053\u57DF\u540D\uFF09\u3002</p>
+        <p style="margin-top:8px;"><strong>\u{1F4F1} \u5B89\u5353\u7AEF JSON \u5BFC\u5165\u4E0E KV/\u6570\u636E\u5E93\u5FC5\u9009\u8BF4\u660E\uFF1A</strong><br>
+        \u2022 <strong>Karing / NekoBox / v2rayNG / sing-box</strong> \u7684 JSON \u6587\u4EF6\u683C\u5F0F\u4E92\u4E0D\u76F8\u540C\uFF0C\u672C\u9762\u677F\u5DF2\u4E25\u683C\u5206\u533A\u5206\u6587\u4EF6\u8F93\u51FA\uFF0C\u8BF7\u52FF\u6DF7\u7528\u3002<br>
+        \u2022 <strong>KV / D1 \u6570\u636E\u5E93\u8BF4\u660E\uFF1A</strong>\u901A\u8FC7\u73AF\u5883\u53D8\u91CF\u914D\u7F6E\u65F6<strong>\u65E0\u9700 KV/\u6570\u636E\u5E93</strong>\uFF1B\u82E5\u8981\u5728\u7F51\u9875\u7AEF<strong>\u5728\u7EBF\u4FDD\u5B58\u843D\u5730\u56FD\u5BB6 IP\u3001WARP \u907F\u5F00\u56FD\u5BB6\u3001ECH/\u968F\u673A\u4F18\u9009\u8BBE\u7F6E\uFF0C\u6216\u8DE8\u8BBE\u5907\u540C\u6B65 WireGuard \u5386\u53F2\u8BB0\u5F55</strong>\uFF0C\u8BF7\u7ED1\u5B9A Cloudflare <code>KV</code> \u6216 <code>D1 \u6570\u636E\u5E93 (DB)</code>\u3002</p>
       </div>
     </div>
 
@@ -7127,44 +7985,24 @@ body.theme-light .btn-sm,body.theme-light .card>.theme-toggle{background:#fff;co
           <thead>
             <tr style="border-bottom:1px solid var(--border);text-align:left;color:var(--muted);">
               <th style="padding:8px 10px;">\u5BF9\u6BD4\u7EF4\u5EA6</th>
-              <th style="padding:8px 10px;">WireGuard (\u539F\u751F UDP / WARP)</th>
-              <th style="padding:8px 10px;">VLESS + WS + TLS 1.3 (\u542B Trojan / SS)</th>
+              <th style="padding:8px 10px;">WireGuard (\u539F\u751F <code>.conf</code>/<code>.zip</code> / WARP)</th>
+              <th style="padding:8px 10px;">VLESS / Shadowsocks + WS + TLS 1.3 + ECH</th>
             </tr>
           </thead>
           <tbody>
             <tr style="border-bottom:1px solid var(--border);">
-              <td style="padding:8px 10px;font-weight:600;">\u4F20\u8F93\u4E0E\u52A0\u5BC6\u5F00\u9500</td>
-              <td style="padding:8px 10px;">UDP + ChaCha20-Poly1305\uFF0C\u5185\u6838\u7EA7\u96F6\u62F7\u8D1D\u3001\u534F\u8BAE\u5934\u6781\u7B80</td>
-              <td style="padding:8px 10px;">TCP 443 + TLS 1.3 + WebSocket \u5E27\u5C01\u88C5\uFF0C\u6D4F\u89C8\u5668\u6807\u51C6\u7279\u5F81</td>
-            </tr>
-            <tr style="border-bottom:1px solid var(--border);">
-              <td style="padding:8px 10px;font-weight:600;">\u5CF0\u503C\u541E\u5410\u91CF\u4E0E CPU</td>
-              <td style="padding:8px 10px;">\u6781\u9AD8\uFF08\u5343\u5146\u7EA7\u63A5\u8FD1\u7EBF\u901F\uFF0C\u624B\u673A\u4E0E\u8DEF\u7531\u5668 CPU \u5360\u7528\u6781\u4F4E\uFF09</td>
-              <td style="padding:8px 10px;">\u9AD8\uFF084K/8K \u89C6\u9891\u4E0E\u65E5\u5E38\u8DD1\u6EE1\u5E26\u5BBD\u8F7B\u677E\uFF0CTLS \u52A0\u89E3\u5BC6\u5F00\u9500\u7565\u9AD8\uFF09</td>
-            </tr>
-            <tr style="border-bottom:1px solid var(--border);">
-              <td style="padding:8px 10px;font-weight:600;">\u63E1\u624B\u5EF6\u8FDF\u4E0E\u6F2B\u6E38</td>
-              <td style="padding:8px 10px;">\u6781\u5FEB\uFF080-RTT/1-RTT\uFF09\uFF0CWi-Fi \u4E0E 4G/5G \u5207\u6362\u65E0\u611F\u6F2B\u6E38</td>
-              <td style="padding:8px 10px;">\u914D\u5408 <code>?ed=2560</code> \u652F\u6301 0-RTT \u9996\u5305\uFF0C\u5207\u7F51\u9700\u91CD\u5EFA TLS \u8FDE\u63A5</td>
-            </tr>
-            <tr style="border-bottom:1px solid var(--border);">
-              <td style="padding:8px 10px;font-weight:600;">\u624B\u673A\u7EED\u822A\u4E0E\u8017\u7535</td>
-              <td style="padding:8px 10px;">\u65E0\u6570\u636E\u65F6\u51E0\u4E4E\u9759\u9ED8\uFF08\u4EC5\u53EF\u9009 Keepalive\uFF09\uFF0C\u7EED\u822A\u6700\u4F73</td>
-              <td style="padding:8px 10px;">\u9700\u4FDD\u6301 WebSocket \u957F\u8FDE\u63A5\u4E0E\u5FC3\u8DF3\uFF0C\u4E2D\u91CD\u5EA6\u573A\u666F\u7EED\u822A\u7565\u900A</td>
-            </tr>
-            <tr style="border-bottom:1px solid var(--border);">
-              <td style="padding:8px 10px;font-weight:600;">\u5927\u9646\u6297\u5C01\u9501\u4E0E\u7A7F\u5899</td>
-              <td style="padding:8px 10px;">\u539F\u751F UDP \u7279\u5F81\u663E\u8457\uFF0C\u6613\u906D\u8FD0\u8425\u5546 UDP QoS \u6216\u9632\u706B\u5899\u963B\u65AD</td>
-              <td style="padding:8px 10px;"><strong>\u6781\u5F3A</strong>\uFF1A\u7ECF Cloudflare CDN + 10 \u4F18\u9009 IP\uFF0C\u4F2A\u88C5\u4E3A\u666E\u901A HTTPS \u6D41\u91CF</td>
+              <td style="padding:8px 10px;font-weight:600;">\u4F20\u8F93\u4E0E\u6297\u963B\u65AD</td>
+              <td style="padding:8px 10px;">\u539F\u751F UDP 2408 \u6781\u6613\u88AB\u9650\u901F\u963B\u65AD\uFF0C\u5927\u9646\u63A8\u8350\u5BFC\u51FA <strong>sing-box / Karing / NekoBox / v2rayNG JSON</strong> \u8D70 TCP 443 WSS</td>
+              <td style="padding:8px 10px;"><strong>\u6781\u5F3A</strong>\uFF1ACloudflare / \u817E\u8BAF\u4E91 / \u963F\u91CC\u4E91 CDN HTTPS \u4F2A\u88C5 + ECH \u9690\u85CF SNI + \u968F\u673A\u4F18\u9009</td>
             </tr>
             <tr style="border-bottom:1px solid var(--border);">
               <td style="padding:8px 10px;font-weight:600;">\u591A\u56FD\u7EAF\u51C0\u843D\u5730 IP</td>
-              <td style="padding:8px 10px;">\u4EC5\u7531 Cloudflare \u5C31\u8FD1\u8C03\u5EA6\uFF08\u9700\u914D\u5408\u672C\u9762\u677F sing-box \u5207\u6362\u7EC4\u501F\u9053 WSS\uFF09</td>
+              <td style="padding:8px 10px;">\u9700\u9009\u4E2D\u300C\u{1F30D} WARP \u8282\u70B9\u843D\u5730\u56FD\u5BB6/\u5730\u533A\u9009\u62E9\u300D\u540E\u5BFC\u51FA\u5BF9\u5E94 JSON \u76F4\u8FDE\u8BE5\u56FD VLESS WSS \u51FA\u53E3</td>
               <td style="padding:8px 10px;"><strong>\u539F\u751F\u652F\u6301 12 \u56FD</strong>\u72EC\u7ACB\u4F4F\u5B85 SOCKS5/HTTP/PROXYIP \u7CBE\u786E\u51FA\u7AD9</td>
             </tr>
             <tr>
               <td style="padding:8px 10px;font-weight:600;">\u9009\u578B\u5EFA\u8BAE</td>
-              <td style="padding:8px 10px;">\u6D77\u5916\u529E\u516C/\u76F4\u8FDE\u4F4E\u5EF6\u8FDF/\u7701\u7535\u7EED\u822A\uFF1B\u5927\u9646\u8BF7\u4E0B\u8F7D <strong>sing-box JSON</strong> \u5957 WSS 443 \u96A7\u9053</td>
+              <td style="padding:8px 10px;">\u6D77\u5916\u4F4E\u5EF6\u8FDF/\u7701\u7535\u7EED\u822A\uFF1B\u5927\u9646\u8BF7\u914D\u5408\u9762\u677F JSON \u5BA2\u6237\u7AEF\u5BFC\u5165</td>
               <td style="padding:8px 10px;"><strong>\u4E2D\u56FD\u5927\u9646\u4E3B\u529B\u7A7F\u5899\u3001ChatGPT/TikTok \u89E3\u9501\u3001\u56FA\u5B9A\u56FD\u5BB6 IP \u9996\u9009</strong></td>
             </tr>
           </tbody>
@@ -7185,34 +8023,49 @@ body.theme-light .btn-sm,body.theme-light .card>.theme-toggle{background:#fff;co
       <div style="max-width:400px;">
         <div class="meta-label">\u5728\u7EBF\u4FEE\u6539\u9762\u677F\u5BC6\u7801</div>
         <input type="password" id="newPass" placeholder="\u8F93\u5165\u65B0\u5BC6\u7801" style="width:100%;padding:10px;border-radius:8px;border:1px solid var(--border);background:#0f172a;color:var(--text);margin-bottom:10px;">
-        <button class="btn-sm btn-primary" onclick="updatePassword()">\u4FDD\u5B58\u5BC6\u7801</button>
+        <button class="btn-sm btn-primary" type="button" onclick="updatePassword()">\u4FDD\u5B58\u5BC6\u7801</button>
         <div id="passMsg" style="font-size:12px;margin-top:8px;"></div>
       </div>
     </div>
   </div>
 
   <footer>
-    &copy; \u5317\u6781\u72D0 \xB7 \u5317\u6781\u6B22\u8FCE\u4F60 \xB7 VLESS / Trojan + WebSocket + TLS
+    &copy; \u5317\u6781\u72D0 \xB7 \u5317\u6781\u6B22\u8FCE\u4F60 \xB7 VLESS / Shadowsocks / WireGuard + WebSocket + TLS 1.3
   </footer>
 </div>
 
 <script>
 const TEST_UUID=${JSON.stringify(uuid)};
-const TROJAN_HASH=${JSON.stringify(sha224Hex(trojanPassword || uuid))};
-const SS_KEY_HEX=${JSON.stringify(bytesToHex(evpBytesToKey(ssPassword || trojanPassword || uuid, 16)))};
+const SS_KEY_HEX=${JSON.stringify(bytesToHex(evpBytesToKey(ssPassword || uuid, 16)))};
 const BUILTIN_PROXYIPS=${JSON.stringify(BUILTIN_PROXYIPS)};
 const DEFAULT_PREFERRED_TEXT=${JSON.stringify(defaultPreferredText)};
 const RAW_WS_PATH=${JSON.stringify(wsPath || "/?ed=2560")};
 const TEST_WS_PATH=RAW_WS_PATH.startsWith('/')?RAW_WS_PATH:('/'+RAW_WS_PATH);
 const SUB_PREFIX=${JSON.stringify(subPrefix)};
 const WARP_REGIONS=${JSON.stringify(POPULAR_REGIONS)};
-const WARP_UDP_RELAY_SUPPORTED=${JSON.stringify(Boolean(udpRelaySupported))};
 const WARP_AVOID_PRESETS=['CN','HK','MO','TW','RU','US','JP','SG','KR','DE','GB'];
 const WARP_HISTORY_STORAGE_KEY='bjh-warp-history-v1';
+
 let selectedWarpRegion=${JSON.stringify(runtimeSettings.warpRegion || "")};
 let avoidWarpRegions=${JSON.stringify(runtimeSettings.warpAvoidRegions || [])};
 let lastWarpProfile = null;
-let lastWarpFiles = { conf: 'bjh-warp.conf', zip: 'bjh-warp.zip', singbox: 'beijihu-warp-singbox.json' };
+let lastWarpBundle = null;
+let activeWarpClientFormat = 'singbox';
+let activeNodesClientFormat = 'singbox';
+let nodesClientPayloads = {
+  singbox: { text: '', filename: 'beijihu-singbox-config.json', title: 'sing-box \u5B8C\u6574\u914D\u7F6E (config.json)', help: 'sing-box 1.12\u20131.14+ / SFA\uFF1AProfiles \u2192 New \u2192 Local \u2192 Import File \u5BFC\u5165\u5373\u53EF\u3002' },
+  karing: { text: '', filename: 'beijihu-karing-config.json', title: 'Karing \u4E13\u5C5E\u914D\u7F6E (JSON)', help: 'Karing\uFF1A\u8BBE\u7F6E \u2192 \u914D\u7F6E\u7BA1\u7406 \u2192 \u4ECE\u6587\u4EF6\u5BFC\u5165\u8BE5 JSON\uFF08\u542B TUN + Mixed 2080 \u5165\u7AD9\uFF09\u3002' },
+  nekobox: { text: '', filename: 'beijihu-nekobox-config.json', title: 'NekoBox (\u5B89\u5353 NB4A) \u4E13\u5C5E\u914D\u7F6E (JSON)', help: 'NekoBox\uFF1A\u53F3\u4E0A\u89D2\u300C+\u300D\u2192 \u624B\u52A8\u8F93\u5165\u6216\u4ECE\u6587\u4EF6\u5BFC\u5165\u81EA\u5B9A\u4E49 sing-box \u914D\u7F6E\uFF08\u5DF2\u9002\u914D\u65E7\u7248 address DNS \u4E0E dns-out\uFF09\u3002' },
+  v2rayng: { text: '', filename: 'beijihu-v2rayng-config.json', title: 'v2rayNG (Xray-core) \u4E13\u5C5E\u914D\u7F6E (JSON)', help: 'v2rayNG\uFF1A\u53F3\u4E0A\u89D2\u300C+\u300D\u2192 \u5BFC\u5165\u672C\u5730\u81EA\u5B9A\u4E49\u914D\u7F6E\uFF08\u7EAF Xray JSON \u683C\u5F0F\uFF0C\u542B 10808/10809 \u5165\u7AD9\u4E0E VLESS \u8282\u70B9\uFF09\u3002' }
+};
+let lastWarpFiles = {
+  conf: 'bjh-warp.conf',
+  zip: 'bjh-warp.zip',
+  singbox: 'beijihu-warp-singbox.json',
+  karing: 'beijihu-warp-karing.json',
+  nekobox: 'beijihu-warp-nekobox.json',
+  v2rayng: 'beijihu-warp-v2rayng.json'
+};
 let warpHistoryItems = [];
 let allNodes = [];
 let allSsNodes = [];
@@ -7223,15 +8076,26 @@ let currentCdnFilter = 'ALL';
 
 function toggleTheme(){const light=document.body.classList.toggle('theme-light');localStorage.setItem('bjh-theme',light?'light':'dark');}
 if(localStorage.getItem('bjh-theme')==='light')document.body.classList.add('theme-light');
-function showToast(msg){let el=document.getElementById('bjh-toast');if(!el){el=document.createElement('div');el.id='bjh-toast';el.style.cssText='position:fixed;bottom:24px;left:50%;transform:translateX(-50%);background:#1e293b;color:#f8fafc;border:1px solid rgba(148,163,184,0.3);padding:10px 16px;border-radius:10px;font-size:13px;z-index:9999;box-shadow:0 10px 25px rgba(0,0,0,0.4);transition:opacity .2s';document.body.appendChild(el);}el.textContent=msg;el.style.opacity='1';clearTimeout(el._t);el._t=setTimeout(()=>{el.style.opacity='0';},2200);}
+function showToast(msg){let el=document.getElementById('bjh-toast');if(!el){el=document.createElement('div');el.id='bjh-toast';el.style.cssText='position:fixed;bottom:24px;left:50%;transform:translateX(-50%);background:#1e293b;color:#f8fafc;border:1px solid rgba(148,163,184,0.3);padding:10px 16px;border-radius:10px;font-size:13px;z-index:9999;box-shadow:0 10px 25px rgba(0,0,0,0.4);transition:opacity .2s';document.body.appendChild(el);}el.textContent=msg;el.style.opacity='1';clearTimeout(el._t);el._t=setTimeout(()=>{el.style.opacity='0';},2600);}
 function generatePanelUuid(){document.getElementById('newUuid').value=crypto.randomUUID();}
 async function copyPanelUuid(){const input=document.getElementById('newUuid');try{await navigator.clipboard.writeText(input.value);showToast('UUID \u5DF2\u590D\u5236');}catch{input.select();document.execCommand('copy');showToast('UUID \u5DF2\u590D\u5236');}}
 generatePanelUuid();
 
+function showExpiryRefreshAlert(detailText){
+  const banner = document.getElementById('subRefreshNotice');
+  if(banner){
+    banner.innerHTML = '\u26A0\uFE0F <strong>\u5386\u53F2\u8282\u70B9\u5DF2\u8FC7\u6709\u6548\u671F\uFF0C\u8BF7\u5728\u5BF9\u5E94\u8F6F\u4EF6\uFF08v2rayNG / Karing / NekoBox / sing-box / Clash\uFF09\u5237\u65B0\u8BA2\u9605\u3002</strong>' + (detailText ? ('<div style="margin-top:4px;font-weight:500;">' + escapeMarkup(detailText) + '</div>') : '');
+    banner.classList.add('show');
+  }
+  showToast('\u5386\u53F2\u8282\u70B9\u5DF2\u8FC7\u6709\u6548\u671F\uFF0C\u8BF7\u5728\u5BF9\u5E94\u8F6F\u4EF6\u5237\u65B0\u8BA2\u9605');
+}
+
 function switchTab(name,button){
-  document.querySelectorAll('.tab-btn').forEach(b => b.classList.remove('active'));
+  document.querySelectorAll('.tab-btn').forEach(b => {
+    if(b.closest('.nav-tabs')) b.classList.remove('active');
+  });
   document.querySelectorAll('.tab-content').forEach(c => c.style.display = 'none');
-  button.classList.add('active');
+  if(button) button.classList.add('active');
   const target = document.getElementById('tab-' + name);
   if(target) target.style.display = 'block';
 }
@@ -7244,22 +8108,14 @@ function updateSubUrl(){
   const cdnParam = subCdn ? '&cdn=' + encodeURIComponent(subCdn) : '';
   const el = document.getElementById('subUrl');
   if(el) el.value = SUB_PREFIX + '/sub/' + TEST_UUID + '?type=' + encodeURIComponent(subType) + '&count=' + count + regionParam + cdnParam;
-
   const ssUrlEl = document.getElementById('ssSubUrl');
   if(ssUrlEl){
     ssUrlEl.value = SUB_PREFIX + '/sub/' + TEST_UUID + '?type=ss&count=' + count + regionParam + cdnParam;
   }
 }
 
-function onSubCdnChange(){
-  updateSubUrl();
-  loadNodes();
-}
-
-function onSubConfigChange(){
-  updateSubUrl();
-  loadNodes();
-}
+function onSubCdnChange(){ updateSubUrl(); loadNodes(); }
+function onSubConfigChange(){ updateSubUrl(); loadNodes(); }
 
 function filterProto(proto,button){
   currentProtoFilter = proto;
@@ -7316,9 +8172,81 @@ async function refreshStorageHealth(){
   }
 }
 
+function renderActiveNodesClientViewer(){
+  const info = nodesClientPayloads[activeNodesClientFormat] || nodesClientPayloads.singbox;
+  const title = document.getElementById('nodesClientTitle');
+  const badge = document.getElementById('nodesClientFileNameBadge');
+  const ta = document.getElementById('nodesClientViewer');
+  const help = document.getElementById('nodesClientHelp');
+  if(title) title.textContent = '\u5F53\u524D\u663E\u793A\uFF1A' + info.title;
+  if(badge) badge.textContent = info.filename;
+  if(ta) ta.value = info.text || '\u70B9\u51FB\u300C\u91CD\u65B0\u751F\u6210\u300D\u540E\u5728\u6B64\u67E5\u770B\u8BE5\u5BA2\u6237\u7AEF\u4E13\u5C5E JSON\u2026';
+  if(help) help.textContent = info.help;
+}
+
+function selectNodesClientFormat(fmt, button){
+  activeNodesClientFormat = fmt;
+  document.querySelectorAll('#nodesClientSelectorBar .tab-btn').forEach(b => b.classList.remove('active'));
+  if(button) button.classList.add('active');
+  renderActiveNodesClientViewer();
+}
+
+function downloadActiveNodesClientJson(){
+  const info = nodesClientPayloads[activeNodesClientFormat] || nodesClientPayloads.singbox;
+  if(!info.text || !info.text.trim().startsWith('{')){
+    showToast('\u5F53\u524D\u5BA2\u6237\u7AEF\u914D\u7F6E\u5C1A\u672A\u52A0\u8F7D\u5B8C\u6210');
+    return;
+  }
+  downloadBlob(new Blob([info.text], { type: 'application/json;charset=utf-8' }), info.filename);
+  showToast('\u5DF2\u5F00\u59CB\u4E0B\u8F7D ' + info.filename);
+}
+
+async function toggleEchQuick(enabled){
+  const cfgBox = document.getElementById('cfgEnableEch');
+  if(cfgBox) cfgBox.checked = Boolean(enabled);
+  const quickBox = document.getElementById('quickEchToggle');
+  if(quickBox) quickBox.checked = Boolean(enabled);
+  try{
+    const res = await fetch('${base}/api/settings', {
+      method: 'POST',
+      headers: {'content-type': 'application/json'},
+      body: JSON.stringify({ enableEch: Boolean(enabled) }),
+    });
+    const d = await res.json();
+    if(d.ok){
+      showExpiryRefreshAlert('ECH \u72B6\u6001\u5DF2\u5207\u6362\u4E3A\uFF1A' + (enabled ? '\u5DF2\u5F00\u542F' : '\u5DF2\u5173\u95ED') + '\uFF08\u5B58\u50A8\u4E8E ' + d.backend + '\uFF09\u3002');
+      await loadNodes();
+      if(lastWarpProfile) await rebuildWarpProfile();
+    }
+  }catch(e){
+    showToast('\u5207\u6362 ECH \u5931\u8D25: ' + e.message);
+  }
+}
+
+async function toggleRandomPreferredQuick(enabled, forceToast){
+  const cfgBox = document.getElementById('cfgRandomPreferred');
+  if(cfgBox) cfgBox.checked = Boolean(enabled);
+  const quickBox = document.getElementById('quickRandomToggle');
+  if(quickBox) quickBox.checked = Boolean(enabled);
+  try{
+    const res = await fetch('${base}/api/settings', {
+      method: 'POST',
+      headers: {'content-type': 'application/json'},
+      body: JSON.stringify({ randomPreferred: Boolean(enabled) }),
+    });
+    const d = await res.json();
+    if(d.ok){
+      showExpiryRefreshAlert('\u300C\u968F\u673A\u4F18\u9009\u300D\u5DF2\u5207\u6362\u4E3A\uFF1A' + (enabled ? '\u5F00\u542F\uFF08\u8BA2\u9605\u6309\u5BA2\u6237\u7AEF\u8FD0\u8425\u5546\u7F51\u7EDC\u968F\u673A\u4E0B\u53D1\u5B98\u65B9\u4F18\u9009 IP\uFF09' : '\u5173\u95ED\uFF08\u4F7F\u7528\u56FA\u5B9A 10 \u4E2A\u4F18\u9009 IP / \u81EA\u5B9A\u4E49\u5217\u8868\uFF09') + '\u3002');
+      await loadNodes();
+    }
+  }catch(e){
+    if(forceToast) showToast('\u5207\u6362\u968F\u673A\u4F18\u9009\u5931\u8D25: ' + e.message);
+  }
+}
+
 async function loadNodes(){
   const container = document.getElementById('nodeList');
-  container.innerHTML = '\u6B63\u5728\u751F\u6210\u591A\u533A\u57DF VLESS / Trojan / Shadowsocks \u8282\u70B9\u5217\u8868\u2026';
+  container.innerHTML = '\u6B63\u5728\u751F\u6210\u591A\u533A\u57DF VLESS / Shadowsocks \u8282\u70B9\u5217\u8868\u2026';
   const count = document.getElementById('nodeCountSelect')?.value || '12';
   const subCdn = document.getElementById('subCdnSelect')?.value || '';
   const qs = new URLSearchParams({ count, ...(subCdn ? { cdn: subCdn } : {}) });
@@ -7326,23 +8254,33 @@ async function loadNodes(){
   try{
     const res = await fetch('${base}/api/nodes?' + qs.toString());
     const data = await res.json();
-    allNodes = [...(data.items || []), ...(data.trojan || []), ...(data.shadowsocks || [])];
+    allNodes = [...(data.items || []), ...(data.shadowsocks || [])];
     allSsNodes = data.shadowsocks || [];
     allRegions = data.regions || [];
     if(data.storageHealth) applyStorageHealth(data.storageHealth);
+    const netBadge = document.getElementById('detectedNetBadge');
+    if(netBadge && data.detectedNetwork){
+      netBadge.textContent = '\u5F53\u524D\u63A2\u6D4B\u7F51\u7EDC: ' + (data.detectedNetwork.label || '\u5168\u7403\u968F\u673A\u4F18\u9009');
+    }
     const badge = document.getElementById('nodeCountBadge');
     if(badge) badge.textContent = String(allNodes.length);
     const ssBadge = document.getElementById('ssCountBadge');
     if(ssBadge) ssBadge.textContent = String(allSsNodes.length);
+
     if(data.singbox) document.getElementById('singboxJson').value = data.singbox;
     if(data.clash) document.getElementById('clashYaml').value = data.clash;
-    if(data.singboxClientConfig) document.getElementById('singboxClientJson').value = data.singboxClientConfig;
+    nodesClientPayloads.singbox.text = data.singboxClientConfig || '';
+    nodesClientPayloads.karing.text = data.karingClientConfig || '';
+    nodesClientPayloads.nekobox.text = data.nekoboxClientConfig || '';
+    nodesClientPayloads.v2rayng.text = data.v2rayngClientConfig || '';
+    renderActiveNodesClientViewer();
+
     if(data.ssSingbox) document.getElementById('ssSingboxJson').value = data.ssSingbox;
     if(data.ssClash) document.getElementById('ssClashYaml').value = data.ssClash;
     renderRegionFilters();
     renderRegionGrid();
     renderBuiltinProxyIPs();
-    renderWarpRegionPills();
+    renderWarpRegionQuickPills();
     renderWarpAvoidPills();
     renderNodes();
     renderSsNodes();
@@ -7426,6 +8364,7 @@ async function saveRegions(){
       msg.textContent = '\u5DF2\u4FDD\u5B58\u5730\u533A\u843D\u5730\u914D\u7F6E (\u5B58\u50A8\u4E8E ' + d.backend + ')\uFF0C\u8282\u70B9\u4E0E\u8BA2\u9605\u5DF2\u66F4\u65B0\u3002';
       showToast('\u843D\u5730\u914D\u7F6E\u5DF2\u4FDD\u5B58');
       await loadNodes();
+      if(lastWarpProfile) await rebuildWarpProfile();
     }else{
       msg.style.color = 'var(--red)';
       msg.textContent = d.error || '\u4FDD\u5B58\u5931\u8D25';
@@ -7497,14 +8436,15 @@ function renderNodes(){
           <span class="tag-badge tag-proto">\${escapeMarkup((n.type || 'vless').toUpperCase())}</span>
           <span class="tag-badge tag-proto">\${escapeMarkup(n.cdnLabel || 'Cloudflare')}</span>
           <span class="tag-badge tag-proto">\${escapeMarkup((n.regionFlag || '') + ' ' + (n.region || ''))}</span>
+          \${n.enableEch ? '<span class="tag-badge tag-best">ECH</span>' : ''}
           \${n.landingConfigured ? '<span class="tag-badge tag-best">\u{1F30D} ' + escapeMarkup((n.landingType || 'PROXY').toUpperCase()) + ' \u843D\u5730</span>' : ''}
           <span>\${escapeMarkup(n.name)}</span>
         </div>
         <div class="node-detail">\u5165\u53E3: \${escapeMarkup(n.address)}:\${n.port} \xB7 SNI: \${escapeMarkup(n.sniHost || '')} \xB7 TLS: \${n.tls === false ? '\u65E0(80)' : 'TLS 1.3'} \xB7 \u8DEF\u5F84: \${escapeMarkup(n.wsPath || TEST_WS_PATH)} <span id="lat-\${i}" style="margin-left:8px;color:var(--muted);"></span></div>
       </div>
       <div class="node-actions">
-        <button class="btn-sm" onclick="testTunnel(\${i})">\u672C\u673A\u6D4B\u8BD5</button>
-        <button class="btn-sm btn-primary" onclick="copyLink('\${encodeURIComponent(n.link)}')">\u590D\u5236\u8282\u70B9</button>
+        <button class="btn-sm" type="button" onclick="testTunnel(\${i})">\u672C\u673A\u6D4B\u8BD5</button>
+        <button class="btn-sm btn-primary" type="button" onclick="copyLink('\${encodeURIComponent(n.link)}')">\u590D\u5236\u8282\u70B9</button>
       </div>
     </div>
   \`).join('');
@@ -7527,18 +8467,7 @@ async function runWsProbe({ nodePath, proto, onResult }){
     const enc=new TextEncoder();
     const target=enc.encode('www.gstatic.com');
     const req=enc.encode('GET /generate_204 HTTP/1.1\\r\\nHost: www.gstatic.com\\r\\nConnection: close\\r\\n\\r\\n');
-    if(proto==='trojan'){
-      const hash=enc.encode(TROJAN_HASH);
-      const packet=new Uint8Array(hash.length+2+1+1+1+target.length+2+2+req.length);let i=0;
-      packet.set(hash,i);i+=hash.length;
-      packet[i++]=13;packet[i++]=10;
-      packet[i++]=1;packet[i++]=3;packet[i++]=target.length;
-      packet.set(target,i);i+=target.length;
-      packet[i++]=0;packet[i++]=80;
-      packet[i++]=13;packet[i++]=10;
-      packet.set(req,i);
-      ws.send(packet);
-    }else if(proto==='ss'){
+    if(proto==='ss'){
       try{
         const salt=crypto.getRandomValues(new Uint8Array(16));
         const txKey=await ssDeriveKey(salt,'encrypt');
@@ -7590,17 +8519,16 @@ async function runWsProbe({ nodePath, proto, onResult }){
       }catch{finish(false,'SS \u54CD\u5E94\u89E3\u5BC6\u5931\u8D25');}
       return;
     }
-    const minLen=proto==='trojan'?12:14;
-    if(rx.length<minLen)return;
-    const text=new TextDecoder().decode(proto==='trojan'?rx:rx.slice(2));
+    if(rx.length<14)return;
+    const text=new TextDecoder().decode(rx.slice(2));
     const statusMatch=text.match(/^HTTP\\/1\\.[01]\\s+(\\d{3})/);
     if(statusMatch){
       const code=Number(statusMatch[1]);
       if(code===200||code===204||code===301||code===302){
         const ms=Math.round(performance.now()-startedAt);
-        finish(true,proto.toUpperCase()+' \u771F\u8FDE\u63A5 '+code+' \u6B63\u5E38 ('+ms+'ms)');
+        finish(true,'VLESS \u771F\u8FDE\u63A5 '+code+' \u6B63\u5E38 ('+ms+'ms)');
       }else{
-        finish(false,proto.toUpperCase()+' \u8FDC\u7AEF\u8FD4\u56DE HTTP '+code+'\uFF08\u8BF7\u66F4\u6362 PROXYIP\uFF09');
+        finish(false,'VLESS \u8FDC\u7AEF\u8FD4\u56DE HTTP '+code+'\uFF08\u8BF7\u66F4\u6362 PROXYIP\uFF09');
       }
     }else if(rx.length>256){
       finish(false,'\u96A7\u9053\u672A\u8FD4\u56DE\u6709\u6548 HTTP \u54CD\u5E94');
@@ -7676,11 +8604,18 @@ async function testCandidateProxyIP(){
 async function saveChinaSettings(){
   const msg = document.getElementById('chinaSaveMsg');
   const cdnMode = document.getElementById('cfgCdnMode')?.value || 'cloudflare';
+  const enableEch = Boolean(document.getElementById('cfgEnableEch')?.checked);
+  const randomPreferred = Boolean(document.getElementById('cfgRandomPreferred')?.checked);
+  const disableEarlyData = Boolean(document.getElementById('cfgDisableEarlyData')?.checked);
   const payload = {
     domain: (document.getElementById('cfgDomain')?.value || '').trim(),
+    wsPath: (document.getElementById('cfgWsPath')?.value || '').trim(),
     preferredIPs: (document.getElementById('cfgPreferredIPs')?.value || '').trim(),
     proxyIP: (document.getElementById('cfgProxyIP')?.value || '').trim(),
     nat64: (document.getElementById('cfgNat64')?.value || '').trim(),
+    enableEch,
+    randomPreferred,
+    disableEarlyData,
     enableFragment: Boolean(document.getElementById('cfgEnableFragment')?.checked),
     includeNoTls: Boolean(document.getElementById('cfgIncludeNoTls')?.checked),
     cdnMode,
@@ -7699,10 +8634,15 @@ async function saveChinaSettings(){
     if(d.ok){
       const subCdn = document.getElementById('subCdnSelect');
       if(subCdn) subCdn.value = cdnMode === 'cloudflare' ? '' : cdnMode;
+      const qe = document.getElementById('quickEchToggle');
+      if(qe) qe.checked = enableEch;
+      const qr = document.getElementById('quickRandomToggle');
+      if(qr) qr.checked = randomPreferred;
       msg.style.color = 'var(--green)';
-      msg.textContent = '\u5DF2\u4FDD\u5B58\u5927\u9646\u4E0E\u591A CDN \u914D\u7F6E (\u5B58\u50A8\u4E8E ' + d.backend + ')\uFF0C\u8282\u70B9\u4E0E\u8BA2\u9605\u5DF2\u5373\u65F6\u5237\u65B0\uFF01';
-      showToast('\u914D\u7F6E\u5DF2\u4FDD\u5B58\u5E76\u5237\u65B0\u8282\u70B9');
+      msg.textContent = '\u5DF2\u4FDD\u5B58\u8BBE\u7F6E (\u5B58\u50A8\u4E8E ' + d.backend + ')\uFF0C\u8282\u70B9\u4E0E\u8BA2\u9605\u5DF2\u5373\u65F6\u5237\u65B0\uFF01';
+      showExpiryRefreshAlert('\u914D\u7F6E\u5DF2\u66F4\u65B0\u4FDD\u5B58\uFF08\u5B58\u50A8\u4E8E ' + d.backend + '\uFF09\u3002');
       await loadNodes();
+      if(lastWarpProfile) await rebuildWarpProfile();
     }else{
       msg.style.color = 'var(--red)';
       msg.textContent = d.error || '\u4FDD\u5B58\u5931\u8D25';
@@ -7831,8 +8771,8 @@ function renderSsNodes(){
         <div class="node-detail">\u5165\u53E3: \${escapeMarkup(n.address)}:\${n.port} \xB7 SNI: \${escapeMarkup(n.sniHost || '')} \xB7 \u63D2\u4EF6: v2ray-plugin (\${n.tls === false ? 'WS \u660E\u6587 80' : 'WSS TLS 1.3'}) <span id="ss-lat-\${i}" style="margin-left:8px;color:var(--muted);"></span></div>
       </div>
       <div class="node-actions">
-        <button class="btn-sm" onclick="testSsNode(\${i})">\u672C\u673A\u6D4B\u8BD5</button>
-        <button class="btn-sm btn-primary" onclick="copyLink('\${encodeURIComponent(n.link)}')">\u590D\u5236 ss://</button>
+        <button class="btn-sm" type="button" onclick="testSsNode(\${i})">\u672C\u673A\u6D4B\u8BD5</button>
+        <button class="btn-sm btn-primary" type="button" onclick="copyLink('\${encodeURIComponent(n.link)}')">\u590D\u5236 ss://</button>
       </div>
     </div>
   \`).join('');
@@ -7861,23 +8801,18 @@ function testAllSs(){
   });
 }
 
-function copyLink(encLink){
-  copyRawText(decodeURIComponent(encLink), '\u8282\u70B9\u94FE\u63A5\u5DF2\u590D\u5236\u5230\u526A\u8D34\u677F\uFF01');
-}
-
+function copyLink(encLink){ copyRawText(decodeURIComponent(encLink), '\u8282\u70B9\u94FE\u63A5\u5DF2\u590D\u5236\u5230\u526A\u8D34\u677F\uFF01'); }
 function copyAllCurrent(){
   const filtered = getFilteredNodes();
   const links = filtered.map(n => n.link).join('\\n');
   copyRawText(links, '\u5DF2\u590D\u5236\u5F53\u524D\u7B5B\u9009\u7684 ' + filtered.length + ' \u4E2A\u8282\u70B9\uFF01');
 }
-
 function copyAllSs(){
   let filtered = allSsNodes;
   if(currentRegionFilter !== 'ALL') filtered = filtered.filter(n => n.region === currentRegionFilter);
   const links = filtered.map(n => n.link).join('\\n');
   copyRawText(links, '\u5DF2\u590D\u5236 ' + filtered.length + ' \u4E2A Shadowsocks \u8282\u70B9\u94FE\u63A5\uFF01');
 }
-
 function copySsSub(){
   const subUrl = window.location.origin + document.getElementById('ssSubUrl').value;
   copyRawText(subUrl, 'Shadowsocks \u8BA2\u9605\u5730\u5740\u5DF2\u590D\u5236\uFF1A' + subUrl);
@@ -7917,54 +8852,26 @@ function buildClientZipArchive(entries){
     const size=dataBytes.length;
     const lh=new Uint8Array(30+nameBytes.length);
     const lv=new DataView(lh.buffer);
-    lv.setUint32(0,0x04034b50,true);
-    lv.setUint16(4,20,true);
-    lv.setUint16(6,0x0800,true);
-    lv.setUint16(8,0,true);
-    lv.setUint16(10,dosTime,true);
-    lv.setUint16(12,dosDate,true);
-    lv.setUint32(14,sum,true);
-    lv.setUint32(18,size,true);
-    lv.setUint32(22,size,true);
-    lv.setUint16(26,nameBytes.length,true);
-    lv.setUint16(28,0,true);
+    lv.setUint32(0,0x04034b50,true);lv.setUint16(4,20,true);lv.setUint16(6,0x0800,true);lv.setUint16(8,0,true);
+    lv.setUint16(10,dosTime,true);lv.setUint16(12,dosDate,true);lv.setUint32(14,sum,true);
+    lv.setUint32(18,size,true);lv.setUint32(22,size,true);lv.setUint16(26,nameBytes.length,true);lv.setUint16(28,0,true);
     lh.set(nameBytes,30);
     localParts.push(lh,dataBytes);
     const ch=new Uint8Array(46+nameBytes.length);
     const cv=new DataView(ch.buffer);
-    cv.setUint32(0,0x02014b50,true);
-    cv.setUint16(4,20,true);
-    cv.setUint16(6,20,true);
-    cv.setUint16(8,0x0800,true);
-    cv.setUint16(10,0,true);
-    cv.setUint16(12,dosTime,true);
-    cv.setUint16(14,dosDate,true);
-    cv.setUint32(16,sum,true);
-    cv.setUint32(20,size,true);
-    cv.setUint32(24,size,true);
-    cv.setUint16(28,nameBytes.length,true);
-    cv.setUint16(30,0,true);
-    cv.setUint16(32,0,true);
-    cv.setUint16(34,0,true);
-    cv.setUint16(36,0,true);
-    cv.setUint32(38,0,true);
+    cv.setUint32(0,0x02014b50,true);cv.setUint16(4,20,true);cv.setUint16(6,20,true);cv.setUint16(8,0x0800,true);
+    cv.setUint16(10,0,true);cv.setUint16(12,dosTime,true);cv.setUint16(14,dosDate,true);cv.setUint32(16,sum,true);
+    cv.setUint32(20,size,true);cv.setUint32(24,size,true);cv.setUint16(28,nameBytes.length,true);
+    cv.setUint16(30,0,true);cv.setUint16(32,0,true);cv.setUint16(34,0,true);cv.setUint16(36,0,true);cv.setUint32(38,0,true);
     cv.setUint32(42,offset,true);
     ch.set(nameBytes,46);
     centralParts.push(ch);
-    offset+=lh.length+size;
-    centralSize+=ch.length;
-    count+=1;
+    offset+=lh.length+size;centralSize+=ch.length;count+=1;
   }
   const end=new Uint8Array(22);
   const ev=new DataView(end.buffer);
-  ev.setUint32(0,0x06054b50,true);
-  ev.setUint16(4,0,true);
-  ev.setUint16(6,0,true);
-  ev.setUint16(8,count,true);
-  ev.setUint16(10,count,true);
-  ev.setUint32(12,centralSize,true);
-  ev.setUint32(16,offset,true);
-  ev.setUint16(20,0,true);
+  ev.setUint32(0,0x06054b50,true);ev.setUint16(4,0,true);ev.setUint16(6,0,true);
+  ev.setUint16(8,count,true);ev.setUint16(10,count,true);ev.setUint32(12,centralSize,true);ev.setUint32(16,offset,true);ev.setUint16(20,0,true);
   const out=new Uint8Array(offset+centralSize+end.length);
   let cursor=0;
   for(const p of localParts){out.set(p,cursor);cursor+=p.length;}
@@ -7983,18 +8890,10 @@ function downloadBlob(blob, filename){
   setTimeout(() => URL.revokeObjectURL(a.href), 1500);
 }
 
-function downloadClientConfig(){
-  const text = document.getElementById('singboxClientJson')?.value || '';
-  if(!text || text.startsWith('\u70B9\u51FB')){ showToast('\u914D\u7F6E\u5C1A\u672A\u52A0\u8F7D\u5B8C\u6210'); return; }
-  downloadBlob(new Blob([text], { type: 'application/json;charset=utf-8' }), 'beijihu-singbox-config.json');
-  showToast('\u5DF2\u5F00\u59CB\u4E0B\u8F7D config.json');
-}
-
 function copyFullSub(){
   const subUrl = window.location.origin + document.getElementById('subUrl').value;
   copyRawText(subUrl, '\u8BA2\u9605\u5730\u5740\u5DF2\u590D\u5236\uFF1A' + subUrl);
 }
-
 async function copyText(elemId){
   const field = document.getElementById(elemId);
   await copyRawText(field.value, '\u914D\u7F6E\u5DF2\u590D\u5236\uFF01');
@@ -8022,7 +8921,7 @@ function renderWarpAvoidPills(){
   if(!box) return;
   const active = new Set(parseAvoidCodeList(input ? input.value : avoidWarpRegions));
   avoidWarpRegions = Array.from(active);
-  const pills = ['<span style="font-size:12px;color:var(--muted);">\u5FEB\u6377\u907F\u5F00/\u6392\u9664\u56FD\u5BB6\u4EE3\u7801\uFF1A</span>'];
+  const pills = ['<span style="font-size:12px;color:var(--muted);">\u5FEB\u6377\u907F\u5F00\u56FD\u5BB6\u4EE3\u7801\uFF1A</span>'];
   for(const cc of WARP_AVOID_PRESETS){
     const on = active.has(cc) ? 'active' : '';
     const meta = WARP_REGIONS.find((r) => r.code === cc);
@@ -8109,17 +9008,18 @@ function updateWarpStatusBanner(){
   const hasExit = Boolean(regInfo && regInfo.configured);
   el.style.color = hasExit ? 'var(--green)' : 'var(--yellow)';
   el.textContent = '\u5DF2\u9009\u843D\u5730\uFF1A' + meta.flag + ' ' + meta.name + ' (' + meta.code + ') \xB7 ' +
-    (hasExit ? ('\u5DF2\u590D\u7528 ' + regInfo.exitType.toUpperCase() + ' \u72EC\u7ACB\u843D\u5730') : '\u672A\u7ED1\u5B9A\u72EC\u7ACB\u843D\u5730\uFF08\u53EF\u524D\u5F80\u300C\u{1F30D} \u56FD\u5BB6\u843D\u5730 IP \u5207\u6362\u300D\u7ED1\u5B9A\uFF09') +
+    (hasExit ? ('\u5DF2\u76F4\u8FDE ' + regInfo.exitType.toUpperCase() + ' \u72EC\u7ACB\u843D\u5730\uFF08JSON \u5C06\u9ED8\u8BA4\u8D70 /region=' + meta.code + '\uFF09') : '\u672A\u7ED1\u5B9A\u72EC\u7ACB\u843D\u5730\uFF08\u8BF7\u5148\u524D\u5F80\u300C\u{1F30D} \u56FD\u5BB6\u843D\u5730 IP \u5207\u6362\u300D\u4E3A ' + meta.code + ' \u7ED1\u5B9A\u51FA\u53E3\uFF09') +
     (strictEnabled ? ' \xB7 \u4E25\u683C\u9501\u533A' : '') +
     (wssEnabled ? ' \xB7 WSS 443 \u96A7\u9053' : '');
 }
 
-function renderWarpRegionPills(){
-  const container = document.getElementById('warpRegionPills');
+// Country quick-switch inside #warpRegionSection ("WARP \u8282\u70B9\u843D\u5730\u56FD\u5BB6/\u5730\u533A\u9009\u62E9") ONLY
+function renderWarpRegionQuickPills(){
+  const container = document.getElementById('warpRegionQuickPills');
   if(!container) return;
   const configuredSet = new Set(allRegions.filter((r) => r.configured).map((r) => r.code));
   const pills = [
-    '<span style="font-size:12px;color:var(--muted);">WARP \u5FEB\u6377\u5207\u6362\u56FD\u5BB6\uFF1A</span>',
+    '<span style="font-size:12px;color:var(--muted);">\u5FEB\u6377\u5207\u6362\uFF1A</span>',
     \`<span class="pill \${selectedWarpRegion===''?'active':''}" onclick="selectWarpRegion('')">\u{1F310} WARP \u81EA\u52A8</span>\`
   ];
   for(const r of WARP_REGIONS){
@@ -8131,6 +9031,68 @@ function renderWarpRegionPills(){
   const sel = document.getElementById('warpRegionSelect');
   if(sel) sel.value = selectedWarpRegion;
   updateWarpStatusBanner();
+}
+
+const WARP_CLIENT_META = {
+  singbox: {
+    title: 'sing-box (SFA 1.12\u20131.14+) \u72EC\u7ACB\u914D\u7F6E\u6587\u4EF6',
+    help: 'sing-box (SFA 1.12\u20131.14+)\uFF1A\u4E0B\u8F7D\u540E\u6253\u5F00 Profiles \u2192 New \u2192 Local \u2192 Import File \u9009\u62E9\u6B64 .json\uFF08\u4F7F\u7528 Typed DNS 8.8.8.8\uFF0C\u5DF2\u89E3\u51B3\u591A\u56FD\u843D\u5730\u5207\u6362\uFF09\u3002',
+    fileKey: 'singbox',
+    defaultFile: 'beijihu-warp-singbox.json',
+  },
+  karing: {
+    title: 'Karing \u4E13\u5C5E\u914D\u7F6E\u6587\u4EF6 (JSON)',
+    help: 'Karing\uFF1A\u70B9\u51FB\u4E0B\u8F7D\u540E\u5728 Karing \u8BBE\u7F6E \u2192 \u914D\u7F6E\u7BA1\u7406 \u2192 \u5BFC\u5165\u672C\u5730 JSON \u6587\u4EF6\u5373\u53EF\uFF08\u542B TUN + Mixed 2080 \u5165\u7AD9\uFF09\u3002',
+    fileKey: 'karing',
+    defaultFile: 'beijihu-warp-karing.json',
+  },
+  nekobox: {
+    title: 'NekoBox (\u5B89\u5353 NB4A) \u4E13\u5C5E\u914D\u7F6E\u6587\u4EF6 (JSON)',
+    help: 'NekoBox (NB4A)\uFF1A\u5728 NekoBox \u70B9\u51FB\u300C+\u300D\u2192 \u5BFC\u5165\u81EA\u5B9A\u4E49 sing-box \u914D\u7F6E\uFF08\u5C06 WireGuard \u653E\u5728 outbounds \u5E76\u4F7F\u7528\u517C\u5BB9\u65E7\u7248 DNS \u7ED3\u6784\uFF09\u3002',
+    fileKey: 'nekobox',
+    defaultFile: 'beijihu-warp-nekobox.json',
+  },
+  v2rayng: {
+    title: 'v2rayNG (Xray-core) \u4E13\u5C5E\u914D\u7F6E\u6587\u4EF6 (JSON)',
+    help: 'v2rayNG\uFF1A\u70B9\u51FB\u4E0B\u8F7D\u540E\u5728 v2rayNG \u53F3\u4E0A\u89D2\u300C+\u300D\u2192 \u5BFC\u5165\u672C\u5730\u81EA\u5B9A\u4E49\u914D\u7F6E JSON\uFF08\u539F\u751F Xray JSON\uFF0C\u652F\u6301 WireGuard \u4E0E\u591A\u56FD VLESS WSS \u5207\u6362\uFF09\u3002',
+    fileKey: 'v2rayng',
+    defaultFile: 'beijihu-warp-v2rayng.json',
+  },
+};
+
+function renderActiveWarpClientViewer(){
+  const meta = WARP_CLIENT_META[activeWarpClientFormat] || WARP_CLIENT_META.singbox;
+  const titleEl = document.getElementById('warpClientTitle');
+  const badgeEl = document.getElementById('warpClientFileNameBadge');
+  const ta = document.getElementById('warpClientViewer');
+  const helpEl = document.getElementById('warpClientHelp');
+  const filename = lastWarpFiles[meta.fileKey] || meta.defaultFile;
+  if(titleEl) titleEl.textContent = '\u5F53\u524D\u663E\u793A\uFF1A' + meta.title;
+  if(badgeEl) badgeEl.textContent = filename;
+  if(helpEl) helpEl.textContent = meta.help;
+  if(ta){
+    const content = lastWarpBundle ? (lastWarpBundle[activeWarpClientFormat] || '') : '';
+    ta.value = content || '\u8BF7\u5148\u70B9\u51FB\u4E0A\u65B9\u300C\u26A1 \u6CE8\u518C / \u751F\u6210 WARP \u8282\u70B9\u300D\u6216\u4ECE\u4E0B\u65B9\u5386\u53F2\u8BB0\u5F55\u8F7D\u5165\uFF1B\u6B64\u5904\u4EC5\u72EC\u7ACB\u663E\u793A\u6240\u9009\u5BA2\u6237\u7AEF\u7684 JSON\u3002';
+  }
+}
+
+function selectWarpClientFormat(fmt, button){
+  activeWarpClientFormat = fmt;
+  document.querySelectorAll('#warpClientSelectorBar .tab-btn').forEach(b => b.classList.remove('active'));
+  if(button) button.classList.add('active');
+  renderActiveWarpClientViewer();
+}
+
+function downloadActiveWarpClientJson(){
+  const meta = WARP_CLIENT_META[activeWarpClientFormat] || WARP_CLIENT_META.singbox;
+  const text = document.getElementById('warpClientViewer')?.value || '';
+  if(!text || !text.trim().startsWith('{')){
+    showToast('\u8BF7\u5148\u751F\u6210\u6216\u8F7D\u5165 WARP \u914D\u7F6E');
+    return;
+  }
+  const filename = lastWarpFiles[meta.fileKey] || meta.defaultFile;
+  downloadBlob(new Blob([text], { type: 'application/json;charset=utf-8' }), filename);
+  showToast('\u5DF2\u5F00\u59CB\u4E0B\u8F7D ' + filename);
 }
 
 function readLocalWarpHistory(){
@@ -8150,13 +9112,26 @@ function writeLocalWarpHistory(items){
   }catch{}
 }
 
+function mergeClientHistoryArrays(primaryList, secondaryList){
+  const map = new Map();
+  for(const list of [secondaryList || [], primaryList || []]){
+    for(const item of list){
+      if(!item || !item.id) continue;
+      map.set(item.id, item);
+    }
+  }
+  return Array.from(map.values())
+    .sort((a, b) => Date.parse(b.updatedAt || b.createdAt || 0) - Date.parse(a.updatedAt || a.createdAt || 0))
+    .slice(0, 30);
+}
+
 function buildWarpHistoryPayload(data){
   const avoidList = parseAvoidCodeList(data.avoidRegions || avoidWarpRegions);
   const now = new Date().toISOString();
   const v4Short = String(data.v4 || '').split('/')[0].replace(/[^0-9a-z]/gi, '').slice(-6) || 'node';
   const regionSuffix = data.region ? ('-' + data.region) : '';
   return {
-    id: data.historyId || ('warp-' + Date.now().toString(36) + '-' + v4Short),
+    id: data.historyId || ('warp-' + Date.now().toString(36) + '-' + v4Short + '-' + Math.random().toString(36).slice(2, 6)),
     label: data.name || ('\u5317\u6781\u72D0-WARP' + (regionSuffix || '-Cloudflare')),
     createdAt: now,
     updatedAt: now,
@@ -8177,10 +9152,16 @@ function buildWarpHistoryPayload(data){
     },
     wireguardConf: data.wireguardConf || data.conf || '',
     singbox: data.singbox || '',
+    karing: data.karing || '',
+    nekobox: data.nekobox || '',
+    v2rayng: data.v2rayng || '',
     wireguardLink: data.wireguardLink || data.link || '',
     confFileName: data.confFileName || 'bjh-warp.conf',
     zipFileName: data.zipFileName || 'bjh-warp.zip',
     singboxFileName: data.singboxFileName || 'beijihu-warp-singbox.json',
+    karingFileName: data.karingFileName || 'beijihu-warp-karing.json',
+    nekoboxFileName: data.nekoboxFileName || 'beijihu-warp-nekobox.json',
+    v2rayngFileName: data.v2rayngFileName || 'beijihu-warp-v2rayng.json',
   };
 }
 
@@ -8201,7 +9182,7 @@ function renderWarpHistory(){
       <div class="node-card">
         <div class="node-info">
           <div class="node-name">
-            <span class="tag-badge tag-proto">WG + sing-box</span>
+            <span class="tag-badge tag-proto">WG + 4\u7AEFJSON</span>
             <span class="tag-badge tag-best">\${escapeMarkup(regionTag)}\${escapeMarkup(avoidTag)}</span>
             <span>\${escapeMarkup(item.label || '\u5317\u6781\u72D0-WARP')}</span>
           </div>
@@ -8210,7 +9191,7 @@ function renderWarpHistory(){
         <div class="node-actions" style="flex-wrap:wrap;">
           <button class="btn-sm btn-primary" type="button" onclick="loadWarpHistoryItem(\${idx})">\u{1F4E5} \u8F7D\u5165</button>
           <button class="btn-sm" type="button" onclick="downloadWarpHistoryConf(\${idx})">\u2B07\uFE0F .conf</button>
-          <button class="btn-sm" type="button" onclick="downloadWarpHistorySingbox(\${idx})">\u2B07\uFE0F sing-box</button>
+          <button class="btn-sm" type="button" onclick="downloadWarpHistorySingbox(\${idx})">\u2B07\uFE0F JSON</button>
           <button class="btn-sm" type="button" onclick="deleteWarpHistoryByIndex(\${idx})">\u{1F5D1}\uFE0F \u5220\u9664</button>
         </div>
       </div>
@@ -8229,7 +9210,8 @@ async function syncWarpHistoryNow(showFeedback = false){
     });
     const d = await res.json();
     if(d.ok){
-      warpHistoryItems = Array.isArray(d.items) ? d.items : localItems;
+      const serverItems = Array.isArray(d.items) ? d.items : [];
+      warpHistoryItems = d.persistent ? serverItems : mergeClientHistoryArrays(localItems, serverItems);
       writeLocalWarpHistory(warpHistoryItems);
       renderWarpHistory();
       if(badge){
@@ -8250,7 +9232,8 @@ async function syncWarpHistoryNow(showFeedback = false){
 }
 
 async function persistWarpHistoryRecord(entry, silent = false){
-  const mergedLocal = [entry, ...readLocalWarpHistory().filter((x) => x.id !== entry.id)].slice(0, 30);
+  const existingLocal = readLocalWarpHistory();
+  const mergedLocal = mergeClientHistoryArrays([entry], existingLocal);
   warpHistoryItems = mergedLocal;
   writeLocalWarpHistory(mergedLocal);
   renderWarpHistory();
@@ -8258,11 +9241,11 @@ async function persistWarpHistoryRecord(entry, silent = false){
     const res = await fetch('${base}/api/warp-history', {
       method: 'POST',
       headers: {'content-type': 'application/json'},
-      body: JSON.stringify({ action: 'save', item: entry }),
+      body: JSON.stringify({ action: 'save', item: entry, items: mergedLocal }),
     });
     const d = await res.json();
     if(d.ok && Array.isArray(d.items)){
-      warpHistoryItems = d.items;
+      warpHistoryItems = d.persistent ? d.items : mergeClientHistoryArrays(d.items, mergedLocal);
       writeLocalWarpHistory(warpHistoryItems);
       renderWarpHistory();
       const badge = document.getElementById('warpHistorySyncBadge');
@@ -8270,10 +9253,10 @@ async function persistWarpHistoryRecord(entry, silent = false){
         badge.style.color = d.persistent ? 'var(--green)' : 'var(--yellow)';
         badge.textContent = d.persistent ? ('\u2705 \u5DF2\u4E0E\u4E91\u7AEF ' + d.backend + ' \u53CC\u5411\u540C\u6B65 (' + warpHistoryItems.length + ' \u6761)') : ('\u26A0\uFE0F ' + d.backend + ' (' + warpHistoryItems.length + ' \u6761)');
       }
-      if(!silent) showToast('\u5DF2\u4FDD\u5B58\u5F53\u524D WireGuard \u4E0E sing-box \u914D\u7F6E\u5230\u5386\u53F2');
+      if(!silent) showToast('\u5DF2\u4FDD\u5B58\u5F53\u524D WireGuard \u4E0E\u5BA2\u6237\u7AEF\u914D\u7F6E\u5230\u5386\u53F2\uFF08\u5171 ' + warpHistoryItems.length + ' \u6761\uFF09');
     }
   }catch{
-    if(!silent) showToast('\u5DF2\u4FDD\u5B58\u5230\u672C\u5730\u6D4F\u89C8\u5668\u5386\u53F2');
+    if(!silent) showToast('\u5DF2\u4FDD\u5B58\u5230\u672C\u5730\u6D4F\u89C8\u5668\u5386\u53F2\uFF08\u5171 ' + warpHistoryItems.length + ' \u6761\uFF09');
   }
 }
 
@@ -8283,7 +9266,6 @@ async function saveCurrentWarpToHistory(){
     return;
   }
   const conf = document.getElementById('warpConf')?.value || '';
-  const singbox = document.getElementById('warpSingbox')?.value || '';
   const entry = buildWarpHistoryPayload({
     ...lastWarpProfile,
     name: selectedWarpRegion ? ('\u5317\u6781\u72D0-WARP-' + selectedWarpRegion) : '\u5317\u6781\u72D0-WARP-Cloudflare',
@@ -8291,8 +9273,12 @@ async function saveCurrentWarpToHistory(){
     avoidRegions: avoidWarpRegions,
     wssTunnel: document.getElementById('cfgWgWssTunnel')?.checked !== false,
     wireguardConf: conf,
-    singbox,
+    singbox: lastWarpBundle?.singbox || '',
+    karing: lastWarpBundle?.karing || '',
+    nekobox: lastWarpBundle?.nekobox || '',
+    v2rayng: lastWarpBundle?.v2rayng || '',
     wireguardLink: warpLinkCache,
+    ...lastWarpFiles,
     confFileName: lastWarpFiles.conf,
     zipFileName: lastWarpFiles.zip,
     singboxFileName: lastWarpFiles.singbox,
@@ -8316,19 +9302,26 @@ async function loadWarpHistoryItem(idx){
   if(epSel && (opts.endpoint || item.profile.endpoint)) epSel.value = opts.endpoint || item.profile.endpoint;
 
   lastWarpProfile = { ...item.profile };
+  lastWarpBundle = {
+    singbox: item.singbox || '',
+    karing: item.karing || '',
+    nekobox: item.nekobox || '',
+    v2rayng: item.v2rayng || '',
+  };
   lastWarpFiles = {
     conf: item.confFileName || 'bjh-warp.conf',
     zip: item.zipFileName || 'bjh-warp.zip',
     singbox: item.singboxFileName || 'beijihu-warp-singbox.json',
+    karing: item.karingFileName || 'beijihu-warp-karing.json',
+    nekobox: item.nekoboxFileName || 'beijihu-warp-nekobox.json',
+    v2rayng: item.v2rayngFileName || 'beijihu-warp-v2rayng.json',
   };
   warpLinkCache = item.wireguardLink || '';
   const confArea = document.getElementById('warpConf');
   if(confArea) confArea.value = item.wireguardConf || '';
-  const sbArea = document.getElementById('warpSingbox');
-  if(sbArea) sbArea.value = item.singbox || '';
+  renderActiveWarpClientViewer();
   renderWarpAvoidPills();
-  renderWarpRegionPills();
-  // Also regenerate fresh QR/configs via server /api/warp so current tunnel settings match cleanly
+  renderWarpRegionQuickPills();
   try{
     const res = await fetch('${base}/api/warp', {
       method: 'POST',
@@ -8358,9 +9351,13 @@ function downloadWarpHistoryConf(idx){
 
 function downloadWarpHistorySingbox(idx){
   const item = warpHistoryItems[idx];
-  if(!item || !item.singbox){ showToast('\u8BE5\u8BB0\u5F55\u7F3A\u5C11 sing-box \u5185\u5BB9'); return; }
-  const filename = item.singboxFileName || 'beijihu-warp-singbox.json';
-  downloadBlob(new Blob([item.singbox], { type: 'application/json;charset=utf-8' }), filename);
+  if(!item){ showToast('\u5386\u53F2\u8BB0\u5F55\u4E0D\u5B58\u5728'); return; }
+  const fmt = activeWarpClientFormat || 'singbox';
+  const content = item[fmt] || item.singbox || '';
+  if(!content){ showToast('\u8BE5\u8BB0\u5F55\u7F3A\u5C11\u5F53\u524D\u5BA2\u6237\u7AEF JSON \u5185\u5BB9\uFF08\u8BF7\u5148\u70B9\u300C\u8F7D\u5165\u300D\u751F\u6210\uFF09'); return; }
+  const meta = WARP_CLIENT_META[fmt] || WARP_CLIENT_META.singbox;
+  const filename = item[meta.fileKey + 'FileName'] || meta.defaultFile;
+  downloadBlob(new Blob([content], { type: 'application/json;charset=utf-8' }), filename);
   showToast('\u5DF2\u5F00\u59CB\u4E0B\u8F7D ' + filename);
 }
 
@@ -8377,7 +9374,7 @@ async function deleteWarpHistoryByIndex(idx){
       body: JSON.stringify({ action: 'delete', id: item.id }),
     });
     const d = await res.json();
-    if(d.ok && Array.isArray(d.items)){
+    if(d.ok && Array.isArray(d.items) && d.persistent){
       warpHistoryItems = d.items;
       writeLocalWarpHistory(warpHistoryItems);
       renderWarpHistory();
@@ -8397,7 +9394,7 @@ async function clearWarpHistoryAll(){
       body: JSON.stringify({ action: 'clear' }),
     });
   }catch{}
-  showToast('\u5DF2\u6E05\u7A7A WireGuard \u4E0E sing-box \u5386\u53F2\u8BB0\u5F55');
+  showToast('\u5DF2\u6E05\u7A7A WireGuard \u4E0E\u5BA2\u6237\u7AEF\u5386\u53F2\u8BB0\u5F55');
 }
 
 function applyWarpBundle(data){
@@ -8409,23 +9406,31 @@ function applyWarpBundle(data){
     privateKey: data.privateKey,
     reserved: data.reserved,
   };
+  lastWarpBundle = {
+    singbox: data.singbox || '',
+    karing: data.karing || '',
+    nekobox: data.nekobox || '',
+    v2rayng: data.v2rayng || '',
+  };
   lastWarpFiles = {
     conf: data.confFileName || 'bjh-warp.conf',
     zip: data.zipFileName || 'bjh-warp.zip',
     singbox: data.singboxFileName || 'beijihu-warp-singbox.json',
+    karing: data.karingFileName || 'beijihu-warp-karing.json',
+    nekobox: data.nekoboxFileName || 'beijihu-warp-nekobox.json',
+    v2rayng: data.v2rayngFileName || 'beijihu-warp-v2rayng.json',
   };
   const confArea = document.getElementById('warpConf');
   const conf = data.wireguardConf || data.conf || '';
   if(confArea) confArea.value = conf || '\u751F\u6210\u54CD\u5E94\u4E2D\u7F3A\u5C11 WireGuard \u914D\u7F6E\uFF0C\u8BF7\u91CD\u8BD5\u3002';
-  const sbArea = document.getElementById('warpSingbox');
-  if(sbArea) sbArea.value = data.singbox || '\u54CD\u5E94\u4E2D\u7F3A\u5C11\u65B0\u7248 sing-box \u914D\u7F6E\u3002';
+  renderActiveWarpClientViewer();
   warpLinkCache = data.wireguardLink || data.link || '';
   const qr = document.getElementById('warpQr');
   const note = document.getElementById('warpQrNote');
   if(data.qrSvg && qr){
     qr.src = 'data:image/svg+xml;charset=utf-8,' + encodeURIComponent(data.qrSvg);
     qr.style.display = 'block';
-    if(note) note.innerText = '\u4E8C\u7EF4\u7801\u7F16\u7801\u6807\u51C6 .conf\uFF0C\u4E0D\u542B WARP reserved \u5B57\u8282\uFF1B\u5982\u9700 TCP 443 WSS \u6297\u5C01\u9501\u4E0E\u591A\u56FD\u843D\u5730\u5207\u6362\u8BF7\u4F7F\u7528\u4E0B\u65B9 sing-box \u914D\u7F6E\u3002';
+    if(note) note.innerText = '\u4E8C\u7EF4\u7801\u7F16\u7801\u6807\u51C6 .conf\uFF0C\u4E0D\u542B WARP reserved \u5B57\u8282\uFF1B\u5982\u9700\u6297\u5C01\u9501\u4E0E\u591A\u56FD\u843D\u5730\u5207\u6362\u8BF7\u4F7F\u7528\u4E0B\u65B9\u5B89\u5353 JSON \u9009\u533A\u3002';
   }else if(qr){
     qr.removeAttribute('src');
     qr.style.display = 'none';
@@ -8467,7 +9472,7 @@ async function rebuildWarpProfile(){
     if(data.ok){
       applyWarpBundle(data);
       const meta = WARP_REGIONS.find((r) => r.code === selectedWarpRegion);
-      showToast(meta ? ('\u5DF2\u5207\u6362 WARP \u843D\u5730\u4E3A ' + meta.flag + ' ' + meta.name) : '\u5DF2\u66F4\u65B0 WARP sing-box \u914D\u7F6E');
+      showToast(meta ? ('\u5DF2\u5207\u6362 WARP \u843D\u5730\u4E3A ' + meta.flag + ' ' + meta.name) : '\u5DF2\u66F4\u65B0 WARP \u591A\u5BA2\u6237\u7AEF\u914D\u7F6E');
     }
   }catch(e){
     showToast('\u5207\u6362 WARP \u843D\u5730\u5931\u8D25: ' + e.message);
@@ -8476,7 +9481,7 @@ async function rebuildWarpProfile(){
 
 function selectWarpRegion(code){
   selectedWarpRegion = code || '';
-  renderWarpRegionPills();
+  renderWarpRegionQuickPills();
   rebuildWarpProfile();
 }
 
@@ -8487,8 +9492,9 @@ function onWarpOptionChange(){
 
 async function genWarp(){
   const confArea = document.getElementById('warpConf');
+  const clientTa = document.getElementById('warpClientViewer');
   confArea.value = '\u6B63\u5728\u5411 Cloudflare \u7533\u8BF7\u5168\u65B0 WARP \u8282\u70B9\u51ED\u8BC1\u2026';
-  document.getElementById('warpSingbox').value = '\u6B63\u5728\u7533\u8BF7 WARP \u914D\u7F6E\u2026';
+  if(clientTa) clientTa.value = '\u6B63\u5728\u751F\u6210\u56DB\u6B3E\u5B89\u5353\u5BA2\u6237\u7AEF\u4E13\u5C5E\u914D\u7F6E\u2026';
   warpLinkCache = '';
   document.getElementById('warpQr').removeAttribute('src');
   document.getElementById('warpQr').style.display = 'none';
@@ -8511,14 +9517,14 @@ async function genWarp(){
       applyWarpBundle(data);
       const entry = buildWarpHistoryPayload(data);
       await persistWarpHistoryRecord(entry, true);
-      showToast('\u5DF2\u751F\u6210 WARP \u4E0E\u65B0\u7248 sing-box \u914D\u7F6E\u5E76\u4FDD\u5B58\u5230\u5386\u53F2\u8BB0\u5F55');
+      showToast('\u5DF2\u751F\u6210 WARP \u4E0E\u5168\u90E8\u5BA2\u6237\u7AEF JSON\uFF0C\u5E76\u8FFD\u52A0\u4FDD\u5B58\u5230\u5386\u53F2\uFF08\u4E0D\u8986\u76D6\u65E7\u8282\u70B9\uFF09');
     }else{
       confArea.value = '\u751F\u6210\u5931\u8D25: ' + (data.error || '\u672A\u77E5\u9519\u8BEF');
-      document.getElementById('warpSingbox').value = '\u751F\u6210\u5931\u8D25\uFF0C\u8BF7\u67E5\u770B\u4E0A\u65B9\u9519\u8BEF\u4FE1\u606F\u5E76\u91CD\u8BD5\u3002';
+      if(clientTa) clientTa.value = '\u751F\u6210\u5931\u8D25\uFF0C\u8BF7\u67E5\u770B\u4E0A\u65B9\u9519\u8BEF\u4FE1\u606F\u5E76\u91CD\u8BD5\u3002';
     }
   }catch(e){
     confArea.value = '\u8BF7\u6C42\u51FA\u9519: ' + e.message;
-    document.getElementById('warpSingbox').value = '\u8BF7\u6C42\u5931\u8D25\uFF0C\u8BF7\u68C0\u67E5\u7F51\u7EDC\u540E\u91CD\u8BD5\u3002';
+    if(clientTa) clientTa.value = '\u8BF7\u6C42\u5931\u8D25\uFF0C\u8BF7\u68C0\u67E5\u7F51\u7EDC\u540E\u91CD\u8BD5\u3002';
   }
 }
 
@@ -8551,17 +9557,6 @@ function downloadWarpZip(){
   showToast('\u5DF2\u5F00\u59CB\u4E0B\u8F7D ' + zipName + '\uFF08\u5185\u542B ' + confName + '\uFF09');
 }
 
-function downloadWarpSingbox(){
-  const text = document.getElementById('warpSingbox')?.value || '';
-  if(!text || !text.trim().startsWith('{')){
-    showToast('\u8BF7\u5148\u6210\u529F\u751F\u6210 sing-box WARP \u914D\u7F6E');
-    return;
-  }
-  const filename = lastWarpFiles.singbox || 'beijihu-warp-singbox.json';
-  downloadBlob(new Blob([text], { type: 'application/json;charset=utf-8' }), filename);
-  showToast('\u5DF2\u5F00\u59CB\u4E0B\u8F7D ' + filename + '\uFF0C\u53EF\u5728\u5B89\u5353 SFA \u76F4\u63A5\u5BFC\u5165');
-}
-
 function copyWarpLink(){
   if(warpLinkCache){
     copyRawText(warpLinkCache, 'wireguard:// \u94FE\u63A5\u5DF2\u590D\u5236\uFF01');
@@ -8571,7 +9566,9 @@ function copyWarpLink(){
 }
 
 renderWarpAvoidPills();
-renderWarpRegionPills();
+renderWarpRegionQuickPills();
+renderActiveWarpClientViewer();
+renderActiveNodesClientViewer();
 syncWarpHistoryNow(false);
 
 async function updatePassword(){
@@ -8827,7 +9824,7 @@ function createApp({ connect: connect2, udpConnect = null, platform = "cloudflar
     const strictRegion = env.STRICT_REGION === "true" || env.STRICT_REGION === "1";
     const nat64 = runtimeSettings.nat64 || "";
     const dohUrl = env.DOH_URL || "";
-    const rawWsPath = env.WS_PATH || "";
+    const rawWsPath = runtimeSettings.wsPath || env.WS_PATH || "";
     const wsPath = rawWsPath ? rawWsPath.startsWith("/") ? rawWsPath : `/${rawWsPath}` : "";
     const adminBase = (env.ADMIN_PATH || "").replace(/\/+$/, "");
     const url = new URL(request.url);
@@ -8842,7 +9839,6 @@ function createApp({ connect: connect2, udpConnect = null, platform = "cloudflar
     }
     const host = runtimeSettings.domain || reqHost;
     const path = url.pathname;
-    const trojanPassword = env.TROJAN_PASSWORD || env.TUIC_PASSWORD || userID;
     const trojanPasswords = [...new Set([env.TROJAN_PASSWORD, env.TUIC_PASSWORD, userID].filter(Boolean))];
     const ssPassword = env.SS_PASSWORD || env.TROJAN_PASSWORD || env.TUIC_PASSWORD || userID;
     const ssPasswords = [...new Set([env.SS_PASSWORD, env.TROJAN_PASSWORD, env.TUIC_PASSWORD, userID].filter(Boolean))];
@@ -8881,25 +9877,34 @@ function createApp({ connect: connect2, udpConnect = null, platform = "cloudflar
       const subStrict = url.searchParams.get("strict") === "1" || strictRegion;
       const cdnParam = url.searchParams.get("cdn");
       const cdn = cdnParam ? normalizeCdnMode(cdnParam) : runtimeSettings.cdnMode || "cloudflare";
+      const echParam = url.searchParams.get("ech");
+      const enableEch = echParam === null ? Boolean(runtimeSettings.enableEch) : echParam === "1" || echParam === "true";
+      const randParam = url.searchParams.get("rand");
+      const randomPreferred = randParam === null ? Boolean(runtimeSettings.randomPreferred) : randParam === "1" || randParam === "true";
+      const networkInfo = detectClientNetwork(request);
       const isPlainHttpDocker = (env.DEPLOY_PLATFORM || platform) === "docker" && !runtimeSettings.domain && url.protocol === "http:" && Boolean(url.port);
+      const resolvedWsPath = wsPath ? runtimeSettings.disableEarlyData ? wsPath : normalizeWsPath(wsPath) : "";
       const body = buildSubscription(
         {
           uuid: subUuid,
           host,
-          password: trojanPassword || subUuid,
           ssPassword: ssPassword || subUuid,
           preferred: runtimeSettings.preferredIPs,
+          randomPreferred,
+          networkKey: networkInfo.key,
           cdn,
           tencentDomain: runtimeSettings.tencentDomain,
           tencentPreferredIPs: runtimeSettings.tencentPreferredIPs,
           aliyunDomain: runtimeSettings.aliyunDomain,
           aliyunPreferredIPs: runtimeSettings.aliyunPreferredIPs,
-          wsPath: wsPath ? normalizeWsPath(wsPath) : "",
+          wsPath: resolvedWsPath,
+          disableEarlyData: Boolean(runtimeSettings.disableEarlyData),
           count,
           region: regionFilter,
           regionExits,
           strictRegion: subStrict,
           enableFragment: runtimeSettings.enableFragment,
+          enableEch,
           includeNoTls: runtimeSettings.includeNoTls,
           upstreamProxy,
           ...isPlainHttpDocker ? { directPort: Number(url.port), directTls: false } : {}
@@ -8909,6 +9914,7 @@ function createApp({ connect: connect2, udpConnect = null, platform = "cloudflar
       return new Response(body, {
         headers: {
           "content-type": "text/plain;charset=utf-8",
+          "cache-control": "no-store",
           "profile-update-interval": "6",
           "subscription-userinfo": "upload=0; download=0; total=0",
           "x-robots-tag": "noindex, nofollow"
@@ -8917,7 +9923,6 @@ function createApp({ connect: connect2, udpConnect = null, platform = "cloudflar
     }
     const ctx = {
       userID,
-      trojanPassword,
       ssPassword,
       host,
       reqHost,
@@ -8946,7 +9951,6 @@ function createApp({ connect: connect2, udpConnect = null, platform = "cloudflar
   async function handleAdmin(request, env, url, route, base, ctx) {
     const {
       userID,
-      trojanPassword,
       ssPassword,
       host,
       reqHost,
@@ -9004,24 +10008,29 @@ function createApp({ connect: connect2, udpConnect = null, platform = "cloudflar
         const regionFilter = url.searchParams.get("region") || "";
         const cdnParam = url.searchParams.get("cdn");
         const cdn = cdnParam ? normalizeCdnMode(cdnParam) : runtimeSettings.cdnMode || "cloudflare";
+        const networkInfo = detectClientNetwork(request);
         const isPlainHttpDocker = activePlatform === "docker" && !runtimeSettings.domain && url.protocol === "http:" && Boolean(url.port);
+        const resolvedWsPath = wsPath ? runtimeSettings.disableEarlyData ? wsPath : normalizeWsPath(wsPath) : "";
         const cfg = {
           uuid,
           host,
-          password: trojanPassword || uuid,
           ssPassword: ssPassword || uuid,
           preferred: runtimeSettings.preferredIPs,
+          randomPreferred: Boolean(runtimeSettings.randomPreferred),
+          networkKey: networkInfo.key,
           cdn,
           tencentDomain: runtimeSettings.tencentDomain,
           tencentPreferredIPs: runtimeSettings.tencentPreferredIPs,
           aliyunDomain: runtimeSettings.aliyunDomain,
           aliyunPreferredIPs: runtimeSettings.aliyunPreferredIPs,
-          wsPath: wsPath ? normalizeWsPath(wsPath) : "",
+          wsPath: resolvedWsPath,
+          disableEarlyData: Boolean(runtimeSettings.disableEarlyData),
           count,
           region: regionFilter,
           regionExits,
           strictRegion,
           enableFragment: runtimeSettings.enableFragment,
+          enableEch: Boolean(runtimeSettings.enableEch),
           includeNoTls: runtimeSettings.includeNoTls,
           upstreamProxy,
           ...isPlainHttpDocker ? { directPort: Number(url.port), directTls: false } : {}
@@ -9032,6 +10041,7 @@ function createApp({ connect: connect2, udpConnect = null, platform = "cloudflar
           platform: activePlatform,
           host,
           cdn,
+          detectedNetwork: networkInfo,
           runtimeSettings,
           storageHealth,
           builtinProxyIPs: BUILTIN_PROXYIPS,
@@ -9039,6 +10049,9 @@ function createApp({ connect: connect2, udpConnect = null, platform = "cloudflar
           regions: summarizeRegions(regionExits),
           singbox: buildSingboxOutbounds(cfg),
           singboxClientConfig: buildSingboxClientConfig(cfg),
+          karingClientConfig: buildKaringClientConfig(cfg),
+          nekoboxClientConfig: buildNekoboxClientConfig(cfg),
+          v2rayngClientConfig: buildV2rayngClientConfig(cfg),
           ssSingbox: buildSingboxShadowsocksOutbounds(cfg),
           ssClash: buildClashShadowsocksProxies(cfg),
           clash: buildClashMetaProxies(cfg)
@@ -9111,12 +10124,18 @@ function createApp({ connect: connect2, udpConnect = null, platform = "cloudflar
         try {
           const regionExits = await loadRegionExits(env);
           const udpRelaySupported = Boolean(udpConnect);
+          const rawPref = String(runtimeSettings.preferredIPs || "").trim();
+          const parsedPref = parsePreferred(rawPref);
+          const tunnelServer = /^(?:direct|host)$/i.test(rawPref) ? host : parsedPref.length > 0 ? parsedPref[0].addr : activePlatform === "cloudflare" ? DEFAULT_PREFERRED[0].addr : host;
+          const tunnelWsPath = wsPath ? runtimeSettings.disableEarlyData ? wsPath : normalizeWsPath(wsPath) : runtimeSettings.disableEarlyData ? "/" : "/?ed=2560";
           const tunnel = {
             uuid: userID,
             host,
-            server: host,
+            server: tunnelServer,
             port: 443,
-            wsPath: wsPath ? normalizeWsPath(wsPath) : "/?ed=2560"
+            wsPath: tunnelWsPath,
+            disableEarlyData: Boolean(runtimeSettings.disableEarlyData),
+            enableEch: Boolean(runtimeSettings.enableEch)
           };
           if (request.method === "POST") {
             const body = await request.json().catch(() => ({}));
@@ -9217,7 +10236,7 @@ function createApp({ connect: connect2, udpConnect = null, platform = "cloudflar
               const res2 = await syncWarpHistory(env, clientItems);
               return json({ ok: true, storageConnected: Boolean(env.DB || env.KV), ...res2 });
             }
-            const res = await saveWarpHistoryItem(env, body?.item || body);
+            const res = await saveWarpHistoryItem(env, body?.item || body, body?.items);
             return json({ ok: true, storageConnected: Boolean(env.DB || env.KV), ...res });
           } catch (err) {
             return json({ ok: false, error: String(err?.message || err) }, { status: 400 });
@@ -9244,7 +10263,6 @@ function createApp({ connect: connect2, udpConnect = null, platform = "cloudflar
         return html(
           panelPage({
             uuid: userID,
-            trojanPassword,
             ssPassword,
             host,
             reqHost,

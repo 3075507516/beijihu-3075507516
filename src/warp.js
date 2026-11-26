@@ -1,10 +1,12 @@
 // Creates a real Cloudflare WARP WireGuard profile by registering a fresh
 // client public key with Cloudflare's WARP registration API, with support for:
-//   - WireGuard over HTTPS/TLS 1.3 + WebSocket (TCP 443) tunneling (sing-box 1.11+ detour)
-//   - Multi-country landing IP selection matching VLESS region exits (`?region=US/JP/...`)
+//   - WireGuard over HTTPS/TLS 1.3 + WebSocket (TCP 443) tunneling
+//   - Genuine multi-country landing IP routing (`?region=US/JP/...`) without WARP UDP loop
+//   - Separate client JSON builders: sing-box (1.12–1.14+), Karing, NekoBox (NB4A), v2rayNG (Xray)
 import qrcode from 'qrcode-generator';
 import { POPULAR_REGIONS, getRegionMeta, normalizeRegionCode, parseAvoidRegions, parseRegionExitSpec } from './regions.js';
-import { buildRegionWsPath } from './nodes.js';
+import { DEFAULT_ECH_CONFIG, buildRegionWsPath } from './nodes.js';
+import { parseUpstreamProxy } from './vless-core.js';
 
 export const WARP_ENDPOINTS = [
   'engage.cloudflareclient.com:2408',
@@ -98,7 +100,14 @@ function splitEndpointHostPort(endpoint, defaultPort = 2408) {
   return { server: s, port: defaultPort };
 }
 
-function buildConf({ privateKey, v4, v6, peerPublicKey, endpoint, presharedKey = '', mtu = 1280, dns = '1.1.1.1, 2606:4700:4700::1111' }) {
+function isIpAddress(host) {
+  const clean = String(host || '').replace(/^\[|\]$/g, '').trim();
+  if (!clean) return false;
+  if (/^\d{1,3}(?:\.\d{1,3}){3}$/.test(clean)) return true;
+  return clean.includes(':');
+}
+
+function buildConf({ privateKey, v4, v6, peerPublicKey, endpoint, presharedKey = '', mtu = 1280, dns = '8.8.8.8, 1.1.1.1' }) {
   const addresses = [v4, v6].filter(Boolean).join(', ');
   const lines = [
     '[Interface]',
@@ -118,7 +127,17 @@ function buildConf({ privateKey, v4, v6, peerPublicKey, endpoint, presharedKey =
   return lines.join('\n');
 }
 
-function buildVlessWssTls13Outbound({ uuid, host, server = '', port = 443, wsPath = '/?ed=2560', tag = WSS_TUNNEL_TAG }) {
+function buildVlessWssTls13Outbound({
+  uuid,
+  host,
+  server = '',
+  port = 443,
+  wsPath = '/?ed=2560',
+  tag = WSS_TUNNEL_TAG,
+  enableEch = false,
+  omitEarlyData = false,
+  includeDomainResolver = true,
+}) {
   const cleanHost = String(host || '').trim() || 'your-domain.example.com';
   const targetServer = String(server || '').trim() || cleanHost;
   const path = wsPath.startsWith('/') ? wsPath : `/${wsPath}`;
@@ -128,32 +147,50 @@ function buildVlessWssTls13Outbound({ uuid, host, server = '', port = 443, wsPat
     server: targetServer,
     server_port: Number(port) || 443,
     uuid: uuid || '00000000-0000-4000-8000-000000000000',
-    ...(!isIpAddress(targetServer) ? { domain_resolver: 'direct-dns' } : {}),
+    ...(includeDomainResolver && !isIpAddress(targetServer) ? { domain_resolver: 'direct-dns' } : {}),
     tls: {
       enabled: true,
       server_name: cleanHost,
       alpn: ['http/1.1'],
       min_version: '1.3',
       utls: { enabled: true, fingerprint: 'chrome' },
+      ...(enableEch ? { ech: { enabled: true } } : {}),
     },
     transport: {
       type: 'ws',
       path,
       headers: { Host: cleanHost },
-      max_early_data: 2560,
-      early_data_header_name: 'Sec-WebSocket-Protocol',
+      ...(!omitEarlyData
+        ? {
+            max_early_data: 2560,
+            early_data_header_name: 'Sec-WebSocket-Protocol',
+          }
+        : {}),
     },
   };
 }
 
-function isIpAddress(host) {
-  const clean = String(host || '').replace(/^\[|\]$/g, '').trim();
-  if (!clean) return false;
-  if (/^\d{1,3}(?:\.\d{1,3}){3}$/.test(clean)) return true;
-  return clean.includes(':');
+function buildChainedCountryExitOutbound(regionCode, regionExits = {}, baseDetourTag = '') {
+  const raw = (regionExits && regionExits[regionCode]) || '';
+  if (!raw) return null;
+  const spec = parseRegionExitSpec(raw);
+  if (!spec.upstreamProxy) return null;
+  const parsed = parseUpstreamProxy(spec.upstreamProxy);
+  if (!parsed) return null;
+  const tag = `落地-${regionCode}-出口`;
+  const outbound = {
+    type: parsed.type === 'http' ? 'http' : 'socks',
+    tag,
+    server: parsed.host,
+    server_port: Number(parsed.port) || 1080,
+    ...(parsed.username ? { username: parsed.username } : {}),
+    ...(parsed.password ? { password: parsed.password } : {}),
+    ...(baseDetourTag ? { detour: baseDetourTag } : {}),
+  };
+  return outbound;
 }
 
-function buildSingbox({
+function prepareWarpRoutingPlan({
   privateKey,
   v4,
   v6,
@@ -171,103 +208,197 @@ function buildSingbox({
 }) {
   const { server, port: serverPort } = splitEndpointHostPort(endpoint, 2408);
   const useDetour = Boolean(wssTunnel && tunnel && tunnel.host && tunnel.uuid);
-  const attachEndpointDetour = Boolean(useDetour && udpRelaySupported !== false);
   const avoidList = parseAvoidRegions(avoidRegions);
   const regionCode = normalizeRegionCode(region);
   const regionMeta = regionCode ? getRegionMeta(regionCode) : null;
+  const omitEarlyData = Boolean(tunnel?.disableEarlyData);
+  const enableEch = Boolean(tunnel?.enableEch);
   const tunnelTag = regionMeta ? `${WSS_TUNNEL_TAG}-${regionMeta.code}` : WSS_TUNNEL_TAG;
   const tunnelWsPath = buildRegionWsPath(
-    tunnel?.wsPath || '/?ed=2560',
+    tunnel?.wsPath || (omitEarlyData ? '/' : '/?ed=2560'),
     regionCode,
     strictRegion && Boolean(regionCode),
-    { avoidRegions: regionMeta ? [] : avoidList },
+    {
+      avoidRegions: regionMeta ? [] : avoidList,
+      omitEarlyData,
+    },
   );
 
   // When WARP is in default smart routing (!regionMeta) with avoidRegions configured,
-  // find any non-avoided configured regional exits so sing-box can cleanly bypass avoided countries.
+  // expose non-avoided configured regional exits so clients can cleanly bypass avoided countries.
   const nonAvoidedExits =
     !regionMeta && avoidList.length > 0 && regionExits
       ? POPULAR_REGIONS.filter((r) => Boolean(regionExits[r.code]) && !avoidList.includes(r.code))
       : [];
   const primaryNonAvoidedTag =
     nonAvoidedExits.length > 0 ? `${WSS_TUNNEL_TAG}-${nonAvoidedExits[0].code}` : '';
-  const activeDetourTag = primaryNonAvoidedTag || tunnelTag;
 
+  // IMPORTANT FIX for WireGuard + landing IP:
+  // Never loop wgEndpoint.detour back into 北极狐-WSS-TLS13-443-${CC} when a target country IS chosen,
+  // because WARP UDP packets routed into CF WARP still exit at WARP's colocation IP instead of EXIT_${CC}
+  // (and fail outright on CF Workers/Pages where UDP sockets are disallowed).
+  // Attach wgEndpoint.detour ONLY in pure WARP mode (!regionMeta) on UDP-capable runtimes.
+  const attachEndpointDetour = Boolean(useDetour && !regionMeta && udpRelaySupported !== false);
+  const wgDetourTag = attachEndpointDetour ? (primaryNonAvoidedTag || tunnelTag) : undefined;
+
+  // Optional direct proxy chain when user disabled WSS tunnel but still requested a country exit
+  const directChainedExit =
+    !useDetour && regionMeta ? buildChainedCountryExitOutbound(regionMeta.code, regionExits, name) : null;
+
+  return {
+    server,
+    serverPort,
+    privateKey,
+    v4,
+    v6,
+    peerPublicKey,
+    reserved,
+    name,
+    useDetour,
+    attachEndpointDetour,
+    wgDetourTag,
+    avoidList,
+    regionCode,
+    regionMeta,
+    omitEarlyData,
+    enableEch,
+    tunnelTag,
+    tunnelWsPath,
+    nonAvoidedExits,
+    primaryNonAvoidedTag,
+    directChainedExit,
+    tunnel,
+  };
+}
+
+function buildModernProfile({
+  plan,
+  includeMixedInbound = false,
+  selectorPrefix = '',
+}) {
   const wgEndpoint = {
     type: 'wireguard',
-    tag: name,
+    tag: plan.name,
     system: false,
     mtu: 1280,
-    address: [v4, v6].filter(Boolean),
-    private_key: privateKey,
+    address: [plan.v4, plan.v6].filter(Boolean),
+    private_key: plan.privateKey,
     peers: [
       {
-        address: server,
-        port: serverPort,
-        public_key: peerPublicKey,
+        address: plan.server,
+        port: plan.serverPort,
+        public_key: plan.peerPublicKey,
         allowed_ips: ['0.0.0.0/0', '::/0'],
         persistent_keepalive_interval: 25,
-        reserved,
+        reserved: plan.reserved,
       },
     ],
-    ...(!isIpAddress(server) ? { domain_resolver: 'direct-dns' } : {}),
-    ...(attachEndpointDetour ? { detour: activeDetourTag } : {}),
+    ...(!isIpAddress(plan.server) ? { domain_resolver: 'direct-dns' } : {}),
+    ...(plan.wgDetourTag ? { detour: plan.wgDetourTag } : {}),
   };
 
   const outbounds = [];
   const tunnelTags = [];
-  if (useDetour) {
-    for (const r of nonAvoidedExits) {
+  if (plan.useDetour) {
+    for (const r of plan.nonAvoidedExits) {
       const rTag = `${WSS_TUNNEL_TAG}-${r.code}`;
       tunnelTags.push(rTag);
       outbounds.push(
         buildVlessWssTls13Outbound({
-          uuid: tunnel.uuid,
-          host: tunnel.host,
-          server: tunnel.server || tunnel.host,
-          port: tunnel.port || 443,
-          wsPath: buildRegionWsPath(tunnel?.wsPath || '/?ed=2560', r.code, false),
+          uuid: plan.tunnel.uuid,
+          host: plan.tunnel.host,
+          server: plan.tunnel.server || plan.tunnel.host,
+          port: plan.tunnel.port || 443,
+          wsPath: buildRegionWsPath(
+            plan.tunnel?.wsPath || (plan.omitEarlyData ? '/' : '/?ed=2560'),
+            r.code,
+            false,
+            { omitEarlyData: plan.omitEarlyData },
+          ),
           tag: rTag,
+          enableEch: plan.enableEch,
+          omitEarlyData: plan.omitEarlyData,
         }),
       );
     }
-    tunnelTags.push(tunnelTag);
+    tunnelTags.push(plan.tunnelTag);
     outbounds.push(
       buildVlessWssTls13Outbound({
-        uuid: tunnel.uuid,
-        host: tunnel.host,
-        server: tunnel.server || tunnel.host,
-        port: tunnel.port || 443,
-        wsPath: tunnelWsPath,
-        tag: tunnelTag,
+        uuid: plan.tunnel.uuid,
+        host: plan.tunnel.host,
+        server: plan.tunnel.server || plan.tunnel.host,
+        port: plan.tunnel.port || 443,
+        wsPath: plan.tunnelWsPath,
+        tag: plan.tunnelTag,
+        enableEch: plan.enableEch,
+        omitEarlyData: plan.omitEarlyData,
       }),
     );
   }
+  if (plan.directChainedExit) {
+    outbounds.push(plan.directChainedExit);
+  }
   outbounds.push({ type: 'direct', tag: 'direct' });
 
-  // Build selector when country routing OR avoid-country filtering is active,
-  // or when Cloudflare platform requires safe switching between Direct WARP and TCP-443 WSS.
-  const needsSelector = Boolean(useDetour && (regionMeta || avoidList.length > 0 || !attachEndpointDetour));
-  const finalOutbound = needsSelector ? `${name} · 切换控制` : name;
+  const needsSelector = Boolean(
+    (plan.useDetour && (plan.regionMeta || plan.avoidList.length > 0 || !plan.attachEndpointDetour)) ||
+      plan.directChainedExit,
+  );
+  const selectorTag = `${selectorPrefix}${plan.name} · 切换控制`;
+  const finalOutbound = needsSelector ? selectorTag : plan.name;
+
   if (needsSelector) {
-    const preferTunnelDefault = Boolean(!attachEndpointDetour && (regionMeta || avoidList.length > 0));
-    const selectorList = preferTunnelDefault
-      ? [...tunnelTags, name]
-      : [name, ...tunnelTags];
+    let selectorList;
+    let defaultTag;
+    if (plan.directChainedExit) {
+      selectorList = [plan.directChainedExit.tag, plan.name];
+      defaultTag = plan.directChainedExit.tag;
+    } else if (plan.regionMeta) {
+      // Country landing selected: default directly to the country's VLESS WSS landing outbound so IP actually switches!
+      selectorList = [...tunnelTags, plan.name];
+      defaultTag = plan.tunnelTag;
+    } else if (!plan.attachEndpointDetour && plan.avoidList.length > 0) {
+      selectorList = [...tunnelTags, plan.name];
+      defaultTag = tunnelTags[0];
+    } else {
+      selectorList = [plan.name, ...tunnelTags];
+      defaultTag = plan.name;
+    }
     outbounds.unshift({
       type: 'selector',
-      tag: finalOutbound,
+      tag: selectorTag,
       outbounds: selectorList,
-      default: preferTunnelDefault ? tunnelTags[0] : name,
+      default: defaultTag,
     });
   }
 
   const bootstrapDomains = [
-    ...new Set([server, useDetour ? tunnel.host : ''].filter((h) => h && !isIpAddress(h))),
+    ...new Set(
+      [
+        plan.server,
+        plan.useDetour ? plan.tunnel.host : '',
+        plan.useDetour && plan.tunnel.server ? plan.tunnel.server : '',
+      ].filter((h) => h && !isIpAddress(h)),
+    ),
   ];
   const dnsRules = [];
   if (bootstrapDomains.length) {
     dnsRules.push({ domain: bootstrapDomains, action: 'route', server: 'direct-dns' });
+  }
+
+  const inbounds = [
+    {
+      type: 'tun',
+      tag: 'tun-in',
+      address: ['172.19.0.1/30', 'fdfe:dcba:9876::1/126'],
+      mtu: 1400,
+      auto_route: true,
+      strict_route: false,
+      stack: 'mixed',
+    },
+  ];
+  if (includeMixedInbound) {
+    inbounds.push({ type: 'mixed', tag: 'mixed-in', listen: '127.0.0.1', listen_port: 2080 });
   }
 
   return JSON.stringify(
@@ -278,7 +409,7 @@ function buildSingbox({
           {
             tag: 'wg-doh',
             type: 'https',
-            server: '1.1.1.1',
+            server: '8.8.8.8',
             server_port: 443,
             path: '/dns-query',
             detour: finalOutbound,
@@ -292,17 +423,7 @@ function buildSingbox({
         final: 'wg-doh',
         strategy: 'prefer_ipv4',
       },
-      inbounds: [
-        {
-          type: 'tun',
-          tag: 'tun-in',
-          address: ['172.19.0.1/30', 'fdfe:dcba:9876::1/126'],
-          mtu: 1400,
-          auto_route: true,
-          strict_route: false,
-          stack: 'mixed',
-        },
-      ],
+      inbounds,
       endpoints: [wgEndpoint],
       outbounds,
       route: {
@@ -314,6 +435,280 @@ function buildSingbox({
         default_domain_resolver: 'direct-dns',
         final: finalOutbound,
         auto_detect_interface: true,
+      },
+    },
+    null,
+    2,
+  );
+}
+
+/**
+ * 1. [sing-box 1.12–1.14+] Modern WARP + Multi-country Landing JSON
+ */
+function buildSingbox(renderProfile) {
+  const plan = prepareWarpRoutingPlan(renderProfile);
+  return buildModernProfile({ plan, includeMixedInbound: false, selectorPrefix: '' });
+}
+
+/**
+ * 2. [Karing] Dedicated Android Karing JSON (sing-box kernel with TUN + Mixed 2080)
+ */
+function buildWarpKaringConfig(renderProfile) {
+  const plan = prepareWarpRoutingPlan(renderProfile);
+  return buildModernProfile({ plan, includeMixedInbound: true, selectorPrefix: 'Karing-' });
+}
+
+/**
+ * 3. [NekoBox for Android (NB4A)] Legacy-safe sing-box JSON (WireGuard inside outbounds + address DNS)
+ */
+function buildWarpNekoboxConfig(renderProfile) {
+  const plan = prepareWarpRoutingPlan(renderProfile);
+
+  const wgOutbound = {
+    type: 'wireguard',
+    tag: plan.name,
+    server: plan.server,
+    server_port: plan.serverPort,
+    local_address: [plan.v4, plan.v6].filter(Boolean),
+    private_key: plan.privateKey,
+    peer_public_key: plan.peerPublicKey,
+    reserved: plan.reserved,
+    mtu: 1280,
+    ...(plan.wgDetourTag ? { detour: plan.wgDetourTag } : {}),
+  };
+
+  const outbounds = [wgOutbound];
+  const tunnelTags = [];
+  if (plan.useDetour) {
+    for (const r of plan.nonAvoidedExits) {
+      const rTag = `${WSS_TUNNEL_TAG}-${r.code}`;
+      tunnelTags.push(rTag);
+      outbounds.push(
+        buildVlessWssTls13Outbound({
+          uuid: plan.tunnel.uuid,
+          host: plan.tunnel.host,
+          server: plan.tunnel.server || plan.tunnel.host,
+          port: plan.tunnel.port || 443,
+          wsPath: buildRegionWsPath(
+            plan.tunnel?.wsPath || (plan.omitEarlyData ? '/' : '/?ed=2560'),
+            r.code,
+            false,
+            { omitEarlyData: plan.omitEarlyData },
+          ),
+          tag: rTag,
+          enableEch: plan.enableEch,
+          omitEarlyData: plan.omitEarlyData,
+          includeDomainResolver: false,
+        }),
+      );
+    }
+    tunnelTags.push(plan.tunnelTag);
+    outbounds.push(
+      buildVlessWssTls13Outbound({
+        uuid: plan.tunnel.uuid,
+        host: plan.tunnel.host,
+        server: plan.tunnel.server || plan.tunnel.host,
+        port: plan.tunnel.port || 443,
+        wsPath: plan.tunnelWsPath,
+        tag: plan.tunnelTag,
+        enableEch: plan.enableEch,
+        omitEarlyData: plan.omitEarlyData,
+        includeDomainResolver: false,
+      }),
+    );
+  }
+  if (plan.directChainedExit) {
+    outbounds.push(plan.directChainedExit);
+  }
+
+  const needsSelector = Boolean(
+    (plan.useDetour && (plan.regionMeta || plan.avoidList.length > 0 || !plan.attachEndpointDetour)) ||
+      plan.directChainedExit,
+  );
+  const selectorTag = `NekoBox-${plan.name}`;
+  const finalOutbound = needsSelector ? selectorTag : plan.name;
+  if (needsSelector) {
+    let selectorList;
+    let defaultTag;
+    if (plan.directChainedExit) {
+      selectorList = [plan.directChainedExit.tag, plan.name];
+      defaultTag = plan.directChainedExit.tag;
+    } else if (plan.regionMeta) {
+      selectorList = [...tunnelTags, plan.name];
+      defaultTag = plan.tunnelTag;
+    } else if (!plan.attachEndpointDetour && plan.avoidList.length > 0) {
+      selectorList = [...tunnelTags, plan.name];
+      defaultTag = tunnelTags[0];
+    } else {
+      selectorList = [plan.name, ...tunnelTags];
+      defaultTag = plan.name;
+    }
+    outbounds.unshift({
+      type: 'selector',
+      tag: selectorTag,
+      outbounds: selectorList,
+      default: defaultTag,
+    });
+  }
+  outbounds.push({ type: 'direct', tag: 'direct' });
+  outbounds.push({ type: 'dns', tag: 'dns-out' });
+  outbounds.push({ type: 'block', tag: 'block' });
+
+  return JSON.stringify(
+    {
+      log: { level: 'warn' },
+      dns: {
+        servers: [
+          {
+            tag: 'remote-dns',
+            address: 'https://8.8.8.8/dns-query',
+            detour: finalOutbound,
+          },
+          {
+            tag: 'local-dns',
+            address: 'local',
+            detour: 'direct',
+          },
+        ],
+        rules: [{ outbound: 'any', server: 'local-dns' }],
+        final: 'remote-dns',
+        strategy: 'prefer_ipv4',
+      },
+      inbounds: [
+        {
+          type: 'tun',
+          tag: 'tun-in',
+          inet4_address: '172.19.0.1/30',
+          mtu: 1400,
+          auto_route: true,
+          strict_route: false,
+          stack: 'system',
+          sniff: true,
+        },
+        { type: 'mixed', tag: 'mixed-in', listen: '127.0.0.1', listen_port: 2080, sniff: true },
+      ],
+      outbounds,
+      route: {
+        rules: [
+          { protocol: 'dns', outbound: 'dns-out' },
+          { ip_is_private: true, outbound: 'direct' },
+        ],
+        final: finalOutbound,
+        auto_detect_interface: true,
+      },
+    },
+    null,
+    2,
+  );
+}
+
+/**
+ * 4. [v2rayNG / Xray-core] Pure Xray JSON with WireGuard outbound + optional Country VLESS WSS outbound
+ */
+function buildWarpV2rayngConfig(renderProfile) {
+  const plan = prepareWarpRoutingPlan(renderProfile);
+  const wgOutbound = {
+    tag: plan.name,
+    protocol: 'wireguard',
+    settings: {
+      secretKey: plan.privateKey,
+      address: [plan.v4, plan.v6].filter(Boolean),
+      peers: [
+        {
+          publicKey: plan.peerPublicKey,
+          allowedIPs: ['0.0.0.0/0', '::/0'],
+          endpoint: `${plan.server}:${plan.serverPort}`,
+          keepAlive: 25,
+        },
+      ],
+      reserved: plan.reserved,
+      mtu: 1280,
+    },
+  };
+
+  const outbounds = [];
+  let activeTag = plan.name;
+
+  if (plan.useDetour) {
+    const vlessTag = plan.tunnelTag;
+    const cleanHost = String(plan.tunnel.host || '').trim() || 'your-domain.example.com';
+    const targetServer = String(plan.tunnel.server || '').trim() || cleanHost;
+    const vlessOutbound = {
+      tag: vlessTag,
+      protocol: 'vless',
+      settings: {
+        vnext: [
+          {
+            address: targetServer,
+            port: Number(plan.tunnel.port) || 443,
+            users: [{ id: plan.tunnel.uuid, encryption: 'none' }],
+          },
+        ],
+      },
+      streamSettings: {
+        network: 'ws',
+        security: 'tls',
+        tlsSettings: {
+          serverName: cleanHost,
+          allowInsecure: false,
+          fingerprint: 'chrome',
+          alpn: ['http/1.1'],
+          ...(plan.enableEch ? { echConfigList: DEFAULT_ECH_CONFIG } : {}),
+        },
+        wsSettings: {
+          path: plan.tunnelWsPath,
+          host: cleanHost,
+          headers: { Host: cleanHost },
+        },
+      },
+    };
+    if (plan.regionMeta || !plan.attachEndpointDetour) {
+      outbounds.push(vlessOutbound, wgOutbound);
+      activeTag = vlessTag;
+    } else {
+      outbounds.push(wgOutbound, vlessOutbound);
+      activeTag = plan.name;
+    }
+  } else {
+    outbounds.push(wgOutbound);
+  }
+
+  outbounds.push(
+    { tag: 'direct', protocol: 'freedom', settings: {} },
+    { tag: 'block', protocol: 'blackhole', settings: {} },
+  );
+
+  return JSON.stringify(
+    {
+      log: { loglevel: 'warning' },
+      dns: {
+        servers: ['https+local://8.8.8.8/dns-query', 'localhost'],
+      },
+      inbounds: [
+        {
+          tag: 'socks-in',
+          port: 10808,
+          listen: '127.0.0.1',
+          protocol: 'socks',
+          sniffing: { enabled: true, destOverride: ['http', 'tls'] },
+          settings: { auth: 'noauth', udp: true },
+        },
+        {
+          tag: 'http-in',
+          port: 10809,
+          listen: '127.0.0.1',
+          protocol: 'http',
+          sniffing: { enabled: true, destOverride: ['http', 'tls'] },
+          settings: { allowTransparent: false },
+        },
+      ],
+      outbounds,
+      routing: {
+        domainStrategy: 'IPIfNonMatch',
+        rules: [
+          { type: 'field', ip: ['geoip:private'], outboundTag: 'direct' },
+          { type: 'field', port: '0-65535', outboundTag: activeTag },
+        ],
       },
     },
     null,
@@ -374,8 +769,8 @@ function buildRegionSummary(region, regionExits = {}, strictRegion = false, avoi
 }
 
 /**
- * Rebuild complete WireGuard / sing-box / QR configs from an existing WARP credential
- * when switching target landing country, avoidRegions, or WSS tunnel mode without re-registering.
+ * Rebuild complete WireGuard / sing-box / Karing / NekoBox / v2rayNG / QR configs
+ * from an existing WARP credential when switching landing country or options.
  */
 export function buildWarpProfileBundle(profile, options = {}) {
   const endpoint = WARP_ENDPOINTS.includes(options.endpoint || profile?.endpoint)
@@ -425,6 +820,9 @@ export function buildWarpProfileBundle(profile, options = {}) {
   const confFileName = `bjh-warp${safeSuffix}.conf`;
   const zipFileName = `bjh-warp${safeSuffix}.zip`;
   const singboxFileName = `beijihu-warp-singbox${safeSuffix}.json`;
+  const karingFileName = `beijihu-warp-karing${safeSuffix}.json`;
+  const nekoboxFileName = `beijihu-warp-nekobox${safeSuffix}.json`;
+  const v2rayngFileName = `beijihu-warp-v2rayng${safeSuffix}.json`;
 
   return {
     name,
@@ -442,9 +840,15 @@ export function buildWarpProfileBundle(profile, options = {}) {
     confFileName,
     zipFileName,
     singboxFileName,
+    karingFileName,
+    nekoboxFileName,
+    v2rayngFileName,
     conf,
     wireguardConf: conf,
     singbox: buildSingbox(renderProfile),
+    karing: buildWarpKaringConfig(renderProfile),
+    nekobox: buildWarpNekoboxConfig(renderProfile),
+    v2rayng: buildWarpV2rayngConfig(renderProfile),
     link,
     wireguardLink: link,
     qrSvg: buildQrSvg(conf),

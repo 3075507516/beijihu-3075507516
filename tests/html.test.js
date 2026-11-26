@@ -22,7 +22,7 @@ test('login and panel render the supplied avatar and accessible light-theme cont
   }
 });
 
-test('panel exposes Shadowsocks tab, sing-box client config, and removes legacy SOCKS list', () => {
+test('panel exposes Shadowsocks tab, separated Android client JSON viewers, and removes legacy SOCKS & Trojan UI', () => {
   const panel = panelPage({
     uuid: '86c50e3a-5b87-49dd-bd20-03c7f2735e40',
     host: 'panel.example.com',
@@ -32,13 +32,17 @@ test('panel exposes Shadowsocks tab, sing-box client config, and removes legacy 
   assert.match(panel, /一键复制 \.conf/);
   assert.match(panel, /id="tab-ss"/);
   assert.match(panel, /id="ssNodeList"/);
-  assert.match(panel, /id="singboxClientJson"/);
+  assert.match(panel, /id="nodesClientSelectorBar"/);
+  assert.match(panel, /id="nodesClientViewer"/);
+  assert.match(panel, /id="warpClientSelectorBar"/);
+  assert.match(panel, /id="warpClientViewer"/);
   assert.match(panel, /const SS_KEY_HEX=/);
+  assert.doesNotMatch(panel, /const TROJAN_HASH=/);
   assert.doesNotMatch(panel, /socksNodeList/);
   assert.doesNotMatch(panel, /onlyBest/);
 });
 
-test('panel includes 10 built-in PROXYIPs, KV/DB health indicators, WARP region selector, and removes multi-country WG pool', () => {
+test('panel includes 10 built-in PROXYIPs, KV/DB health indicators, collapsible sections, ECH, random preferred, and WARP region selector', () => {
   const workersPanel = panelPage({
     uuid: '86c50e3a-5b87-49dd-bd20-03c7f2735e40',
     host: 'demo.workers.dev',
@@ -50,6 +54,8 @@ test('panel includes 10 built-in PROXYIPs, KV/DB health indicators, WARP region 
       proxyIP: '203.0.113.99:443',
       nat64: 'true',
       enableFragment: true,
+      enableEch: true,
+      randomPreferred: true,
       includeNoTls: true,
       warpRegion: 'JP',
     },
@@ -71,7 +77,6 @@ test('panel includes 10 built-in PROXYIPs, KV/DB health indicators, WARP region 
   assert.match(workersPanel, /saveChinaSettings/);
   assert.match(workersPanel, /请务必绑定自定义域名/);
   assert.match(workersPanel, /203\.0\.113\.10:443#clean/);
-  assert.match(workersPanel, /const TROJAN_HASH=/);
   assert.match(workersPanel, /id="protoFilterBar"/);
   assert.match(workersPanel, /id="subTypeSelect"/);
   assert.match(workersPanel, /id="xrayVisionJson"/);
@@ -80,18 +85,29 @@ test('panel includes 10 built-in PROXYIPs, KV/DB health indicators, WARP region 
   assert.match(workersPanel, /id="dbStatusDot"/);
   assert.match(workersPanel, /KV 已连接 \(3ms\)/);
   assert.match(workersPanel, /refreshStorageHealth/);
+  assert.match(workersPanel, /id="envInfoDetails"/);
+  assert.match(workersPanel, /id="quickEchToggle"/);
+  assert.match(workersPanel, /id="quickRandomToggle"/);
+  assert.match(workersPanel, /id="subRefreshNotice"/);
   assert.match(workersPanel, /id="warpRegionSelect"/);
+  assert.match(workersPanel, /id="warpRegionQuickPills"/);
   assert.match(workersPanel, /id="warpStrictRegion"/);
   assert.match(workersPanel, /selectWarpRegion/);
   assert.match(workersPanel, /downloadWarpConf/);
   assert.match(workersPanel, /downloadWarpZip/);
-  assert.match(workersPanel, /downloadWarpSingbox/);
+  assert.match(workersPanel, /downloadActiveWarpClientJson/);
+  assert.match(workersPanel, /downloadActiveNodesClientJson/);
   assert.match(workersPanel, /buildClientZipArchive/);
-  assert.match(workersPanel, /sing-box for Android/);
+  assert.match(workersPanel, /sing-box \(SFA 1\.12/);
+  assert.match(workersPanel, /Karing/);
+  assert.match(workersPanel, /NekoBox/);
+  assert.match(workersPanel, /v2rayNG/);
   assert.match(workersPanel, /WireGuard vs\. VLESS/);
-  assert.match(workersPanel, /const WARP_UDP_RELAY_SUPPORTED=/);
+  assert.doesNotMatch(workersPanel, /<option value="trojan"/);
+  assert.doesNotMatch(workersPanel, /id="warpRegionPills"/);
   assert.doesNotMatch(workersPanel, /cfgWgMultiCountry/);
   assert.doesNotMatch(workersPanel, /wgMultiCountrySection/);
   assert.doesNotMatch(workersPanel, /saveWgPoolBundle/);
   for (const script of scriptsFrom(workersPanel)) assert.doesNotThrow(() => new Function(script));
 });
+

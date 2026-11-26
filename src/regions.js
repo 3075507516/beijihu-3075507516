@@ -1,6 +1,5 @@
-// Multi-region landing IP registry and persistence (D1 -> KV -> in-memory fallback).
-// Supports dedicated SOCKS5 / HTTP CONNECT / ProxyIP / NAT64 exits per country
-// so each subscription node routes out through its target country's clean IP.
+// Multi-region landing IP registry, network-aware Cloudflare preferred IP pools,
+// runtime settings, and persistence (D1 -> KV -> in-memory fallback).
 
 import { maskUpstreamProxy, parseProxyList, parseUpstreamProxy, normalizeNat64Prefix } from './vless-core.js';
 
@@ -22,6 +21,176 @@ export const POPULAR_REGIONS = [
 const REGION_ALIASES = {
   UK: 'GB',
 };
+
+// Official Cloudflare Anycast IPv4 pools grouped by Chinese ISP / Global network
+export const OFFICIAL_CF_PREFERRED_POOLS = {
+  CT: {
+    label: '中国电信优选',
+    ips: [
+      '104.16.132.229',
+      '104.16.123.96',
+      '104.17.148.22',
+      '104.17.24.14',
+      '104.19.148.36',
+      '104.22.36.71',
+      '172.64.155.12',
+      '172.64.228.5',
+      '162.159.135.42',
+      '162.159.36.11',
+      '104.24.22.15',
+      '198.41.209.140',
+    ],
+  },
+  CU: {
+    label: '中国联通优选',
+    ips: [
+      '104.18.21.81',
+      '104.18.42.19',
+      '104.21.64.11',
+      '104.21.48.92',
+      '104.24.22.15',
+      '104.26.10.228',
+      '172.67.180.33',
+      '172.67.70.44',
+      '188.114.96.3',
+      '188.114.97.8',
+      '162.159.138.105',
+      '104.16.132.229',
+    ],
+  },
+  CMCC: {
+    label: '中国移动优选',
+    ips: [
+      '172.64.155.12',
+      '172.64.32.17',
+      '172.67.180.33',
+      '172.67.131.68',
+      '162.159.135.42',
+      '162.159.44.8',
+      '104.16.132.229',
+      '104.17.148.22',
+      '104.25.152.9',
+      '198.41.209.140',
+      '198.41.192.47',
+      '188.114.96.3',
+    ],
+  },
+  GLOBAL: {
+    label: '全球随机优选',
+    ips: [
+      '104.16.132.229',
+      '104.17.148.22',
+      '104.18.21.81',
+      '104.21.64.11',
+      '104.24.22.15',
+      '172.64.155.12',
+      '172.67.180.33',
+      '162.159.135.42',
+      '188.114.96.3',
+      '198.41.209.140',
+      '104.19.148.36',
+      '104.26.10.228',
+      '104.22.36.71',
+      '172.64.228.5',
+      '188.114.97.8',
+      '198.41.192.47',
+    ],
+  },
+};
+
+const CT_ASNS = new Set([4134, 4809, 4812, 4813, 4816, 4835, 17638, 23764, 58563, 134764, 140061]);
+const CU_ASNS = new Set([4808, 4837, 9929, 10099, 17621, 17622, 17623, 17816, 135061, 138421]);
+const CMCC_ASNS = new Set([9808, 24400, 24444, 24445, 56040, 56041, 56042, 56044, 56046, 56047, 56048, 58453, 139080]);
+
+export function detectClientNetwork(requestOrHint = null) {
+  if (!requestOrHint) return { key: 'GLOBAL', label: OFFICIAL_CF_PREFERRED_POOLS.GLOBAL.label };
+
+  if (typeof requestOrHint === 'string') {
+    const clean = requestOrHint.trim().toUpperCase();
+    if (OFFICIAL_CF_PREFERRED_POOLS[clean]) {
+      return { key: clean, label: OFFICIAL_CF_PREFERRED_POOLS[clean].label };
+    }
+    return { key: 'GLOBAL', label: OFFICIAL_CF_PREFERRED_POOLS.GLOBAL.label };
+  }
+
+  let ispParam = '';
+  let cf = requestOrHint.cf || null;
+  try {
+    if (requestOrHint.url) {
+      const url = new URL(requestOrHint.url);
+      ispParam = (url.searchParams.get('isp') || url.searchParams.get('net') || '').trim().toLowerCase();
+    }
+  } catch {
+    // ignore invalid URL
+  }
+
+  if (ispParam === 'ct' || ispParam === 'telecom' || ispParam === 'dx') {
+    return { key: 'CT', label: OFFICIAL_CF_PREFERRED_POOLS.CT.label };
+  }
+  if (ispParam === 'cu' || ispParam === 'unicom' || ispParam === 'lt') {
+    return { key: 'CU', label: OFFICIAL_CF_PREFERRED_POOLS.CU.label };
+  }
+  if (ispParam === 'cmcc' || ispParam === 'cm' || ispParam === 'mobile' || ispParam === 'yd') {
+    return { key: 'CMCC', label: OFFICIAL_CF_PREFERRED_POOLS.CMCC.label };
+  }
+
+  if (cf && typeof cf === 'object') {
+    const asn = Number(cf.asn || 0);
+    const asOrg = String(cf.asOrganization || '');
+    if (CT_ASNS.has(asn) || /chinanet|china\s*telecom|ctcc/i.test(asOrg)) {
+      return { key: 'CT', label: OFFICIAL_CF_PREFERRED_POOLS.CT.label, asn };
+    }
+    if (CU_ASNS.has(asn) || /unicom|cncgroup|china169/i.test(asOrg)) {
+      return { key: 'CU', label: OFFICIAL_CF_PREFERRED_POOLS.CU.label, asn };
+    }
+    if (CMCC_ASNS.has(asn) || /china\s*mobile|cmcc|cmnet|tietong/i.test(asOrg)) {
+      return { key: 'CMCC', label: OFFICIAL_CF_PREFERRED_POOLS.CMCC.label, asn };
+    }
+  }
+
+  return { key: 'GLOBAL', label: OFFICIAL_CF_PREFERRED_POOLS.GLOBAL.label };
+}
+
+function shuffleWithRng(list, seed = null) {
+  const arr = [...list];
+  let rngState = typeof seed === 'number' && Number.isFinite(seed) ? (seed >>> 0) || 1 : null;
+  const nextRand = () => {
+    if (rngState !== null) {
+      rngState = (rngState * 1664525 + 1013904223) >>> 0;
+      return rngState / 0x100000000;
+    }
+    if (typeof crypto !== 'undefined' && typeof crypto.getRandomValues === 'function') {
+      const buf = new Uint32Array(1);
+      crypto.getRandomValues(buf);
+      return buf[0] / 0x100000000;
+    }
+    return Math.random();
+  };
+  for (let i = arr.length - 1; i > 0; i--) {
+    const j = Math.floor(nextRand() * (i + 1));
+    [arr[i], arr[j]] = [arr[j], arr[i]];
+  }
+  return arr;
+}
+
+export function selectNetworkPreferredIPs({ networkKey = 'GLOBAL', count = 10, seed = null } = {}) {
+  const key = OFFICIAL_CF_PREFERRED_POOLS[networkKey] ? networkKey : 'GLOBAL';
+  const pool = OFFICIAL_CF_PREFERRED_POOLS[key];
+  const combined = [...new Set([...pool.ips, ...OFFICIAL_CF_PREFERRED_POOLS.GLOBAL.ips])];
+  const shuffled = shuffleWithRng(pool.ips, seed);
+  const extraShuffled = shuffleWithRng(
+    combined.filter((ip) => !shuffled.includes(ip)),
+    seed === null ? null : seed + 17,
+  );
+  const full = [...shuffled, ...extraShuffled];
+  const targetCount = Math.max(1, Math.min(Number(count) || 10, full.length));
+  return full.slice(0, targetCount).map((addr, idx) => ({
+    addr,
+    port: 443,
+    note: `随机优选${String(idx + 1).padStart(2, '0')}·${pool.label}`,
+    tag: 'best',
+  }));
+}
 
 const memoryRegionExits = new Map();
 
@@ -72,7 +241,6 @@ export function parseExitProxiesEnv(raw) {
 
 /**
  * Resolve all configured regional landing exits from D1/KV/memory + env vars.
- * Runtime-saved exits override env vars so online panel edits take effect immediately.
  */
 export async function loadRegionExits(env = {}) {
   const merged = {
@@ -87,7 +255,6 @@ export async function loadRegionExits(env = {}) {
     merged.GB = String(env.EXIT_UK).trim();
   }
 
-  // Load persisted overrides: D1 -> KV -> memory
   let persisted = null;
   if (env.DB && typeof env.DB.prepare === 'function') {
     try {
@@ -172,7 +339,6 @@ export async function saveRegionExits(env = {}, updates = {}) {
 
 /**
  * Classify a region exit string into upstreamProxy / proxyIP / nat64 parts.
- * Supports comma-separated multiple exits, e.g. "socks5://u:p@1.2.3.4:1080, 5.6.7.8:443".
  */
 export function parseRegionExitSpec(rawSpec) {
   if (!rawSpec || typeof rawSpec !== 'string') {
@@ -278,13 +444,32 @@ export function normalizeCdnMode(mode) {
   return 'cloudflare';
 }
 
+export function sanitizeWsPathInput(raw) {
+  const s = String(raw || '').trim();
+  if (!s) return '';
+  const clean = s.startsWith('/') ? s : `/${s}`;
+  return clean.slice(0, 128);
+}
+
 const memoryRuntimeSettings = {};
+const BOOLEAN_SETTING_KEYS = new Set([
+  'enableFragment',
+  'enableEch',
+  'randomPreferred',
+  'disableEarlyData',
+  'includeNoTls',
+  'wgWssTunnel',
+]);
 const RUNTIME_SETTING_KEYS = [
   'domain',
+  'wsPath',
   'preferredIPs',
   'proxyIP',
   'nat64',
   'enableFragment',
+  'enableEch',
+  'randomPreferred',
+  'disableEarlyData',
   'includeNoTls',
   'wgWssTunnel',
   'warpRegion',
@@ -313,10 +498,14 @@ export async function loadRuntimeSettings(env = {}) {
   const baseProxyIP = /^(?:none|off|disable)$/i.test(rawEnvProxy) ? '' : (rawEnvProxy || DEFAULT_PROXYIP);
   const base = {
     domain: sanitizeDomainInput(env.DOMAIN || ''),
+    wsPath: sanitizeWsPathInput(env.WS_PATH || ''),
     preferredIPs: String(env.PREFERRED_IPS || '').trim(),
     proxyIP: baseProxyIP,
     nat64: String(env.NAT64 || '').trim(),
     enableFragment: env.ENABLE_FRAGMENT === 'true' || env.ENABLE_FRAGMENT === '1',
+    enableEch: env.ENABLE_ECH === 'true' || env.ENABLE_ECH === '1',
+    randomPreferred: env.RANDOM_PREFERRED === 'true' || env.RANDOM_PREFERRED === '1',
+    disableEarlyData: env.DISABLE_EARLY_DATA === 'true' || env.DISABLE_EARLY_DATA === '1',
     includeNoTls: env.INCLUDE_NOTLS === 'true' || env.INCLUDE_NOTLS === '1',
     wgWssTunnel: env.WG_WSS_TUNNEL === undefined ? true : env.WG_WSS_TUNNEL === 'true' || env.WG_WSS_TUNNEL === '1',
     warpRegion: normalizeRegionCode(env.WARP_REGION || ''),
@@ -354,10 +543,12 @@ export async function loadRuntimeSettings(env = {}) {
   if (persisted && typeof persisted === 'object') {
     for (const k of RUNTIME_SETTING_KEYS) {
       if (persisted[k] !== undefined && persisted[k] !== null) {
-        if (k === 'enableFragment' || k === 'includeNoTls' || k === 'wgWssTunnel') {
+        if (BOOLEAN_SETTING_KEYS.has(k)) {
           base[k] = Boolean(persisted[k]);
         } else if (k === 'domain' || k === 'tencentDomain' || k === 'aliyunDomain') {
           base[k] = sanitizeDomainInput(persisted[k]);
+        } else if (k === 'wsPath') {
+          base[k] = sanitizeWsPathInput(persisted[k]);
         } else if (k === 'warpRegion') {
           base[k] = normalizeRegionCode(persisted[k]);
         } else if (k === 'warpAvoidRegions') {
@@ -380,10 +571,12 @@ export async function saveRuntimeSettings(env = {}, updates = {}) {
 
   for (const k of RUNTIME_SETTING_KEYS) {
     if (updates[k] === undefined) continue;
-    if (k === 'enableFragment' || k === 'includeNoTls' || k === 'wgWssTunnel') {
+    if (BOOLEAN_SETTING_KEYS.has(k)) {
       next[k] = Boolean(updates[k]);
     } else if (k === 'domain' || k === 'tencentDomain' || k === 'aliyunDomain') {
       next[k] = sanitizeDomainInput(updates[k]);
+    } else if (k === 'wsPath') {
+      next[k] = sanitizeWsPathInput(updates[k]);
     } else if (k === 'warpRegion') {
       next[k] = normalizeRegionCode(updates[k]);
     } else if (k === 'warpAvoidRegions') {
@@ -486,6 +679,9 @@ function sanitizeWarpHistoryEntry(raw) {
     },
     wireguardConf: typeof raw.wireguardConf === 'string' ? raw.wireguardConf.slice(0, 8192) : '',
     singbox: typeof raw.singbox === 'string' ? raw.singbox.slice(0, 32768) : '',
+    karing: typeof raw.karing === 'string' ? raw.karing.slice(0, 32768) : '',
+    nekobox: typeof raw.nekobox === 'string' ? raw.nekobox.slice(0, 32768) : '',
+    v2rayng: typeof raw.v2rayng === 'string' ? raw.v2rayng.slice(0, 32768) : '',
     wireguardLink: typeof raw.wireguardLink === 'string' ? raw.wireguardLink.slice(0, 4096) : '',
     confFileName: String(raw.confFileName || 'bjh-warp.conf').trim().slice(0, 64),
     zipFileName: String(raw.zipFileName || 'bjh-warp.zip').trim().slice(0, 64),
@@ -581,13 +777,16 @@ export async function loadWarpHistory(env = {}) {
   return { backend, persistent, items };
 }
 
-export async function saveWarpHistoryItem(env = {}, item) {
+export async function saveWarpHistoryItem(env = {}, item, fallbackClientItems = []) {
   const clean = sanitizeWarpHistoryEntry(item);
   if (!clean) {
     throw new Error('WireGuard 历史记录格式无效（缺少密钥或接口地址）');
   }
   const current = await loadWarpHistory(env);
-  const merged = mergeWarpHistoryLists(current.items, [clean]);
+  const base = current.persistent
+    ? current.items
+    : mergeWarpHistoryLists(Array.isArray(fallbackClientItems) ? fallbackClientItems : [], current.items);
+  const merged = mergeWarpHistoryLists(base, [clean]);
   return persistWarpHistory(env, merged);
 }
 
@@ -693,4 +892,3 @@ export async function checkStorageHealth(env = {}, platform = 'cloudflare') {
     checkedAt: new Date().toISOString(),
   };
 }
-

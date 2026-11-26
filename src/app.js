@@ -7,10 +7,14 @@ import { isValidUUID, maskUpstreamProxy } from './vless-core.js';
 import {
   DEFAULT_PREFERRED,
   normalizeWsPath,
+  parsePreferred,
   buildNodes,
   buildSubscription,
   buildSingboxOutbounds,
   buildSingboxClientConfig,
+  buildKaringClientConfig,
+  buildNekoboxClientConfig,
+  buildV2rayngClientConfig,
   buildSingboxShadowsocksOutbounds,
   buildClashMetaProxies,
   buildClashShadowsocksProxies,
@@ -30,6 +34,7 @@ import {
 } from './auth.js';
 import {
   BUILTIN_PROXYIPS,
+  detectClientNetwork,
   loadRegionExits,
   saveRegionExits,
   summarizeRegions,
@@ -111,7 +116,7 @@ export function createApp({ connect, udpConnect = null, platform = 'cloudflare' 
     const strictRegion = env.STRICT_REGION === 'true' || env.STRICT_REGION === '1';
     const nat64 = runtimeSettings.nat64 || '';
     const dohUrl = env.DOH_URL || '';
-    const rawWsPath = env.WS_PATH || '';
+    const rawWsPath = runtimeSettings.wsPath || env.WS_PATH || '';
     const wsPath = rawWsPath ? (rawWsPath.startsWith('/') ? rawWsPath : `/${rawWsPath}`) : '';
     const adminBase = (env.ADMIN_PATH || '').replace(/\/+$/, '');
 
@@ -128,12 +133,11 @@ export function createApp({ connect, udpConnect = null, platform = 'cloudflare' 
     const host = runtimeSettings.domain || reqHost;
     const path = url.pathname;
 
-    const trojanPassword = env.TROJAN_PASSWORD || env.TUIC_PASSWORD || userID;
     const trojanPasswords = [...new Set([env.TROJAN_PASSWORD, env.TUIC_PASSWORD, userID].filter(Boolean))];
     const ssPassword = env.SS_PASSWORD || env.TROJAN_PASSWORD || env.TUIC_PASSWORD || userID;
     const ssPasswords = [...new Set([env.SS_PASSWORD, env.TROJAN_PASSWORD, env.TUIC_PASSWORD, userID].filter(Boolean))];
 
-    // 1) WebSocket upgrade — VLESS + Trojan + Shadowsocks triple-protocol proxy core.
+    // 1) WebSocket upgrade — VLESS + Shadowsocks proxy core.
     if ((request.headers.get('Upgrade') || '').toLowerCase() === 'websocket') {
       if (wsPath && !path.startsWith(wsPath.split('?')[0])) {
         return camouflage(request, env, url);
@@ -171,29 +175,40 @@ export function createApp({ connect, udpConnect = null, platform = 'cloudflare' 
       const subStrict = url.searchParams.get('strict') === '1' || strictRegion;
       const cdnParam = url.searchParams.get('cdn');
       const cdn = cdnParam ? normalizeCdnMode(cdnParam) : runtimeSettings.cdnMode || 'cloudflare';
+      const echParam = url.searchParams.get('ech');
+      const enableEch = echParam === null ? Boolean(runtimeSettings.enableEch) : echParam === '1' || echParam === 'true';
+      const randParam = url.searchParams.get('rand');
+      const randomPreferred = randParam === null ? Boolean(runtimeSettings.randomPreferred) : randParam === '1' || randParam === 'true';
+      const networkInfo = detectClientNetwork(request);
       const isPlainHttpDocker =
         (env.DEPLOY_PLATFORM || platform) === 'docker' &&
         !runtimeSettings.domain &&
         url.protocol === 'http:' &&
         Boolean(url.port);
+      const resolvedWsPath = wsPath
+        ? (runtimeSettings.disableEarlyData ? wsPath : normalizeWsPath(wsPath))
+        : '';
       const body = buildSubscription(
         {
           uuid: subUuid,
           host,
-          password: trojanPassword || subUuid,
           ssPassword: ssPassword || subUuid,
           preferred: runtimeSettings.preferredIPs,
+          randomPreferred,
+          networkKey: networkInfo.key,
           cdn,
           tencentDomain: runtimeSettings.tencentDomain,
           tencentPreferredIPs: runtimeSettings.tencentPreferredIPs,
           aliyunDomain: runtimeSettings.aliyunDomain,
           aliyunPreferredIPs: runtimeSettings.aliyunPreferredIPs,
-          wsPath: wsPath ? normalizeWsPath(wsPath) : '',
+          wsPath: resolvedWsPath,
+          disableEarlyData: Boolean(runtimeSettings.disableEarlyData),
           count,
           region: regionFilter,
           regionExits,
           strictRegion: subStrict,
           enableFragment: runtimeSettings.enableFragment,
+          enableEch,
           includeNoTls: runtimeSettings.includeNoTls,
           upstreamProxy,
           ...(isPlainHttpDocker ? { directPort: Number(url.port), directTls: false } : {}),
@@ -203,6 +218,7 @@ export function createApp({ connect, udpConnect = null, platform = 'cloudflare' 
       return new Response(body, {
         headers: {
           'content-type': 'text/plain;charset=utf-8',
+          'cache-control': 'no-store',
           'profile-update-interval': '6',
           'subscription-userinfo': 'upload=0; download=0; total=0',
           'x-robots-tag': 'noindex, nofollow',
@@ -212,7 +228,6 @@ export function createApp({ connect, udpConnect = null, platform = 'cloudflare' 
 
     const ctx = {
       userID,
-      trojanPassword,
       ssPassword,
       host,
       reqHost,
@@ -246,7 +261,6 @@ export function createApp({ connect, udpConnect = null, platform = 'cloudflare' 
   async function handleAdmin(request, env, url, route, base, ctx) {
     const {
       userID,
-      trojanPassword,
       ssPassword,
       host,
       reqHost,
@@ -308,28 +322,35 @@ export function createApp({ connect, udpConnect = null, platform = 'cloudflare' 
         const regionFilter = url.searchParams.get('region') || '';
         const cdnParam = url.searchParams.get('cdn');
         const cdn = cdnParam ? normalizeCdnMode(cdnParam) : runtimeSettings.cdnMode || 'cloudflare';
+        const networkInfo = detectClientNetwork(request);
         const isPlainHttpDocker =
           activePlatform === 'docker' &&
           !runtimeSettings.domain &&
           url.protocol === 'http:' &&
           Boolean(url.port);
+        const resolvedWsPath = wsPath
+          ? (runtimeSettings.disableEarlyData ? wsPath : normalizeWsPath(wsPath))
+          : '';
         const cfg = {
           uuid,
           host,
-          password: trojanPassword || uuid,
           ssPassword: ssPassword || uuid,
           preferred: runtimeSettings.preferredIPs,
+          randomPreferred: Boolean(runtimeSettings.randomPreferred),
+          networkKey: networkInfo.key,
           cdn,
           tencentDomain: runtimeSettings.tencentDomain,
           tencentPreferredIPs: runtimeSettings.tencentPreferredIPs,
           aliyunDomain: runtimeSettings.aliyunDomain,
           aliyunPreferredIPs: runtimeSettings.aliyunPreferredIPs,
-          wsPath: wsPath ? normalizeWsPath(wsPath) : '',
+          wsPath: resolvedWsPath,
+          disableEarlyData: Boolean(runtimeSettings.disableEarlyData),
           count,
           region: regionFilter,
           regionExits,
           strictRegion,
           enableFragment: runtimeSettings.enableFragment,
+          enableEch: Boolean(runtimeSettings.enableEch),
           includeNoTls: runtimeSettings.includeNoTls,
           upstreamProxy,
           ...(isPlainHttpDocker ? { directPort: Number(url.port), directTls: false } : {}),
@@ -340,6 +361,7 @@ export function createApp({ connect, udpConnect = null, platform = 'cloudflare' 
           platform: activePlatform,
           host,
           cdn,
+          detectedNetwork: networkInfo,
           runtimeSettings,
           storageHealth,
           builtinProxyIPs: BUILTIN_PROXYIPS,
@@ -347,6 +369,9 @@ export function createApp({ connect, udpConnect = null, platform = 'cloudflare' 
           regions: summarizeRegions(regionExits),
           singbox: buildSingboxOutbounds(cfg),
           singboxClientConfig: buildSingboxClientConfig(cfg),
+          karingClientConfig: buildKaringClientConfig(cfg),
+          nekoboxClientConfig: buildNekoboxClientConfig(cfg),
+          v2rayngClientConfig: buildV2rayngClientConfig(cfg),
           ssSingbox: buildSingboxShadowsocksOutbounds(cfg),
           ssClash: buildClashShadowsocksProxies(cfg),
           clash: buildClashMetaProxies(cfg),
@@ -425,12 +450,26 @@ export function createApp({ connect, udpConnect = null, platform = 'cloudflare' 
         try {
           const regionExits = await loadRegionExits(env);
           const udpRelaySupported = Boolean(udpConnect);
+          const rawPref = String(runtimeSettings.preferredIPs || '').trim();
+          const parsedPref = parsePreferred(rawPref);
+          const tunnelServer = /^(?:direct|host)$/i.test(rawPref)
+            ? host
+            : parsedPref.length > 0
+              ? parsedPref[0].addr
+              : activePlatform === 'cloudflare'
+                ? DEFAULT_PREFERRED[0].addr
+                : host;
+          const tunnelWsPath = wsPath
+            ? (runtimeSettings.disableEarlyData ? wsPath : normalizeWsPath(wsPath))
+            : (runtimeSettings.disableEarlyData ? '/' : '/?ed=2560');
           const tunnel = {
             uuid: userID,
             host,
-            server: host,
+            server: tunnelServer,
             port: 443,
-            wsPath: wsPath ? normalizeWsPath(wsPath) : '/?ed=2560',
+            wsPath: tunnelWsPath,
+            disableEarlyData: Boolean(runtimeSettings.disableEarlyData),
+            enableEch: Boolean(runtimeSettings.enableEch),
           };
           if (request.method === 'POST') {
             const body = await request.json().catch(() => ({}));
@@ -538,7 +577,7 @@ export function createApp({ connect, udpConnect = null, platform = 'cloudflare' 
               const res = await syncWarpHistory(env, clientItems);
               return json({ ok: true, storageConnected: Boolean(env.DB || env.KV), ...res });
             }
-            const res = await saveWarpHistoryItem(env, body?.item || body);
+            const res = await saveWarpHistoryItem(env, body?.item || body, body?.items);
             return json({ ok: true, storageConnected: Boolean(env.DB || env.KV), ...res });
           } catch (err) {
             return json({ ok: false, error: String(err?.message || err) }, { status: 400 });
@@ -568,7 +607,6 @@ export function createApp({ connect, udpConnect = null, platform = 'cloudflare' 
         return html(
           panelPage({
             uuid: userID,
-            trojanPassword,
             ssPassword,
             host,
             reqHost,
