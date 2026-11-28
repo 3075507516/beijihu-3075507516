@@ -13,11 +13,20 @@ import {
   createDiskKv,
   createNodeWebSocketBridge,
   nodeRequestToWeb,
+  resolveRequestProto,
   sendWebResponseToNode,
 } from '../src/node-runtime.js';
 import { createApp } from '../src/app.js';
 
 const UUID = 'a34b12f8-13c4-4a6b-9d32-8b7f34767c10';
+
+test('resolveRequestProto honors proxy headers including cf-visitor and x-forwarded-proto', () => {
+  assert.equal(resolveRequestProto({ headers: { 'x-forwarded-proto': 'https' }, socket: {} }), 'https');
+  assert.equal(resolveRequestProto({ headers: { 'cf-visitor': '{"scheme":"https"}' }, socket: {} }), 'https');
+  assert.equal(resolveRequestProto({ headers: { forwarded: 'for=1.2.3.4;proto=https' }, socket: {} }), 'https');
+  assert.equal(resolveRequestProto({ headers: {}, socket: { encrypted: false } }), 'http');
+  assert.equal(resolveRequestProto({ headers: {}, socket: { encrypted: true } }), 'https');
+});
 
 test('nodeConnect bridges TCP reads and writes cleanly against a live TCP server', async () => {
   const tcpServer = net.createServer((sock) => {

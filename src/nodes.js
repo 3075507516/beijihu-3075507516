@@ -56,6 +56,7 @@ export function buildRegionWsPath(baseWsPath, regionCode, strictRegion = false, 
   if (strictRegion) {
     path += '/strict=1';
   }
+  if (!path) path = '/';
   if (!path.startsWith('/')) path = `/${path}`;
   const finalQuery = omitEarlyData ? stripEarlyDataQuery(rawQuery) : rawQuery;
   return finalQuery ? `${path}?${finalQuery}` : path;
@@ -330,7 +331,8 @@ export function buildNodes(cfg) {
       const exitSpec = parseRegionExitSpec(exitRaw);
       const port = Number(p.port) || 443;
       const tls =
-        prov.provider === 'cloudflare' && cfg.directTls === false && port === Number(cfg.directPort)
+        prov.provider === 'cloudflare' &&
+        (cfg.forceNoTls === true || (cfg.directTls === false && port === Number(cfg.directPort)))
           ? false
           : !HTTP_PORTS.includes(port);
       const indexStr = String(i + 1).padStart(2, '0');

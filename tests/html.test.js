@@ -103,6 +103,15 @@ test('panel includes 10 built-in PROXYIPs, KV/DB health indicators, collapsible 
   assert.match(workersPanel, /NekoBox/);
   assert.match(workersPanel, /v2rayNG/);
   assert.match(workersPanel, /WireGuard vs\. VLESS/);
+  assert.match(workersPanel, /id="cfgTimezone"/);
+  assert.match(workersPanel, /id="settingsTimezone"/);
+  assert.match(workersPanel, /id="cfgTlsMode"/);
+  assert.match(workersPanel, /id="diagClockStatus"/);
+  assert.match(workersPanel, /id="diagTlsStatus"/);
+  assert.match(workersPanel, /id="diagRouteStatus"/);
+  assert.match(workersPanel, /autoMatchRegionTimezone/);
+  assert.match(workersPanel, /实验性选项/);
+  assert.match(workersPanel, /独角鲸平台/);
   assert.doesNotMatch(workersPanel, /<option value="trojan"/);
   assert.doesNotMatch(workersPanel, /id="warpRegionPills"/);
   assert.doesNotMatch(workersPanel, /cfgWgMultiCountry/);

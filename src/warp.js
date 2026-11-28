@@ -132,6 +132,7 @@ function buildVlessWssTls13Outbound({
   host,
   server = '',
   port = 443,
+  tls = true,
   wsPath = '/?ed=2560',
   tag = WSS_TUNNEL_TAG,
   enableEch = false,
@@ -141,21 +142,26 @@ function buildVlessWssTls13Outbound({
   const cleanHost = String(host || '').trim() || 'your-domain.example.com';
   const targetServer = String(server || '').trim() || cleanHost;
   const path = wsPath.startsWith('/') ? wsPath : `/${wsPath}`;
+  const useTls = tls !== false;
   return {
     type: 'vless',
     tag,
     server: targetServer,
-    server_port: Number(port) || 443,
+    server_port: Number(port) || (useTls ? 443 : 80),
     uuid: uuid || '00000000-0000-4000-8000-000000000000',
     ...(includeDomainResolver && !isIpAddress(targetServer) ? { domain_resolver: 'direct-dns' } : {}),
-    tls: {
-      enabled: true,
-      server_name: cleanHost,
-      alpn: ['http/1.1'],
-      min_version: '1.3',
-      utls: { enabled: true, fingerprint: 'chrome' },
-      ...(enableEch ? { ech: { enabled: true } } : {}),
-    },
+    ...(useTls
+      ? {
+          tls: {
+            enabled: true,
+            server_name: cleanHost,
+            alpn: ['http/1.1'],
+            min_version: '1.3',
+            utls: { enabled: true, fingerprint: 'chrome' },
+            ...(enableEch ? { ech: { enabled: true } } : {}),
+          },
+        }
+      : {}),
     transport: {
       type: 'ws',
       path,
@@ -309,6 +315,7 @@ function buildModernProfile({
           host: plan.tunnel.host,
           server: plan.tunnel.server || plan.tunnel.host,
           port: plan.tunnel.port || 443,
+          tls: plan.tunnel.tls !== false,
           wsPath: buildRegionWsPath(
             plan.tunnel?.wsPath || (plan.omitEarlyData ? '/' : '/?ed=2560'),
             r.code,
@@ -328,6 +335,7 @@ function buildModernProfile({
         host: plan.tunnel.host,
         server: plan.tunnel.server || plan.tunnel.host,
         port: plan.tunnel.port || 443,
+        tls: plan.tunnel.tls !== false,
         wsPath: plan.tunnelWsPath,
         tag: plan.tunnelTag,
         enableEch: plan.enableEch,
@@ -489,6 +497,7 @@ function buildWarpNekoboxConfig(renderProfile) {
           host: plan.tunnel.host,
           server: plan.tunnel.server || plan.tunnel.host,
           port: plan.tunnel.port || 443,
+          tls: plan.tunnel.tls !== false,
           wsPath: buildRegionWsPath(
             plan.tunnel?.wsPath || (plan.omitEarlyData ? '/' : '/?ed=2560'),
             r.code,
@@ -509,6 +518,7 @@ function buildWarpNekoboxConfig(renderProfile) {
         host: plan.tunnel.host,
         server: plan.tunnel.server || plan.tunnel.host,
         port: plan.tunnel.port || 443,
+        tls: plan.tunnel.tls !== false,
         wsPath: plan.tunnelWsPath,
         tag: plan.tunnelTag,
         enableEch: plan.enableEch,
@@ -633,6 +643,7 @@ function buildWarpV2rayngConfig(renderProfile) {
     const vlessTag = plan.tunnelTag;
     const cleanHost = String(plan.tunnel.host || '').trim() || 'your-domain.example.com';
     const targetServer = String(plan.tunnel.server || '').trim() || cleanHost;
+    const useTls = plan.tunnel.tls !== false;
     const vlessOutbound = {
       tag: vlessTag,
       protocol: 'vless',
@@ -640,21 +651,25 @@ function buildWarpV2rayngConfig(renderProfile) {
         vnext: [
           {
             address: targetServer,
-            port: Number(plan.tunnel.port) || 443,
+            port: Number(plan.tunnel.port) || (useTls ? 443 : 80),
             users: [{ id: plan.tunnel.uuid, encryption: 'none' }],
           },
         ],
       },
       streamSettings: {
         network: 'ws',
-        security: 'tls',
-        tlsSettings: {
-          serverName: cleanHost,
-          allowInsecure: false,
-          fingerprint: 'chrome',
-          alpn: ['http/1.1'],
-          ...(plan.enableEch ? { echConfigList: DEFAULT_ECH_CONFIG } : {}),
-        },
+        security: useTls ? 'tls' : 'none',
+        ...(useTls
+          ? {
+              tlsSettings: {
+                serverName: cleanHost,
+                allowInsecure: false,
+                fingerprint: 'chrome',
+                alpn: ['http/1.1'],
+                ...(plan.enableEch ? { echConfigList: DEFAULT_ECH_CONFIG } : {}),
+              },
+            }
+          : {}),
         wsSettings: {
           path: plan.tunnelWsPath,
           host: cleanHost,

@@ -40,6 +40,8 @@ import {
   summarizeRegions,
   normalizeRegionCode,
   normalizeCdnMode,
+  normalizeTlsMode,
+  resolveEffectiveTimezone,
   parseAvoidRegions,
   loadRuntimeSettings,
   saveRuntimeSettings,
@@ -53,6 +55,103 @@ import {
 import { loginPage, panelPage } from './html.js';
 import { generateWarpNode, buildWarpProfileBundle, WARP_ENDPOINTS } from './warp.js';
 import { camouflage } from './camouflage.js';
+
+export function detectRouteConflicts({ adminBase = '', wsPath = '', hideSub = false } = {}) {
+  const warnings = [];
+  const normAdmin = String(adminBase || '').replace(/\/+$/, '');
+  const wsPrefix = String(wsPath || '').split('?')[0].replace(/\/+$/, '');
+  const reserved = ['/api', '/login', '/logout'];
+  if (normAdmin) {
+    if (normAdmin === '/sub' || normAdmin.startsWith('/sub/')) {
+      warnings.push(`ADMIN_PATH (${normAdmin}) 与默认订阅路径 /sub 冲突，建议改为独立前缀（如 /admin-panel）。`);
+    }
+    if (reserved.some((r) => normAdmin === r || normAdmin.startsWith(`${r}/`))) {
+      warnings.push(`ADMIN_PATH (${normAdmin}) 使用了系统保留路由前缀，可能导致登录或接口拦截冲突。`);
+    }
+  }
+  if (wsPrefix && wsPrefix !== '/') {
+    if (wsPrefix === '/sub' || wsPrefix.startsWith('/sub/') || reserved.some((r) => wsPrefix === r || wsPrefix.startsWith(`${r}/`))) {
+      warnings.push(`WS_PATH (${wsPrefix}) 与面板路由重叠；虽会按 Upgrade 请求头区分，仍建议改为独立路径（如 /vless）。`);
+    }
+    if (normAdmin && (wsPrefix === normAdmin || wsPrefix.startsWith(`${normAdmin}/`))) {
+      warnings.push(`WS_PATH (${wsPrefix}) 落在 ADMIN_PATH (${normAdmin}) 下，建议将 WebSocket 路径与管理入口分离。`);
+    }
+  }
+  if (hideSub && !normAdmin) {
+    warnings.push('已开启 HIDE_SUB=true 但未设置 ADMIN_PATH，订阅路径仍位于 /sub/，请同时配置 ADMIN_PATH。');
+  }
+  return {
+    ok: warnings.length === 0,
+    adminBase: normAdmin || '/',
+    wsPrefix: wsPrefix || '/',
+    warnings,
+  };
+}
+
+export function resolveEffectiveTlsContext({ request, url, runtimeSettings = {}, activePlatform = 'cloudflare' } = {}) {
+  const tlsMode = normalizeTlsMode(runtimeSettings.tlsMode || 'auto');
+  const xfProto = (request?.headers?.get('x-forwarded-proto') || '').split(',')[0].trim().toLowerCase();
+  let cfVisitorScheme = '';
+  const cfVisitorRaw = request?.headers?.get('cf-visitor') || '';
+  if (cfVisitorRaw) {
+    try {
+      cfVisitorScheme = String(JSON.parse(cfVisitorRaw)?.scheme || '').toLowerCase();
+    } catch {
+      // ignore invalid cf-visitor header
+    }
+  }
+  const forwarded = request?.headers?.get('forwarded') || '';
+  const fwdMatch = forwarded.match(/\bproto=(https?)\b/i);
+  const forwardedProto = fwdMatch ? fwdMatch[1].toLowerCase() : '';
+  const detectedProto = xfProto || cfVisitorScheme || forwardedProto || url.protocol.replace(':', '').toLowerCase();
+
+  const explicitDomain = Boolean(runtimeSettings.domain);
+  const urlPort = Number(url.port) || (detectedProto === 'http' ? 80 : 443);
+  const isCfFlexibleHint =
+    (cfVisitorScheme === 'https' && url.protocol === 'http:') ||
+    (xfProto === 'https' && url.protocol === 'http:' && activePlatform !== 'cloudflare');
+
+  let directTls = true;
+  let directPort = 443;
+  let forceNoTls = false;
+  let mismatchWarning = '';
+
+  if (tlsMode === 'none') {
+    directTls = false;
+    directPort = urlPort;
+    forceNoTls = true;
+  } else if (tlsMode === 'tls' || tlsMode === 'flexible') {
+    directTls = true;
+    directPort = 443;
+  } else if (detectedProto === 'http' && !explicitDomain && activePlatform !== 'cloudflare') {
+    directTls = false;
+    directPort = urlPort;
+  }
+
+  if (tlsMode === 'flexible' || (isCfFlexibleHint && activePlatform !== 'cloudflare')) {
+    mismatchWarning =
+      '检测到处于 Cloudflare Flexible（灵活）SSL 模式（边缘 HTTPS、回源 HTTP）：若源站开启 HTTPS 强制跳转会触发重定向循环；若出现 525/526 请切换 Cloudflare SSL 为 Full / Full (Strict)。';
+  } else if (
+    !directTls &&
+    !/^(?:direct|host)$/i.test(String(runtimeSettings.preferredIPs || '').trim()) &&
+    activePlatform !== 'cloudflare'
+  ) {
+    mismatchWarning = `当前以 HTTP (端口 ${directPort}) 访问直连服务器，建议点击「设为直连原域名 (direct)」或配置 HTTPS 反向代理后切回 TLS 模式。`;
+  } else if (directTls && detectedProto === 'http' && !explicitDomain && tlsMode !== 'flexible' && tlsMode !== 'tls') {
+    mismatchWarning =
+      '当前请求协议为 HTTP，若源站尚未启用 443 TLS 证书，客户端将无法完成 TLS 握手；请配置 HTTPS 或将 SSL/TLS 模式改为「明文 WS (无 TLS)」。';
+  }
+
+  return {
+    tlsMode,
+    detectedProto,
+    cfVisitorScheme: cfVisitorScheme || undefined,
+    directTls,
+    directPort,
+    forceNoTls,
+    mismatchWarning,
+  };
+}
 
 function json(data, init = {}) {
   return new Response(JSON.stringify(data), {
@@ -137,9 +236,15 @@ export function createApp({ connect, udpConnect = null, platform = 'cloudflare' 
     const ssPassword = env.SS_PASSWORD || env.TROJAN_PASSWORD || env.TUIC_PASSWORD || userID;
     const ssPasswords = [...new Set([env.SS_PASSWORD, env.TROJAN_PASSWORD, env.TUIC_PASSWORD, userID].filter(Boolean))];
 
+    const activePlatform = env.DEPLOY_PLATFORM || platform;
+    const hideSub = env.HIDE_SUB === 'true' || env.HIDE_SUB === '1';
+    const wsPrefix = wsPath ? wsPath.split('?')[0].replace(/\/+$/, '') : '';
+    const routeDiagnostics = detectRouteConflicts({ adminBase, wsPath, hideSub });
+    const tlsCtx = resolveEffectiveTlsContext({ request, url, runtimeSettings, activePlatform });
+
     // 1) WebSocket upgrade — VLESS + Shadowsocks proxy core.
     if ((request.headers.get('Upgrade') || '').toLowerCase() === 'websocket') {
-      if (wsPath && !path.startsWith(wsPath.split('?')[0])) {
+      if (wsPrefix && wsPrefix !== '/' && path !== wsPrefix && !path.startsWith(`${wsPrefix}/`)) {
         return camouflage(request, env, url);
       }
       const regionExits = await loadRegionExits(env);
@@ -151,7 +256,7 @@ export function createApp({ connect, udpConnect = null, platform = 'cloudflare' 
         socks5Relay,
         landingFirst,
         strictRegion,
-        preferProxyOverCfIp: (env.DEPLOY_PLATFORM || platform) === 'cloudflare',
+        preferProxyOverCfIp: activePlatform === 'cloudflare',
         nat64,
         dohUrl,
         regionExits,
@@ -161,7 +266,6 @@ export function createApp({ connect, udpConnect = null, platform = 'cloudflare' 
     }
 
     // 2) Public multi-region subscription: /sub/{uuid}?type=all&count=12&region=US,JP&cdn=all
-    const hideSub = env.HIDE_SUB === 'true' || env.HIDE_SUB === '1';
     const subPath = hideSub && adminBase ? `${adminBase}/sub/` : '/sub/';
     if (path.startsWith(subPath)) {
       const subUuid = path.slice(subPath.length).split('/')[0];
@@ -180,11 +284,6 @@ export function createApp({ connect, udpConnect = null, platform = 'cloudflare' 
       const randParam = url.searchParams.get('rand');
       const randomPreferred = randParam === null ? Boolean(runtimeSettings.randomPreferred) : randParam === '1' || randParam === 'true';
       const networkInfo = detectClientNetwork(request);
-      const isPlainHttpDocker =
-        (env.DEPLOY_PLATFORM || platform) === 'docker' &&
-        !runtimeSettings.domain &&
-        url.protocol === 'http:' &&
-        Boolean(url.port);
       const resolvedWsPath = wsPath
         ? (runtimeSettings.disableEarlyData ? wsPath : normalizeWsPath(wsPath))
         : '';
@@ -211,7 +310,7 @@ export function createApp({ connect, udpConnect = null, platform = 'cloudflare' 
           enableEch,
           includeNoTls: runtimeSettings.includeNoTls,
           upstreamProxy,
-          ...(isPlainHttpDocker ? { directPort: Number(url.port), directTls: false } : {}),
+          ...(!tlsCtx.directTls ? { directPort: tlsCtx.directPort, directTls: false, forceNoTls: tlsCtx.forceNoTls } : {}),
         },
         type,
       );
@@ -242,14 +341,17 @@ export function createApp({ connect, udpConnect = null, platform = 'cloudflare' 
       hideSub,
       adminBase,
       runtimeSettings,
-      platform: env.DEPLOY_PLATFORM || platform,
+      tlsCtx,
+      routeDiagnostics,
+      platform: activePlatform,
     };
 
     // 3) Admin area (login page, panel, APIs).
-    if (adminBase && path.startsWith(adminBase)) {
-      return handleAdmin(request, env, url, path.slice(adminBase.length) || '/', adminBase, ctx);
-    }
-    if (!adminBase) {
+    if (adminBase) {
+      if (path === adminBase || path.startsWith(`${adminBase}/`)) {
+        return handleAdmin(request, env, url, path.slice(adminBase.length) || '/', adminBase, ctx);
+      }
+    } else {
       const adminResp = await handleAdmin(request, env, url, path, '', ctx);
       if (adminResp) return adminResp;
     }
@@ -274,6 +376,8 @@ export function createApp({ connect, udpConnect = null, platform = 'cloudflare' 
       dohUrl,
       hideSub,
       runtimeSettings,
+      tlsCtx,
+      routeDiagnostics,
       platform: activePlatform,
     } = ctx;
 
@@ -323,11 +427,6 @@ export function createApp({ connect, udpConnect = null, platform = 'cloudflare' 
         const cdnParam = url.searchParams.get('cdn');
         const cdn = cdnParam ? normalizeCdnMode(cdnParam) : runtimeSettings.cdnMode || 'cloudflare';
         const networkInfo = detectClientNetwork(request);
-        const isPlainHttpDocker =
-          activePlatform === 'docker' &&
-          !runtimeSettings.domain &&
-          url.protocol === 'http:' &&
-          Boolean(url.port);
         const resolvedWsPath = wsPath
           ? (runtimeSettings.disableEarlyData ? wsPath : normalizeWsPath(wsPath))
           : '';
@@ -353,7 +452,7 @@ export function createApp({ connect, udpConnect = null, platform = 'cloudflare' 
           enableEch: Boolean(runtimeSettings.enableEch),
           includeNoTls: runtimeSettings.includeNoTls,
           upstreamProxy,
-          ...(isPlainHttpDocker ? { directPort: Number(url.port), directTls: false } : {}),
+          ...(!tlsCtx.directTls ? { directPort: tlsCtx.directPort, directTls: false, forceNoTls: tlsCtx.forceNoTls } : {}),
         };
         const nodesData = buildNodes(cfg);
         return json({
@@ -363,6 +462,11 @@ export function createApp({ connect, udpConnect = null, platform = 'cloudflare' 
           cdn,
           detectedNetwork: networkInfo,
           runtimeSettings,
+          serverTimeUtc: new Date().toISOString(),
+          serverEpochMs: Date.now(),
+          effectiveTimezone: resolveEffectiveTimezone(runtimeSettings.timezone, regionFilter),
+          tlsDiagnostics: tlsCtx,
+          routeDiagnostics,
           storageHealth,
           builtinProxyIPs: BUILTIN_PROXYIPS,
           defaultPreferredIPs: DEFAULT_PREFERRED.map((p) => `${p.addr}:${p.port}#${p.note}`),
@@ -407,7 +511,22 @@ export function createApp({ connect, udpConnect = null, platform = 'cloudflare' 
           dohUrl,
           testProxyIP,
         });
-        return json(diag);
+        const now = new Date();
+        const regionHint = url.searchParams.get('region') || runtimeSettings.warpRegion || '';
+        return json({
+          ...diag,
+          serverTimeUtc: now.toISOString(),
+          serverEpochMs: now.getTime(),
+          timezone: runtimeSettings.timezone || '',
+          effectiveTimezone: resolveEffectiveTimezone(runtimeSettings.timezone, regionHint),
+          protocolTimestampInfo: {
+            vless: '无时间戳窗口校验（全球任意时区直接真连接）',
+            shadowsocks: 'AEAD 随机盐值加密，无时间戳窗口限制（全球任意时区直接真连接）',
+            wireguardWss: '受控于系统时钟用于 TLS 1.3 证书与 WARP API 注册（建议偏差 < 60s）',
+          },
+          tlsDiagnostics: tlsCtx,
+          routeDiagnostics,
+        });
       }
 
       if (route === '/api/regions') {
@@ -466,7 +585,8 @@ export function createApp({ connect, udpConnect = null, platform = 'cloudflare' 
             uuid: userID,
             host,
             server: tunnelServer,
-            port: 443,
+            port: tlsCtx.directTls ? 443 : tlsCtx.directPort,
+            tls: tlsCtx.directTls,
             wsPath: tunnelWsPath,
             disableEarlyData: Boolean(runtimeSettings.disableEarlyData),
             enableEch: Boolean(runtimeSettings.enableEch),
@@ -616,6 +736,9 @@ export function createApp({ connect, udpConnect = null, platform = 'cloudflare' 
             subPrefix: hideSub && base ? base : '',
             runtimeSettings,
             storageHealth,
+            tlsDiagnostics: tlsCtx,
+            routeDiagnostics,
+            serverEpochMs: Date.now(),
             platform: activePlatform,
             udpRelaySupported: Boolean(udpConnect),
             antiDetection: {

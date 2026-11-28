@@ -150,10 +150,24 @@ export function getCookie(request, name = COOKIE_NAME) {
   return match ? decodeURIComponent(match[1]) : null;
 }
 
-function isHttpsRequest(request) {
+export function isHttpsRequest(request) {
   if (!request) return true;
   const proto = request.headers?.get('x-forwarded-proto');
   if (proto) return proto.split(',')[0].trim().toLowerCase() === 'https';
+  const cfVisitor = request.headers?.get('cf-visitor');
+  if (cfVisitor) {
+    try {
+      const parsed = JSON.parse(cfVisitor);
+      if (parsed && parsed.scheme) return String(parsed.scheme).toLowerCase() === 'https';
+    } catch {
+      if (/https/i.test(cfVisitor)) return true;
+    }
+  }
+  const forwarded = request.headers?.get('forwarded');
+  if (forwarded) {
+    const match = forwarded.match(/(?:^|[;,\s])proto=([a-z]+)/i);
+    if (match) return match[1].toLowerCase() === 'https';
+  }
   try {
     return new URL(request.url).protocol === 'https:';
   } catch {

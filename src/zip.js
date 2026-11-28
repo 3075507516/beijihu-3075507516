@@ -25,17 +25,51 @@ export function crc32(bytes) {
  * Build an uncompressed (STORE) ZIP byte array from `[{ name, data }]`.
  * Compatible with Android Files, WireGuard for Android, macOS Archive Utility, and Windows Explorer.
  */
-export function buildZipArchive(entries = []) {
+function getDosDateParts(date, timezone = '') {
+  if (timezone) {
+    try {
+      const parts = new Intl.DateTimeFormat('en-US', {
+        timeZone: timezone,
+        year: 'numeric',
+        month: '2-digit',
+        day: '2-digit',
+        hour: '2-digit',
+        minute: '2-digit',
+        second: '2-digit',
+        hour12: false,
+      }).formatToParts(date);
+      const map = Object.fromEntries(parts.map((p) => [p.type, Number(p.value)]));
+      if (Number.isFinite(map.year) && Number.isFinite(map.month) && Number.isFinite(map.day)) {
+        const hour = Number.isFinite(map.hour) ? (map.hour === 24 ? 0 : map.hour) : date.getUTCHours();
+        const minute = Number.isFinite(map.minute) ? map.minute : date.getUTCMinutes();
+        const second = Number.isFinite(map.second) ? map.second : date.getUTCSeconds();
+        return { year: map.year, month: map.month, day: map.day, hour, minute, second };
+      }
+    } catch {
+      // fall through to local Date parts
+    }
+  }
+  return {
+    year: date.getFullYear(),
+    month: date.getMonth() + 1,
+    day: date.getDate(),
+    hour: date.getHours(),
+    minute: date.getMinutes(),
+    second: date.getSeconds(),
+  };
+}
+
+export function buildZipArchive(entries = [], options = {}) {
   const enc = new TextEncoder();
-  const now = new Date();
+  const dp = getDosDateParts(new Date(), options?.timezone || '');
   const dosTime =
-    ((now.getHours() & 0x1f) << 11) |
-    ((now.getMinutes() & 0x3f) << 5) |
-    ((now.getSeconds() >> 1) & 0x1f);
+    ((dp.hour & 0x1f) << 11) |
+    ((dp.minute & 0x3f) << 5) |
+    ((dp.second >> 1) & 0x1f);
   const dosDate =
-    (((Math.max(1980, now.getFullYear()) - 1980) & 0x7f) << 9) |
-    (((now.getMonth() + 1) & 0x0f) << 5) |
-    (now.getDate() & 0x1f);
+    (((Math.max(1980, dp.year) - 1980) & 0x7f) << 9) |
+    ((dp.month & 0x0f) << 5) |
+    (dp.day & 0x1f);
 
   const localParts = [];
   const centralParts = [];

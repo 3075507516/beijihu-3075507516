@@ -85,28 +85,24 @@ if (!resolved.PASSWORD) {
   console.warn('[dev] PASSWORD not set — using local dev PASSWORD ("admin"). Set PASSWORD in .dev.vars or environment for production.');
 }
 
-const port = process.env.DEV_PORT || '3000';
-const args = [
-  'wrangler',
-  'dev',
-  '--ip',
-  '0.0.0.0',
-  '--port',
-  port,
-  '--show-interactive-dev-session=false',
-];
+const port = String(process.env.PORT || process.env.DEV_PORT || '3000');
+const host = process.env.HOST || '0.0.0.0';
 
-for (const [key, value] of Object.entries(resolved)) {
-  args.push('--var', `${key}:${value}`);
-}
-
-const child = spawn('npx', args, {
+const child = spawn(process.execPath, ['server.mjs'], {
   stdio: 'inherit',
   env: {
     ...process.env,
-    WRANGLER_SEND_METRICS: 'false',
+    ...resolved,
+    PORT: port,
+    HOST: host,
   },
 });
+
+for (const sig of ['SIGINT', 'SIGTERM']) {
+  process.on(sig, () => {
+    if (!child.killed) child.kill(sig);
+  });
+}
 
 child.on('exit', (code, signal) => {
   if (signal) {

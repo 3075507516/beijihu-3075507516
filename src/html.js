@@ -3,7 +3,13 @@
 // ECH & network-aware random preferred IP switches, and local theme preference.
 import { FOX_AVATAR } from './avatar.js';
 import { evpBytesToKey } from './vless-core.js';
-import { BUILTIN_PROXYIPS, POPULAR_REGIONS } from './regions.js';
+import {
+  BUILTIN_PROXYIPS,
+  POPULAR_REGIONS,
+  TIMEZONE_OPTIONS,
+  REGION_TIMEZONES,
+  resolveEffectiveTimezone,
+} from './regions.js';
 import { DEFAULT_PREFERRED, buildXrayVisionTemplate } from './nodes.js';
 import { WARP_ENDPOINTS } from './warp.js';
 
@@ -103,6 +109,9 @@ export function panelPage({
   subPrefix = '',
   runtimeSettings = {},
   storageHealth = {},
+  tlsDiagnostics = {},
+  routeDiagnostics = { ok: true, warnings: [] },
+  serverEpochMs = Date.now(),
   antiDetection = {},
   platform = 'cloudflare',
   udpRelaySupported = false,
@@ -119,6 +128,15 @@ export function panelPage({
   const kvHealth = storageHealth?.kv || { bound: false, ok: false, state: 'unbound', kind: 'KV 存储', label: '未绑定（使用环境变量/内存）' };
   const dbHealth = storageHealth?.db || { bound: false, ok: false, state: 'unbound', kind: 'D1 数据库', label: '未绑定（可选）' };
   const healthDotClass = (h) => (h?.state === 'connected' ? 'dot-ok' : h?.state === 'error' ? 'dot-err' : 'dot-idle');
+  const activeTimezone = runtimeSettings.timezone || '';
+  const resolvedTz = resolveEffectiveTimezone(activeTimezone, runtimeSettings.warpRegion || '');
+  const tlsModeVal = runtimeSettings.tlsMode || 'auto';
+  const tlsStatusText = tlsDiagnostics?.mismatchWarning
+    ? `⚠️ ${tlsDiagnostics.mismatchWarning}`
+    : `✅ ${tlsDiagnostics?.directTls === false ? `明文 HTTP/WS (端口 ${tlsDiagnostics?.directPort || 80})` : `TLS 1.3 (端口 ${tlsDiagnostics?.directPort || 443})`} · 探测源协议: ${String(tlsDiagnostics?.detectedProto || 'https').toUpperCase()}`;
+  const routeStatusText = routeDiagnostics?.ok !== false
+    ? `✅ 路由无冲突 (管理前缀: ${routeDiagnostics?.adminBase || base || '/'} · WS前缀: ${routeDiagnostics?.wsPrefix || '/'})`
+    : `⚠️ ${(routeDiagnostics.warnings || []).join('；')}`;
 
   return `<!doctype html>
 <html lang="zh-CN">
@@ -418,13 +436,25 @@ body.theme-light .refresh-alert{background:#fffbeb;color:#92400e;border-color:#f
           <div class="meta-label">阶段 2：Cloudflare CDN 穿透 (cp.cloudflare.com)</div>
           <div class="meta-value" id="diagCfCdn">点击右上角按钮检测 PROXYIP/NAT64 是否生效…</div>
         </div>
+        <div class="meta-item">
+          <div class="meta-label">阶段 3：全球时区与协议时间戳校验</div>
+          <div class="meta-value" id="diagClockStatus" style="font-family:inherit;line-height:1.55;">✅ VLESS / Shadowsocks AEAD 无时间戳窗口限制，全球时区通用；当前生效时区: <strong>${escapeHtml(resolvedTz)}</strong></div>
+        </div>
+        <div class="meta-item">
+          <div class="meta-label">阶段 4：SSL/TLS 加密模式匹配检测</div>
+          <div class="meta-value" id="diagTlsStatus" style="font-family:inherit;line-height:1.55;color:${tlsDiagnostics?.mismatchWarning ? 'var(--yellow)' : 'var(--green)'};">${escapeHtml(tlsStatusText)}</div>
+        </div>
+        <div class="meta-item">
+          <div class="meta-label">阶段 5：Worker 路由隔离与前缀冲突检测</div>
+          <div class="meta-value" id="diagRouteStatus" style="font-family:inherit;line-height:1.55;color:${routeDiagnostics?.ok === false ? 'var(--yellow)' : 'var(--green)'};">${escapeHtml(routeStatusText)}</div>
+        </div>
       </div>
-      <p class="help-note">说明：在 v2rayNG / Karing / NekoBox / Clash 中出现「TCP 通但真连接失败(-1)」常见原因有二：① <strong>默认域名/SNI 被墙</strong>（请绑定自定义域名 + 配置优选 IP 或开启 ECH）；② <strong>访问了套用 Cloudflare CDN 的网站</strong>（如 ChatGPT / 1.1.1.1），Workers 直连被 CF 拦截，必须配置可用的 <code>PROXYIP</code> 或开启 <code>NAT64</code> 兜底穿透。</p>
+      <p class="help-note">说明：① <strong>VLESS / Shadowsocks AEAD 不对时间戳加窗口校验</strong>，跨时区不会断开，但系统时差过大（&gt;60s）会影响 TLS 1.3 证书与地区防风控；② 若 SSL/TLS 模式与反代不匹配（如 Cloudflare 选 <code>Flexible</code> 而源站强制 HTTPS），会造成重定向循环或真连接失败；③ <strong>访问套 CF 站</strong>（如 ChatGPT / 1.1.1.1）需配合 <code>PROXYIP</code> 或 <code>NAT64</code>。</p>
     </div>
 
     <div class="card">
       <div class="card-title">
-        <span>⚙️ 大陆优化、ECH、随机优选与 WebSocket 路径设置</span>
+        <span>⚙️ 大陆优化、全局时区、SSL/TLS 模式与 WebSocket 路径设置</span>
         <button class="btn-sm btn-primary" type="button" onclick="saveChinaSettings()">💾 保存并刷新节点</button>
       </div>
       <div class="meta-grid" style="margin-bottom:12px;">
@@ -450,6 +480,28 @@ body.theme-light .refresh-alert{background:#fffbeb;color:#92400e;border-color:#f
         <div class="meta-item">
           <div class="meta-label">NAT64 IPv6 自动穿透兜底（无 PROXYIP 时推荐开启）</div>
           <input class="region-input" style="margin:0;" id="cfgNat64" type="text" placeholder="填 true 启用默认前缀，或自定义 IPv6 前缀" value="${escapeHtml(runtimeSettings.nat64 || '')}">
+        </div>
+      </div>
+      <div class="meta-grid" style="margin-bottom:12px;">
+        <div class="meta-item">
+          <div class="meta-label">🕰️ 全局时区切换 (TIMEZONE，确保地区 TCP 真连接与时间同步)</div>
+          <div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center;">
+            <select id="cfgTimezone" class="btn-sm" style="flex:1;min-width:200px;" onchange="onTimezoneChanged(this.value)">
+              ${TIMEZONE_OPTIONS.map((tz) => `<option value="${escapeHtml(tz.value)}" ${activeTimezone === tz.value ? 'selected' : ''}>${escapeHtml(tz.label)}</option>`).join('')}
+            </select>
+            <button class="btn-sm" type="button" onclick="autoMatchRegionTimezone()">🔄 按地区自动匹配时区</button>
+          </div>
+          <div id="timezonePreview" class="help-note">当前时区 (${escapeHtml(resolvedTz)})：加载中…</div>
+        </div>
+        <div class="meta-item">
+          <div class="meta-label">🔒 SSL/TLS 加密模式 (TLS_MODE，防止 525/526/重定向循环)</div>
+          <select id="cfgTlsMode" class="btn-sm" style="width:100%;">
+            <option value="auto" ${tlsModeVal === 'auto' ? 'selected' : ''}>🤖 自动匹配（HTTPS 走 443 TLS；直连 HTTP 端口自动免 TLS）</option>
+            <option value="tls" ${tlsModeVal === 'tls' ? 'selected' : ''}>🔒 强制 Full / Full (Strict) TLS 443（有证书反代 / CF 推荐）</option>
+            <option value="flexible" ${tlsModeVal === 'flexible' ? 'selected' : ''}>⚠️ Cloudflare Flexible 灵活模式（边缘 HTTPS · 回源 HTTP）</option>
+            <option value="none" ${tlsModeVal === 'none' ? 'selected' : ''}>🌐 明文 WebSocket 无 TLS（纯 HTTP 端口 / 独角鲸免证书）</option>
+          </select>
+          <div class="help-note">若在 CF 控制台使用 Flexible 而源站强制 HTTPS 会导致重定向循环；小鸡/独角鲸平台直接用分配的 HTTP 端口时选「自动匹配」或「明文 WS」。</div>
         </div>
       </div>
       <div class="meta-item" style="margin-bottom:12px;">
@@ -643,6 +695,16 @@ body.theme-light .refresh-alert{background:#fffbeb;color:#92400e;border-color:#f
         </div>
       </details>
 
+      <div class="meta-item" style="margin-bottom:14px;border-color:${udpRelaySupported ? 'rgba(16,185,129,0.5)' : 'rgba(245,158,11,0.55)'};">
+        <div class="meta-label" style="color:${udpRelaySupported ? 'var(--green)' : 'var(--yellow)'};">
+          ${udpRelaySupported ? '✅ 当前处于支持原生 UDP 转发的 VPS / Docker 运行时：WireGuard 节点指定国家落地 IP 真实有效' : '⚠️ 实验性选项提示：Cloudflare Workers/Pages 及无 UDP 平台 (如 Vercel) 限制'}
+        </div>
+        <div style="font-size:12.5px;line-height:1.75;color:var(--text);">
+          • <strong>部署在 Cloudflare (Workers / Pages) 与不适配平台（如 Vercel）时：</strong>由于平台禁止非 DNS 出站 UDP 套接字（或不支持长连接 WS），<strong>WireGuard 原生链路指定落地 IP 仅为实验性选项，不一定有效</strong>——导出的原生 <code>.conf</code> 仍由 WARP 就近出站，安卓客户端选择指定国家后实际通过 <code>VLESS + WS + TLS 1.3</code> 出站。<br>
+          • <strong>部署在独立 VPS / Docker (<code>server.mjs</code>，含原生 UDP 转发) 时：</strong>WireGuard 节点的指定国家落地 IP <strong>真实有效</strong>！具体操作：① 在「🌍 国家落地 IP 切换」为目标国填入 <strong>支持 UDP 转发的 SOCKS5 节点</strong>（<code>socks5://user:pass@ip:port</code>，或由 VPS 直连出站）；② 在上方选中目标国家并开启 <code>TLS + WebSocket</code> 封装（确保防火墙/Nginx/Caddy 已正确放行端口与 WS Upgrade）；③ 导出 <code>sing-box</code> / <code>Karing</code> / <code>NekoBox</code> JSON（VPS 端 <code>nodeUdpConnect</code> 自动承接非 53 端口 WireGuard UDP 数据报并优先通过 IPv4 出口完成握手）。
+        </div>
+      </div>
+
       <details class="meta-item collapsible-sub" style="margin-bottom:14px;">
         <summary class="sub-summary" style="color:var(--accent);">
           <span>📘 使用说明：如何让 WireGuard / 新版 sing-box 真正使用选定国家落地 IP？</span>
@@ -824,12 +886,14 @@ body.theme-light .refresh-alert{background:#fffbeb;color:#92400e;border-color:#f
       </div>
       <div style="font-size:13px;line-height:1.85;color:var(--text);">
         <p><strong>🚀 多平台部署支持与大陆真连接修复要点：</strong><br>
-        • <strong>Cloudflare Workers / Pages</strong>：支持 <strong>VLESS</strong> 与 <strong>Shadowsocks</strong>（已去掉 Trojan 生成），支持自定义 <code>WS_PATH</code>（如 <code>/vless</code>）、<strong>ECH 开关</strong>、<strong>一键「随机优选」（电信/联通/移动按需分配）</strong>、10 个内置 <code>PROXYIP</code> 穿透与 12 国落地出站。<br>
-        • <strong>Docker / Docker Compose (+ Caddy) / Railway / Render / Fly.io</strong>：原生 <code>node server.mjs</code>，挂载 <code>/data</code> 卷即可永久保存设置与 WARP 历史。<br>
-        • <strong>Vercel</strong>：托管控制台与 <code>/sub/&lt;UUID&gt;</code> 订阅中心（需配合 Workers/Docker 隧道域名）。</p>
-        <p style="margin-top:8px;"><strong>📱 安卓端 JSON 导入与 KV/数据库必选说明：</strong><br>
-        • <strong>Karing / NekoBox / v2rayNG / sing-box</strong> 的 JSON 文件格式互不相同，本面板已严格分区分文件输出，请勿混用。<br>
-        • <strong>KV / D1 数据库说明：</strong>通过环境变量配置时<strong>无需 KV/数据库</strong>；若要在网页端<strong>在线保存落地国家 IP、WARP 避开国家、ECH/随机优选设置，或跨设备同步 WireGuard 历史记录</strong>，请绑定 Cloudflare <code>KV</code> 或 <code>D1 数据库 (DB)</code>。</p>
+        • <strong>Cloudflare Workers / Pages</strong>：支持 <strong>VLESS</strong> 与 <strong>Shadowsocks</strong>（已去掉 Trojan 生成），修复路由精确前缀匹配防止拦截冲突、<code>_routes.json</code>、<strong>ECH</strong>、<strong>一键「随机优选」</strong>与 10 个内置 <code>PROXYIP</code>。<strong>注意：</strong>在 CF 与不支持 UDP 的平台（如 Vercel），WireGuard 节点指定落地 IP 仅为实验性选项，不一定有效。<br>
+        • <strong>独立 VPS / Docker / Docker Compose (+ Caddy / Nginx)</strong>：运行 <code>node server.mjs</code>，自带 <code>TCP_NODELAY</code> + Happy Eyeballs 防卡死 + IPv4 优先 UDP Relay（<strong>WireGuard 指定国家落地 IP 在 VPS 上真实有效</strong>）。<br>
+        • <strong>Render / Railway / Fly.io / 独角鲸平台等小型服务器</strong>：直接以 Node.js 20+ 运行 <code>npm start</code>，监听平台分配的 <code>PORT</code>（<code>HOST=0.0.0.0</code>），数据保存在 <code>DATA_DIR=./data</code>（无需额外数据库）。<br>
+        • <strong>Vercel</strong>：托管控制台与 <code>/sub/&lt;UUID&gt;</code> 订阅中心（Serverless 不支持长连接 WS 与 UDP）。</p>
+        <p style="margin-top:8px;"><strong>🕰️ 全局时区、SSL/TLS 匹配与独角鲸平台快速部署：</strong><br>
+        • <strong>协议时间戳：</strong>VLESS 与 Shadowsocks AEAD 不依赖时间戳校验，全球任意时区均可直接真连接；在「🇨🇳 大陆优选」或「⚙️ 设置」中切换/按地区自动匹配时区可消除时间显示偏差并配合地区防风控。<br>
+        • <strong>SSL/TLS 加密模式：</strong>Cloudflare 反代 VPS 务必设为 <strong>Full / Full (Strict)</strong>，避免 Flexible 引起重定向循环；小鸡/独角鲸平台若直接暴露平台分配的 HTTP 端口且无域名证书，请在面板选择 <strong>「自动匹配」或「明文 WS (无 TLS)」</strong>。<br>
+        • <strong>独角鲸平台等小型服务器 4 步部署：</strong>① 上传代码或拉取仓库，选 Node.js 20/22 环境；② 设环境变量 <code>UUID</code>、<code>PASSWORD</code>、<code>PREFERRED_IPS=direct</code>、<code>DATA_DIR=./data</code>、<code>DEPLOY_PLATFORM=docker</code>；③ 启动命令设为 <code>npm start</code>（自动读取平台 <code>PORT</code> 并绑定 <code>0.0.0.0</code>）；④ 若有绑定 HTTPS 域名设 <code>DOMAIN=你的域名</code> 且 <code>TLS_MODE=tls</code>，若直接用平台分配 HTTP 端口访问则保持 <code>TLS_MODE=auto</code> 或 <code>none</code>，登录后在「真连接诊断」一键核验！</p>
       </div>
     </div>
 
@@ -847,17 +911,17 @@ body.theme-light .refresh-alert{background:#fffbeb;color:#92400e;border-color:#f
           <tbody>
             <tr style="border-bottom:1px solid var(--border);">
               <td style="padding:8px 10px;font-weight:600;">传输与抗阻断</td>
-              <td style="padding:8px 10px;">原生 UDP 2408 极易被限速阻断，大陆推荐导出 <strong>sing-box / Karing / NekoBox / v2rayNG JSON</strong> 走 TCP 443 WSS</td>
-              <td style="padding:8px 10px;"><strong>极强</strong>：Cloudflare / 腾讯云 / 阿里云 CDN HTTPS 伪装 + ECH 隐藏 SNI + 随机优选</td>
+              <td style="padding:8px 10px;">原生 UDP 2408 极易被限速阻断；CF/不适配平台指定落地仅为实验性选项；<strong>VPS 上配合 WSS/UDP Relay 真正有效</strong></td>
+              <td style="padding:8px 10px;"><strong>极强</strong>：Cloudflare / 腾讯云 / 阿里云 CDN HTTPS 伪装 + ECH 隐藏 SNI + 随机优选 + 全球任意时区真连接</td>
             </tr>
             <tr style="border-bottom:1px solid var(--border);">
               <td style="padding:8px 10px;font-weight:600;">多国纯净落地 IP</td>
-              <td style="padding:8px 10px;">需选中「🌍 WARP 节点落地国家/地区选择」后导出对应 JSON 直连该国 VLESS WSS 出口</td>
+              <td style="padding:8px 10px;">VPS 部署时有效；CF 下选中「🌍 WARP 节点落地国家/地区选择」导出的 JSON 会切换至 VLESS WSS 出口</td>
               <td style="padding:8px 10px;"><strong>原生支持 12 国</strong>独立住宅 SOCKS5/HTTP/PROXYIP 精确出站</td>
             </tr>
             <tr>
               <td style="padding:8px 10px;font-weight:600;">选型建议</td>
-              <td style="padding:8px 10px;">海外低延迟/省电续航；大陆请配合面板 JSON 客户端导入</td>
+              <td style="padding:8px 10px;">海外低延迟/省电续航；VPS 上可搭配 WSS 隐藏源站并切区</td>
               <td style="padding:8px 10px;"><strong>中国大陆主力穿墙、ChatGPT/TikTok 解锁、固定国家 IP 首选</strong></td>
             </tr>
           </tbody>
@@ -869,11 +933,21 @@ body.theme-light .refresh-alert{background:#fffbeb;color:#92400e;border-color:#f
   <!-- TAB 6: SETTINGS -->
   <div id="tab-settings" class="tab-content" style="display:none;">
     <div class="card">
-      <div class="card-title">⚙️ 面板设置</div>
+      <div class="card-title">⚙️ 面板设置与时区校准</div>
       <div class="uuid-hint" style="margin:0 0 20px;padding:0;border:0;">
         <div>当前节点 UUID：<code>${escapeHtml(uuid)}</code>。如需更换，请生成后在托管平台更新加密变量 <code>UUID</code> 并重新部署。</div>
         <div class="uuid-tools"><input id="newUuid" type="text" readonly aria-label="新生成的 UUID"><button class="btn-sm" type="button" onclick="generatePanelUuid()">生成 UUID</button><button class="btn-sm" type="button" onclick="copyPanelUuid()">复制 UUID</button></div>
         <div class="help-note">此处生成不会立即轮换服务端 UUID，避免当前节点和订阅突然失效。</div>
+      </div>
+      <div style="max-width:480px;margin-bottom:22px;">
+        <div class="meta-label">全局时区快速设定（跨设备持久化同步）</div>
+        <div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:6px;">
+          <select id="settingsTimezone" class="btn-sm" style="flex:1;min-width:210px;" onchange="syncTimezoneFromSettings(this.value)">
+            ${TIMEZONE_OPTIONS.map((tz) => `<option value="${escapeHtml(tz.value)}" ${activeTimezone === tz.value ? 'selected' : ''}>${escapeHtml(tz.label)}</option>`).join('')}
+          </select>
+          <button class="btn-sm btn-primary" type="button" onclick="saveTimezoneQuick()">💾 保存时区</button>
+        </div>
+        <div class="help-note">切换后即时更新历史时间显示、导出 ZIP 时间戳及地区出口真连接时区上下文。</div>
       </div>
       <div style="max-width:400px;">
         <div class="meta-label">在线修改面板密码</div>
@@ -898,9 +972,12 @@ const RAW_WS_PATH=${JSON.stringify(wsPath || '/?ed=2560')};
 const TEST_WS_PATH=RAW_WS_PATH.startsWith('/')?RAW_WS_PATH:('/'+RAW_WS_PATH);
 const SUB_PREFIX=${JSON.stringify(subPrefix)};
 const WARP_REGIONS=${JSON.stringify(POPULAR_REGIONS)};
+const REGION_TIMEZONES=${JSON.stringify(REGION_TIMEZONES)};
+const SERVER_CLOCK_OFFSET_MS=${Number(serverEpochMs || Date.now())} - Date.now();
 const WARP_AVOID_PRESETS=['CN','HK','MO','TW','RU','US','JP','SG','KR','DE','GB'];
 const WARP_HISTORY_STORAGE_KEY='bjh-warp-history-v1';
 
+let activeTimezoneSetting=${JSON.stringify(runtimeSettings.timezone || '')};
 let selectedWarpRegion=${JSON.stringify(runtimeSettings.warpRegion || '')};
 let avoidWarpRegions=${JSON.stringify(runtimeSettings.warpAvoidRegions || [])};
 let lastWarpProfile = null;
@@ -1410,13 +1487,91 @@ async function testTunnel(idx){
 }
 function testAllLatency(){document.querySelectorAll('#nodeList .node-card').forEach((el)=>{const idx=el.dataset.idx;if(idx!==undefined)testTunnel(Number(idx));});}
 
+function resolveActiveTimezone(){
+  if(activeTimezoneSetting) return activeTimezoneSetting;
+  const code = (selectedWarpRegion || (currentRegionFilter !== 'ALL' ? currentRegionFilter : '') || '').toUpperCase();
+  return REGION_TIMEZONES[code] || Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC';
+}
+
+function formatDateInActiveTz(isoOrDate){
+  const tz = resolveActiveTimezone();
+  const d = isoOrDate ? new Date(isoOrDate) : new Date();
+  if(Number.isNaN(d.getTime())) return '未知时间';
+  try{
+    return new Intl.DateTimeFormat('zh-CN', {
+      timeZone: tz,
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+      hour: '2-digit',
+      minute: '2-digit',
+      second: '2-digit',
+      hour12: false,
+    }).format(d) + ' (' + tz + ')';
+  }catch{
+    return d.toLocaleString('zh-CN', { hour12: false });
+  }
+}
+
+function updateTimezonePreview(){
+  const tz = resolveActiveTimezone();
+  const prev = document.getElementById('timezonePreview');
+  const skewSec = Math.round(Math.abs(SERVER_CLOCK_OFFSET_MS) / 1000);
+  if(prev){
+    prev.textContent = '生效时区 ' + tz + ' · 当前时间: ' + formatDateInActiveTz(Date.now() + SERVER_CLOCK_OFFSET_MS) + '（端云时差约 ' + skewSec + 's）';
+  }
+}
+
+function syncTimezoneSelectors(val){
+  activeTimezoneSetting = val || '';
+  const a = document.getElementById('cfgTimezone');
+  const b = document.getElementById('settingsTimezone');
+  if(a && a.value !== activeTimezoneSetting) a.value = activeTimezoneSetting;
+  if(b && b.value !== activeTimezoneSetting) b.value = activeTimezoneSetting;
+  updateTimezonePreview();
+  renderWarpHistory();
+}
+
+function onTimezoneChanged(val){ syncTimezoneSelectors(val); }
+function syncTimezoneFromSettings(val){ syncTimezoneSelectors(val); }
+
+function autoMatchRegionTimezone(){
+  const regionCode = (selectedWarpRegion || (currentRegionFilter !== 'ALL' ? currentRegionFilter : '') || '').toUpperCase();
+  const matched = REGION_TIMEZONES[regionCode] || '';
+  syncTimezoneSelectors(matched);
+  showToast(matched ? ('已匹配地区 ' + regionCode + ' 时区：' + matched + '（点击保存生效）') : '已切换为按节点地区/浏览器自动匹配');
+}
+
+async function saveTimezoneQuick(){
+  const tz = document.getElementById('settingsTimezone')?.value ?? activeTimezoneSetting;
+  syncTimezoneSelectors(tz);
+  try{
+    const res = await fetch('${base}/api/settings', {
+      method: 'POST',
+      headers: {'content-type': 'application/json'},
+      body: JSON.stringify({ timezone: tz }),
+    });
+    const d = await res.json();
+    if(d.ok){
+      showToast('已保存全局时区：' + (tz || '自动匹配') + '（存储于 ' + d.backend + '）');
+    }else{
+      showToast(d.error || '保存时区失败');
+    }
+  }catch(e){
+    showToast('保存时区异常: ' + e.message);
+  }
+}
+
 async function runTrueConnDiag(){
   const gEl = document.getElementById('diagGstatic');
   const cEl = document.getElementById('diagCfCdn');
+  const clkEl = document.getElementById('diagClockStatus');
+  const tlsEl = document.getElementById('diagTlsStatus');
+  const rtEl = document.getElementById('diagRouteStatus');
   if(gEl){ gEl.style.color='var(--muted)'; gEl.textContent='实测中…'; }
   if(cEl){ cEl.style.color='var(--muted)'; cEl.textContent='实测中…'; }
   try{
-    const res = await fetch('${base}/api/diag');
+    const res = await fetch('${base}/api/diag?region=' + encodeURIComponent(selectedWarpRegion || ''));
     const d = await res.json();
     const g = d.directGstatic || {};
     const c = d.cfCdnCheck || {};
@@ -1429,6 +1584,27 @@ async function runTrueConnDiag(){
       cEl.textContent = c.ok
         ? ('✅ 已穿透 CF CDN (HTTP ' + c.statusCode + ' via ' + c.via + ' ' + (c.viaTarget || '') + ', ' + c.latencyMs + 'ms)')
         : ('⚠️ 未穿透 CF CDN（需配置 PROXYIP 或开启 NAT64）: ' + (c.error || ''));
+    }
+    if(clkEl){
+      const skewMs = d.serverEpochMs ? Math.abs(Date.now() - Number(d.serverEpochMs)) : 0;
+      const tzLabel = d.effectiveTimezone || resolveActiveTimezone();
+      clkEl.style.color = skewMs > 60000 ? 'var(--yellow)' : 'var(--green)';
+      clkEl.textContent = (skewMs > 60000 ? '⚠️ 时差偏大 (' + Math.round(skewMs / 1000) + 's，建议校时) · ' : '✅ 时差正常 (' + Math.round(skewMs / 1000) + 's) · ') +
+        'VLESS/SS 全球时区通用 · 当前时区: ' + tzLabel;
+    }
+    if(tlsEl && d.tlsDiagnostics){
+      const td = d.tlsDiagnostics;
+      tlsEl.style.color = td.mismatchWarning ? 'var(--yellow)' : 'var(--green)';
+      tlsEl.textContent = td.mismatchWarning
+        ? ('⚠️ ' + td.mismatchWarning)
+        : ('✅ ' + (td.directTls === false ? ('明文 HTTP/WS 端口 ' + td.directPort) : ('TLS 1.3 端口 ' + td.directPort)) + ' · 模式: ' + td.tlsMode + ' · 探测协议: ' + String(td.detectedProto || 'https').toUpperCase());
+    }
+    if(rtEl && d.routeDiagnostics){
+      const rd = d.routeDiagnostics;
+      rtEl.style.color = rd.ok ? 'var(--green)' : 'var(--yellow)';
+      rtEl.textContent = rd.ok
+        ? ('✅ 路由精准匹配无冲突 (管理: ' + rd.adminBase + ' · WS: ' + rd.wsPrefix + ')')
+        : ('⚠️ ' + (rd.warnings || []).join('；'));
     }
   }catch(e){
     if(gEl){ gEl.style.color='var(--red)'; gEl.textContent='诊断异常: ' + e.message; }
@@ -1462,6 +1638,8 @@ async function saveChinaSettings(){
   const enableEch = Boolean(document.getElementById('cfgEnableEch')?.checked);
   const randomPreferred = Boolean(document.getElementById('cfgRandomPreferred')?.checked);
   const disableEarlyData = Boolean(document.getElementById('cfgDisableEarlyData')?.checked);
+  const timezone = (document.getElementById('cfgTimezone')?.value || '').trim();
+  const tlsMode = (document.getElementById('cfgTlsMode')?.value || 'auto').trim();
   const payload = {
     domain: (document.getElementById('cfgDomain')?.value || '').trim(),
     wsPath: (document.getElementById('cfgWsPath')?.value || '').trim(),
@@ -1478,6 +1656,8 @@ async function saveChinaSettings(){
     tencentPreferredIPs: (document.getElementById('cfgTencentPreferredIPs')?.value || '').trim(),
     aliyunDomain: (document.getElementById('cfgAliyunDomain')?.value || '').trim(),
     aliyunPreferredIPs: (document.getElementById('cfgAliyunPreferredIPs')?.value || '').trim(),
+    timezone,
+    tlsMode,
   };
   try{
     const res = await fetch('${base}/api/settings', {
@@ -1487,6 +1667,7 @@ async function saveChinaSettings(){
     });
     const d = await res.json();
     if(d.ok){
+      syncTimezoneSelectors(timezone);
       const subCdn = document.getElementById('subCdnSelect');
       if(subCdn) subCdn.value = cdnMode === 'cloudflare' ? '' : cdnMode;
       const qe = document.getElementById('quickEchToggle');
@@ -1689,11 +1870,46 @@ function zipCrc32(bytes){
   return (crc^0xffffffff)>>>0;
 }
 
-function buildClientZipArchive(entries){
+function getDosDatePartsInTz(date, tz){
+  try{
+    const parts = new Intl.DateTimeFormat('en-US', {
+      timeZone: tz || 'UTC',
+      year: 'numeric',
+      month: 'numeric',
+      day: 'numeric',
+      hour: 'numeric',
+      minute: 'numeric',
+      second: 'numeric',
+      hour12: false,
+    }).formatToParts(date);
+    const map = {};
+    for(const p of parts){ if(p.type !== 'literal') map[p.type] = Number(p.value); }
+    return {
+      year: map.year || date.getFullYear(),
+      month: map.month || (date.getMonth() + 1),
+      day: map.day || date.getDate(),
+      hours: (map.hour || 0) % 24,
+      minutes: map.minute || 0,
+      seconds: map.second || 0,
+    };
+  }catch{
+    return {
+      year: date.getFullYear(),
+      month: date.getMonth() + 1,
+      day: date.getDate(),
+      hours: date.getHours(),
+      minutes: date.getMinutes(),
+      seconds: date.getSeconds(),
+    };
+  }
+}
+
+function buildClientZipArchive(entries, options){
   const enc=new TextEncoder();
   const now=new Date();
-  const dosTime=((now.getHours()&0x1f)<<11)|((now.getMinutes()&0x3f)<<5)|((now.getSeconds()>>1)&0x1f);
-  const dosDate=(((Math.max(1980,now.getFullYear())-1980)&0x7f)<<9)|(((now.getMonth()+1)&0x0f)<<5)|(now.getDate()&0x1f);
+  const dp=getDosDatePartsInTz(now, (options && options.timezone) || resolveActiveTimezone());
+  const dosTime=((dp.hours&0x1f)<<11)|((dp.minutes&0x3f)<<5)|((dp.seconds>>1)&0x1f);
+  const dosDate=(((Math.max(1980,dp.year)-1980)&0x7f)<<9)|((dp.month&0x0f)<<5)|(dp.day&0x1f);
   const localParts=[];
   const centralParts=[];
   let offset=0;
@@ -2029,7 +2245,7 @@ function renderWarpHistory(){
   }
   container.innerHTML = warpHistoryItems.map((item, idx) => {
     const opts = item.options || {};
-    const timeStr = item.createdAt ? new Date(item.createdAt).toLocaleString('zh-CN', { hour12: false }) : '未知时间';
+    const timeStr = item.createdAt ? formatDateInActiveTz(item.createdAt) : '未知时间';
     const regionTag = opts.region ? opts.region : 'WARP 智能';
     const avoidTag = Array.isArray(opts.avoidRegions) && opts.avoidRegions.length ? (' · 避开 ' + opts.avoidRegions.join(',')) : '';
     const v4Addr = (item.profile && item.profile.v4) ? item.profile.v4 : '';
@@ -2407,7 +2623,7 @@ function downloadWarpZip(){
   }
   const confName = lastWarpFiles.conf || 'bjh-warp.conf';
   const zipName = lastWarpFiles.zip || 'bjh-warp.zip';
-  const zipBytes = buildClientZipArchive([{ name: confName, data: text }]);
+  const zipBytes = buildClientZipArchive([{ name: confName, data: text }], { timezone: resolveActiveTimezone() });
   downloadBlob(new Blob([zipBytes], { type: 'application/zip' }), zipName);
   showToast('已开始下载 ' + zipName + '（内含 ' + confName + '）');
 }
@@ -2420,6 +2636,7 @@ function copyWarpLink(){
   }
 }
 
+updateTimezonePreview();
 renderWarpAvoidPills();
 renderWarpRegionQuickPills();
 renderActiveWarpClientViewer();

@@ -4,6 +4,8 @@ import {
   POPULAR_REGIONS,
   BUILTIN_PROXYIPS,
   DEFAULT_PROXYIP,
+  REGION_TIMEZONES,
+  TIMEZONE_OPTIONS,
   normalizeRegionCode,
   parseExitProxiesEnv,
   loadRegionExits,
@@ -13,6 +15,9 @@ import {
   loadRuntimeSettings,
   saveRuntimeSettings,
   sanitizeDomainInput,
+  sanitizeTimezoneInput,
+  resolveEffectiveTimezone,
+  normalizeTlsMode,
   checkStorageHealth,
 } from '../src/regions.js';
 import { camouflage } from '../src/camouflage.js';
@@ -21,6 +26,7 @@ import {
   isLoginRateLimited,
   recordLoginFailure,
   clearLoginFailures,
+  isHttpsRequest,
 } from '../src/auth.js';
 
 test('POPULAR_REGIONS covers US, JP, SG, HK, GB (UK alias), EG and at least 10 countries', () => {
@@ -157,6 +163,8 @@ test('loadRuntimeSettings and saveRuntimeSettings merge env defaults with KV per
     nat64: 'true',
     enableFragment: true,
     includeNoTls: true,
+    timezone: 'Asia/Tokyo',
+    tlsMode: 'flexible',
   });
   assert.equal(saved.backend, 'KV');
 
@@ -167,6 +175,8 @@ test('loadRuntimeSettings and saveRuntimeSettings merge env defaults with KV per
   assert.equal(reloaded.nat64, 'true');
   assert.equal(reloaded.enableFragment, true);
   assert.equal(reloaded.includeNoTls, true);
+  assert.equal(reloaded.timezone, 'Asia/Tokyo');
+  assert.equal(reloaded.tlsMode, 'flexible');
 
   assert.equal(sanitizeDomainInput('https://edge.example.com:8443/sub/test'), 'edge.example.com');
   assert.equal(sanitizeDomainInput('  my.domain.org/ '), 'my.domain.org');
@@ -214,6 +224,30 @@ test('loadRuntimeSettings and saveRuntimeSettings merge env defaults with KV per
   assert.match(errorHealth.kv.label, /KV timeout/);
   assert.equal(errorHealth.db.state, 'error');
   assert.match(errorHealth.db.label, /D1 read failed/);
+});
+
+test('timezone helpers, tlsMode normalization, and isHttpsRequest proxy header detection work cleanly', () => {
+  assert.ok(TIMEZONE_OPTIONS.length >= 10);
+  assert.equal(REGION_TIMEZONES.JP, 'Asia/Tokyo');
+  assert.equal(sanitizeTimezoneInput('auto'), '');
+  assert.equal(sanitizeTimezoneInput('Invalid/Zone'), '');
+  assert.equal(sanitizeTimezoneInput('Asia/Shanghai'), 'Asia/Shanghai');
+  assert.equal(resolveEffectiveTimezone('', 'jp'), 'Asia/Tokyo');
+  assert.equal(resolveEffectiveTimezone('America/New_York', 'jp'), 'America/New_York');
+  assert.equal(resolveEffectiveTimezone('', ''), 'UTC');
+
+  assert.equal(normalizeTlsMode('full'), 'tls');
+  assert.equal(normalizeTlsMode('strict'), 'tls');
+  assert.equal(normalizeTlsMode('FLEXIBLE'), 'flexible');
+  assert.equal(normalizeTlsMode('http'), 'none');
+  assert.equal(normalizeTlsMode(''), 'auto');
+
+  const cfVisitorReq = new Request('http://origin.example.com/login', {
+    headers: { 'cf-visitor': '{"scheme":"https"}' },
+  });
+  assert.equal(isHttpsRequest(cfVisitorReq), true);
+  const plainHttpReq = new Request('http://127.0.0.1:8787/login');
+  assert.equal(isHttpsRequest(plainHttpReq), false);
 });
 
 

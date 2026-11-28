@@ -22,6 +22,68 @@ const REGION_ALIASES = {
   UK: 'GB',
 };
 
+export const REGION_TIMEZONES = {
+  US: 'America/New_York',
+  JP: 'Asia/Tokyo',
+  SG: 'Asia/Singapore',
+  HK: 'Asia/Hong_Kong',
+  GB: 'Europe/London',
+  EG: 'Africa/Cairo',
+  DE: 'Europe/Berlin',
+  KR: 'Asia/Seoul',
+  TW: 'Asia/Taipei',
+  NL: 'Europe/Amsterdam',
+  CA: 'America/Toronto',
+  AU: 'Australia/Sydney',
+  GLOBAL: 'UTC',
+};
+
+export const TIMEZONE_OPTIONS = [
+  { value: '', label: '🌐 自动匹配（按节点落地地区 / UTC）' },
+  { value: 'Asia/Shanghai', label: '🇨🇳 UTC+8 · Asia/Shanghai (北京/上海)' },
+  { value: 'Asia/Hong_Kong', label: '🇭🇰 UTC+8 · Asia/Hong_Kong (香港)' },
+  { value: 'Asia/Taipei', label: '🇹🇼 UTC+8 · Asia/Taipei (台北)' },
+  { value: 'Asia/Singapore', label: '🇸🇬 UTC+8 · Asia/Singapore (新加坡)' },
+  { value: 'Asia/Tokyo', label: '🇯🇵 UTC+9 · Asia/Tokyo (东京)' },
+  { value: 'Asia/Seoul', label: '🇰🇷 UTC+9 · Asia/Seoul (首尔)' },
+  { value: 'America/New_York', label: '🇺🇸 UTC-5/-4 · America/New_York (美东)' },
+  { value: 'America/Los_Angeles', label: '🇺🇸 UTC-8/-7 · America/Los_Angeles (美西)' },
+  { value: 'America/Toronto', label: '🇨🇦 UTC-5/-4 · America/Toronto (多伦多)' },
+  { value: 'Europe/London', label: '🇬🇧 UTC+0/+1 · Europe/London (伦敦)' },
+  { value: 'Europe/Berlin', label: '🇩🇪 UTC+1/+2 · Europe/Berlin (法兰克福)' },
+  { value: 'Europe/Amsterdam', label: '🇳🇱 UTC+1/+2 · Europe/Amsterdam (阿姆斯特丹)' },
+  { value: 'Africa/Cairo', label: '🇪🇬 UTC+2/+3 · Africa/Cairo (开罗)' },
+  { value: 'Australia/Sydney', label: '🇦🇺 UTC+10/+11 · Australia/Sydney (悉尼)' },
+  { value: 'UTC', label: '🕰️ UTC+0 · 协调世界时 (UTC)' },
+];
+
+export function sanitizeTimezoneInput(raw) {
+  const s = String(raw || '').trim();
+  if (!s || /^auto$/i.test(s)) return '';
+  try {
+    const fmt = new Intl.DateTimeFormat('en-US', { timeZone: s });
+    return fmt.resolvedOptions().timeZone || s;
+  } catch {
+    return '';
+  }
+}
+
+export function resolveEffectiveTimezone(timezoneSetting = '', regionCode = '') {
+  const clean = sanitizeTimezoneInput(timezoneSetting);
+  if (clean) return clean;
+  const cc = normalizeRegionCode(regionCode);
+  if (cc && REGION_TIMEZONES[cc]) return REGION_TIMEZONES[cc];
+  return 'UTC';
+}
+
+export function normalizeTlsMode(mode) {
+  const m = String(mode || '').trim().toLowerCase();
+  if (m === 'tls' || m === 'full' || m === 'strict') return 'tls';
+  if (m === 'flexible') return 'flexible';
+  if (m === 'none' || m === 'off' || m === 'http') return 'none';
+  return 'auto';
+}
+
 // Official Cloudflare Anycast IPv4 pools grouped by Chinese ISP / Global network
 export const OFFICIAL_CF_PREFERRED_POOLS = {
   CT: {
@@ -479,6 +541,8 @@ const RUNTIME_SETTING_KEYS = [
   'tencentPreferredIPs',
   'aliyunDomain',
   'aliyunPreferredIPs',
+  'timezone',
+  'tlsMode',
 ];
 
 export function sanitizeDomainInput(raw) {
@@ -515,6 +579,8 @@ export async function loadRuntimeSettings(env = {}) {
     tencentPreferredIPs: String(env.TENCENT_CDN_IPS || '').trim(),
     aliyunDomain: sanitizeDomainInput(env.ALIYUN_CDN_DOMAIN || ''),
     aliyunPreferredIPs: String(env.ALIYUN_CDN_IPS || '').trim(),
+    timezone: sanitizeTimezoneInput(env.TIMEZONE || env.TZ || ''),
+    tlsMode: normalizeTlsMode(env.TLS_MODE || env.SSL_MODE || 'auto'),
   };
 
   let persisted = null;
@@ -555,6 +621,10 @@ export async function loadRuntimeSettings(env = {}) {
           base[k] = parseAvoidRegions(persisted[k]);
         } else if (k === 'cdnMode') {
           base[k] = normalizeCdnMode(persisted[k]);
+        } else if (k === 'timezone') {
+          base[k] = sanitizeTimezoneInput(persisted[k]);
+        } else if (k === 'tlsMode') {
+          base[k] = normalizeTlsMode(persisted[k]);
         } else {
           base[k] = String(persisted[k]).trim();
         }
@@ -583,6 +653,10 @@ export async function saveRuntimeSettings(env = {}, updates = {}) {
       next[k] = parseAvoidRegions(updates[k]);
     } else if (k === 'cdnMode') {
       next[k] = normalizeCdnMode(updates[k]);
+    } else if (k === 'timezone') {
+      next[k] = sanitizeTimezoneInput(updates[k]);
+    } else if (k === 'tlsMode') {
+      next[k] = normalizeTlsMode(updates[k]);
     } else {
       next[k] = String(updates[k] ?? '').trim();
     }

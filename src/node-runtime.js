@@ -11,7 +11,13 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 
 export function nodeConnect({ hostname, port }) {
-  const socket = net.createConnection({ host: hostname, port: Number(port) });
+  const socket = net.createConnection({
+    host: hostname,
+    port: Number(port),
+    noDelay: true,
+    autoSelectFamily: true,
+    autoSelectFamilyAttemptTimeout: 300,
+  });
   let isOpened = false;
   let settleOpened;
   let rejectOpened;
@@ -22,6 +28,12 @@ export function nodeConnect({ hostname, port }) {
   });
 
   socket.once('connect', () => {
+    try {
+      socket.setNoDelay(true);
+      socket.setKeepAlive(true, 15000);
+    } catch {
+      // ignore socket option errors on virtual descriptors
+    }
     isOpened = true;
     settleOpened();
   });
@@ -212,9 +224,11 @@ export function nodeUdpConnect({ hostname, port }) {
       let targetIp = String(hostname || '').replace(/^\[|\]$/g, '');
       let family = net.isIP(targetIp);
       if (!family) {
-        const res = await dns.promises.lookup(targetIp);
-        targetIp = res.address;
-        family = res.family;
+        const records = await dns.promises.lookup(targetIp, { all: true });
+        const chosen = records.find((r) => r.family === 4) || records[0];
+        if (!chosen) throw new Error(`DNS lookup failed for ${targetIp}`);
+        targetIp = chosen.address;
+        family = chosen.family;
       }
       if (closed) return;
 
@@ -508,9 +522,32 @@ export function createDiskKv(filePath) {
   };
 }
 
+export function resolveRequestProto(req) {
+  const xfp = req?.headers?.['x-forwarded-proto'];
+  if (xfp) {
+    const val = String(Array.isArray(xfp) ? xfp[0] : xfp).split(',')[0].trim().toLowerCase();
+    if (val === 'https' || val === 'http') return val;
+  }
+  const cfVisitor = req?.headers?.['cf-visitor'];
+  if (cfVisitor) {
+    try {
+      const parsed = JSON.parse(String(cfVisitor));
+      if (parsed?.scheme === 'https' || parsed?.scheme === 'http') return parsed.scheme;
+    } catch {
+      if (/https/i.test(String(cfVisitor))) return 'https';
+    }
+  }
+  const forwarded = req?.headers?.forwarded;
+  if (forwarded) {
+    const m = String(forwarded).match(/(?:^|[;,\s])proto=(https?)/i);
+    if (m) return m[1].toLowerCase();
+  }
+  return req?.socket?.encrypted ? 'https' : 'http';
+}
+
 export async function nodeRequestToWeb(req) {
   const host = req.headers['x-forwarded-host'] || req.headers.host || 'localhost';
-  const proto = String(req.headers['x-forwarded-proto'] || 'http').split(',')[0].trim();
+  const proto = resolveRequestProto(req);
   const fullUrl = `${proto}://${host}${req.url || '/'}`;
 
   const headers = new Headers();

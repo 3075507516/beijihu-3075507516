@@ -220,7 +220,7 @@ test('buildZipArchive generates a valid STORE ZIP archive with CRC32 for WireGua
   const raw = new TextEncoder().encode(confText);
   assert.equal(crc32(new TextEncoder().encode('123456789')), 0xcbf43926);
 
-  const zipBytes = buildZipArchive([{ name: 'bjh-warp.conf', data: confText }]);
+  const zipBytes = buildZipArchive([{ name: 'bjh-warp.conf', data: confText }], { timezone: 'Asia/Tokyo' });
   const view = new DataView(zipBytes.buffer, zipBytes.byteOffset, zipBytes.byteLength);
   assert.equal(view.getUint32(0, true), 0x04034b50);
   assert.equal(view.getUint16(6, true), 0x0800);
@@ -232,6 +232,28 @@ test('buildZipArchive generates a valid STORE ZIP archive with CRC32 for WireGua
   assert.equal(new TextDecoder().decode(zipBytes.subarray(30 + nameLen, 30 + nameLen + raw.length)), confText);
   assert.equal(view.getUint32(zipBytes.length - 22, true), 0x06054b50);
   assert.equal(view.getUint16(zipBytes.length - 12, true), 1);
+
+  const noTlsBundle = buildWarpProfileBundle(
+    {
+      endpoint: 'engage.cloudflareclient.com:2408',
+      v4: '172.16.0.2/32',
+      v6: '2606:4700:110:8757::2/128',
+      peerPublicKey: PEER_KEY,
+      privateKey: 'MOCK_PRIV_KEY_BASE64=',
+      reserved: [1, 2, 3],
+    },
+    {
+      wssTunnel: true,
+      tunnel: { uuid: 'a34b12f8-13c4-4a6b-9d32-8b7f34767c10', host: 'vps.local', port: 8080, tls: false },
+    },
+  );
+  const noTlsSb = JSON.parse(noTlsBundle.singbox);
+  const noTlsOut = noTlsSb.outbounds.find((o) => o.tag === '北极狐-WSS-TLS13-443');
+  assert.equal(noTlsOut.server_port, 8080);
+  assert.equal(noTlsOut.tls, undefined);
+  const noTlsV2rayng = JSON.parse(noTlsBundle.v2rayng);
+  const noTlsVless = noTlsV2rayng.outbounds.find((o) => o.protocol === 'vless');
+  assert.equal(noTlsVless.streamSettings.security, 'none');
 });
 
 test('invalid WARP registration is rejected instead of returning a broken profile', async () => {

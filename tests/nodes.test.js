@@ -21,7 +21,7 @@ import {
 } from '../src/nodes.js';
 import { OFFICIAL_CF_PREFERRED_POOLS, detectClientNetwork } from '../src/regions.js';
 import { resolvePassword } from '../src/auth.js';
-import { createApp } from '../src/app.js';
+import { createApp, detectRouteConflicts, resolveEffectiveTlsContext } from '../src/app.js';
 
 const UUID = 'a34b12f8-13c4-4a6b-9d32-8b7f34767c10';
 
@@ -399,4 +399,87 @@ test('Tencent and Aliyun CDN nodes omit ?ed=2560/max_early_data and support cdn=
   assert.equal(apiPayload.cdn, 'aliyun');
   assert.ok(apiPayload.vless.every((n) => n.cdn === 'aliyun' && n.omitEarlyData === true));
   assert.ok(apiPayload.karingClientConfig && apiPayload.nekoboxClientConfig && apiPayload.v2rayngClientConfig);
+});
+
+test('route isolation prevents ADMIN_PATH/WS_PATH sibling prefix collisions and detects route conflicts', async () => {
+  const conflicts = detectRouteConflicts({ adminBase: '/sub', wsPath: '/sub/ws', hideSub: false });
+  assert.equal(conflicts.ok, false);
+  assert.ok(conflicts.warnings.length >= 2);
+  assert.equal(detectRouteConflicts({ adminBase: '/panel-9x', wsPath: '/vless', hideSub: true }).ok, true);
+
+  const app = createApp({ connect: () => { throw new Error('unused'); }, platform: 'cloudflare' });
+  const env = {
+    UUID,
+    PASSWORD: 'TestStrongPassword!99',
+    ADMIN_PATH: '/admin',
+    WS_PATH: '/vless/',
+  };
+
+  // Sibling /admin-other MUST NOT match ADMIN_PATH=/admin -> camouflaged (404 Nginx page, no login UI)
+  const siblingRes = await app.handleFetch(new Request('https://panel.example.com/admin-other'), env);
+  assert.equal(siblingRes.status, 404);
+  const siblingHtml = await siblingRes.text();
+  assert.match(siblingHtml, /404 Not Found/);
+  assert.doesNotMatch(siblingHtml, /面板访问密码/);
+
+  // Exact /admin MUST render login page
+  const adminRes = await app.handleFetch(new Request('https://panel.example.com/admin'), env);
+  assert.equal(adminRes.status, 200);
+  assert.match(await adminRes.text(), /面板访问密码/);
+
+  // WebSocket Upgrade on sibling /vless-bad MUST be camouflaged (not treated as proxy WS)
+  const badWs = await app.handleFetch(
+    new Request('https://panel.example.com/vless-bad', { headers: { Upgrade: 'websocket' } }),
+    env,
+  );
+  assert.notEqual(badWs.status, 101);
+});
+
+test('resolveEffectiveTlsContext detects Cloudflare Flexible SSL and plain HTTP VPS ports cleanly', async () => {
+  const flexCtx = resolveEffectiveTlsContext({
+    request: new Request('http://vps.example.com/api/nodes', {
+      headers: { 'cf-visitor': '{"scheme":"https"}' },
+    }),
+    url: new URL('http://vps.example.com/api/nodes'),
+    runtimeSettings: { tlsMode: 'auto' },
+    activePlatform: 'docker',
+  });
+  assert.equal(flexCtx.detectedProto, 'https');
+  assert.equal(flexCtx.directTls, true);
+  assert.match(flexCtx.mismatchWarning, /Flexible/);
+
+  const httpVpsCtx = resolveEffectiveTlsContext({
+    request: new Request('http://198.51.100.2:80/api/nodes'),
+    url: new URL('http://198.51.100.2:80/api/nodes'),
+    runtimeSettings: { tlsMode: 'auto', domain: '' },
+    activePlatform: 'docker',
+  });
+  assert.equal(httpVpsCtx.directTls, false);
+  assert.equal(httpVpsCtx.directPort, 80);
+
+  const app = createApp({ connect: () => { throw new Error('unused'); }, platform: 'docker' });
+  const env = {
+    UUID,
+    PASSWORD: 'TestStrongPassword!99',
+    PREFERRED_IPS: 'direct',
+    TLS_MODE: 'none',
+    TIMEZONE: 'Asia/Tokyo',
+  };
+  const form = new FormData();
+  form.set('password', env.PASSWORD);
+  const loginRes = await app.handleFetch(new Request('http://198.51.100.2:8080/login', { method: 'POST', body: form }), env);
+  const cookie = (loginRes.headers.get('set-cookie') || '').split(';')[0];
+
+  const nodesRes = await app.handleFetch(
+    new Request('http://198.51.100.2:8080/api/nodes', { headers: { Cookie: cookie } }),
+    env,
+  );
+  assert.equal(nodesRes.status, 200);
+  const payload = await nodesRes.json();
+  assert.equal(payload.effectiveTimezone, 'Asia/Tokyo');
+  assert.equal(payload.tlsDiagnostics.directTls, false);
+  assert.equal(payload.tlsDiagnostics.directPort, 8080);
+  assert.equal(payload.vless[0].port, 8080);
+  assert.equal(payload.vless[0].tls, false);
+  assert.match(payload.vless[0].link, /security=none/);
 });

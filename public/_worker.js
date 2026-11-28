@@ -1485,8 +1485,9 @@ async function createResilientTcpBridge({
         await maybeExpandProxyHost(candidate);
       }
       const hasMore = candidateIndex < plan.length;
-      const stepDialTimeoutMs = hasMore ? Math.min(dialTimeoutMs, 2500) : dialTimeoutMs;
-      const stepFirstByteTimeoutMs = hasMore && firstByteTimeoutMs > 0 ? Math.min(firstByteTimeoutMs, 1800) : firstByteTimeoutMs;
+      const isRegionalOrUpstream = candidate.scope === "region" || candidate.kind === "upstream";
+      const stepDialTimeoutMs = hasMore ? isRegionalOrUpstream ? Math.max(dialTimeoutMs, 4e3) : Math.min(dialTimeoutMs, 2500) : dialTimeoutMs;
+      const stepFirstByteTimeoutMs = hasMore && firstByteTimeoutMs > 0 ? isRegionalOrUpstream && firstByteTimeoutMs >= 1e3 ? Math.min(Math.max(firstByteTimeoutMs, 3500), 4500) : Math.min(firstByteTimeoutMs, 1800) : firstByteTimeoutMs;
       let dialed;
       try {
         dialed = await dialCandidate(candidate, stepDialTimeoutMs);
@@ -1550,6 +1551,10 @@ async function createResilientTcpBridge({
                 console.warn(`First-byte stall timeout (${candidate.kind} -> ${candidate.host || candidate.proxy?.host || ""}), failing over`);
                 reader.cancel().catch(() => {
                 });
+                try {
+                  reader.releaseLock();
+                } catch {
+                }
                 break;
               }
             } else {
@@ -2513,6 +2518,63 @@ var POPULAR_REGIONS = [
 var REGION_ALIASES = {
   UK: "GB"
 };
+var REGION_TIMEZONES = {
+  US: "America/New_York",
+  JP: "Asia/Tokyo",
+  SG: "Asia/Singapore",
+  HK: "Asia/Hong_Kong",
+  GB: "Europe/London",
+  EG: "Africa/Cairo",
+  DE: "Europe/Berlin",
+  KR: "Asia/Seoul",
+  TW: "Asia/Taipei",
+  NL: "Europe/Amsterdam",
+  CA: "America/Toronto",
+  AU: "Australia/Sydney",
+  GLOBAL: "UTC"
+};
+var TIMEZONE_OPTIONS = [
+  { value: "", label: "\u{1F310} \u81EA\u52A8\u5339\u914D\uFF08\u6309\u8282\u70B9\u843D\u5730\u5730\u533A / UTC\uFF09" },
+  { value: "Asia/Shanghai", label: "\u{1F1E8}\u{1F1F3} UTC+8 \xB7 Asia/Shanghai (\u5317\u4EAC/\u4E0A\u6D77)" },
+  { value: "Asia/Hong_Kong", label: "\u{1F1ED}\u{1F1F0} UTC+8 \xB7 Asia/Hong_Kong (\u9999\u6E2F)" },
+  { value: "Asia/Taipei", label: "\u{1F1F9}\u{1F1FC} UTC+8 \xB7 Asia/Taipei (\u53F0\u5317)" },
+  { value: "Asia/Singapore", label: "\u{1F1F8}\u{1F1EC} UTC+8 \xB7 Asia/Singapore (\u65B0\u52A0\u5761)" },
+  { value: "Asia/Tokyo", label: "\u{1F1EF}\u{1F1F5} UTC+9 \xB7 Asia/Tokyo (\u4E1C\u4EAC)" },
+  { value: "Asia/Seoul", label: "\u{1F1F0}\u{1F1F7} UTC+9 \xB7 Asia/Seoul (\u9996\u5C14)" },
+  { value: "America/New_York", label: "\u{1F1FA}\u{1F1F8} UTC-5/-4 \xB7 America/New_York (\u7F8E\u4E1C)" },
+  { value: "America/Los_Angeles", label: "\u{1F1FA}\u{1F1F8} UTC-8/-7 \xB7 America/Los_Angeles (\u7F8E\u897F)" },
+  { value: "America/Toronto", label: "\u{1F1E8}\u{1F1E6} UTC-5/-4 \xB7 America/Toronto (\u591A\u4F26\u591A)" },
+  { value: "Europe/London", label: "\u{1F1EC}\u{1F1E7} UTC+0/+1 \xB7 Europe/London (\u4F26\u6566)" },
+  { value: "Europe/Berlin", label: "\u{1F1E9}\u{1F1EA} UTC+1/+2 \xB7 Europe/Berlin (\u6CD5\u5170\u514B\u798F)" },
+  { value: "Europe/Amsterdam", label: "\u{1F1F3}\u{1F1F1} UTC+1/+2 \xB7 Europe/Amsterdam (\u963F\u59C6\u65AF\u7279\u4E39)" },
+  { value: "Africa/Cairo", label: "\u{1F1EA}\u{1F1EC} UTC+2/+3 \xB7 Africa/Cairo (\u5F00\u7F57)" },
+  { value: "Australia/Sydney", label: "\u{1F1E6}\u{1F1FA} UTC+10/+11 \xB7 Australia/Sydney (\u6089\u5C3C)" },
+  { value: "UTC", label: "\u{1F570}\uFE0F UTC+0 \xB7 \u534F\u8C03\u4E16\u754C\u65F6 (UTC)" }
+];
+function sanitizeTimezoneInput(raw) {
+  const s = String(raw || "").trim();
+  if (!s || /^auto$/i.test(s)) return "";
+  try {
+    const fmt = new Intl.DateTimeFormat("en-US", { timeZone: s });
+    return fmt.resolvedOptions().timeZone || s;
+  } catch {
+    return "";
+  }
+}
+function resolveEffectiveTimezone(timezoneSetting = "", regionCode = "") {
+  const clean = sanitizeTimezoneInput(timezoneSetting);
+  if (clean) return clean;
+  const cc = normalizeRegionCode(regionCode);
+  if (cc && REGION_TIMEZONES[cc]) return REGION_TIMEZONES[cc];
+  return "UTC";
+}
+function normalizeTlsMode(mode) {
+  const m = String(mode || "").trim().toLowerCase();
+  if (m === "tls" || m === "full" || m === "strict") return "tls";
+  if (m === "flexible") return "flexible";
+  if (m === "none" || m === "off" || m === "http") return "none";
+  return "auto";
+}
 var OFFICIAL_CF_PREFERRED_POOLS = {
   CT: {
     label: "\u4E2D\u56FD\u7535\u4FE1\u4F18\u9009",
@@ -2893,7 +2955,9 @@ var RUNTIME_SETTING_KEYS = [
   "tencentDomain",
   "tencentPreferredIPs",
   "aliyunDomain",
-  "aliyunPreferredIPs"
+  "aliyunPreferredIPs",
+  "timezone",
+  "tlsMode"
 ];
 function sanitizeDomainInput(raw) {
   const s = String(raw || "").trim();
@@ -2927,7 +2991,9 @@ async function loadRuntimeSettings(env = {}) {
     tencentDomain: sanitizeDomainInput(env.TENCENT_CDN_DOMAIN || ""),
     tencentPreferredIPs: String(env.TENCENT_CDN_IPS || "").trim(),
     aliyunDomain: sanitizeDomainInput(env.ALIYUN_CDN_DOMAIN || ""),
-    aliyunPreferredIPs: String(env.ALIYUN_CDN_IPS || "").trim()
+    aliyunPreferredIPs: String(env.ALIYUN_CDN_IPS || "").trim(),
+    timezone: sanitizeTimezoneInput(env.TIMEZONE || env.TZ || ""),
+    tlsMode: normalizeTlsMode(env.TLS_MODE || env.SSL_MODE || "auto")
   };
   let persisted = null;
   if (env.DB && typeof env.DB.prepare === "function") {
@@ -2962,6 +3028,10 @@ async function loadRuntimeSettings(env = {}) {
           base[k] = parseAvoidRegions(persisted[k]);
         } else if (k === "cdnMode") {
           base[k] = normalizeCdnMode(persisted[k]);
+        } else if (k === "timezone") {
+          base[k] = sanitizeTimezoneInput(persisted[k]);
+        } else if (k === "tlsMode") {
+          base[k] = normalizeTlsMode(persisted[k]);
         } else {
           base[k] = String(persisted[k]).trim();
         }
@@ -2987,6 +3057,10 @@ async function saveRuntimeSettings(env = {}, updates = {}) {
       next[k] = parseAvoidRegions(updates[k]);
     } else if (k === "cdnMode") {
       next[k] = normalizeCdnMode(updates[k]);
+    } else if (k === "timezone") {
+      next[k] = sanitizeTimezoneInput(updates[k]);
+    } else if (k === "tlsMode") {
+      next[k] = normalizeTlsMode(updates[k]);
     } else {
       next[k] = String(updates[k] ?? "").trim();
     }
@@ -3618,6 +3692,7 @@ function buildRegionWsPath(baseWsPath, regionCode, strictRegion = false, extraOp
   if (strictRegion) {
     path += "/strict=1";
   }
+  if (!path) path = "/";
   if (!path.startsWith("/")) path = `/${path}`;
   const finalQuery = omitEarlyData ? stripEarlyDataQuery(rawQuery) : rawQuery;
   return finalQuery ? `${path}?${finalQuery}` : path;
@@ -3828,7 +3903,7 @@ function buildNodes(cfg) {
       const exitRaw = regionExits[region.code] || "";
       const exitSpec = parseRegionExitSpec(exitRaw);
       const port = Number(p.port) || 443;
-      const tls = prov.provider === "cloudflare" && cfg.directTls === false && port === Number(cfg.directPort) ? false : !HTTP_PORTS.includes(port);
+      const tls = prov.provider === "cloudflare" && (cfg.forceNoTls === true || cfg.directTls === false && port === Number(cfg.directPort)) ? false : !HTTP_PORTS.includes(port);
       const indexStr = String(i + 1).padStart(2, "0");
       const landingTag = exitRaw ? `\u72EC\u7ACB\u843D\u5730:${exitSpec.kind.toUpperCase()}` : p.note;
       const nodeWsPath = makeWsPath(region.code, exitRaw);
@@ -4719,6 +4794,20 @@ function isHttpsRequest(request) {
   if (!request) return true;
   const proto = request.headers?.get("x-forwarded-proto");
   if (proto) return proto.split(",")[0].trim().toLowerCase() === "https";
+  const cfVisitor = request.headers?.get("cf-visitor");
+  if (cfVisitor) {
+    try {
+      const parsed = JSON.parse(cfVisitor);
+      if (parsed && parsed.scheme) return String(parsed.scheme).toLowerCase() === "https";
+    } catch {
+      if (/https/i.test(cfVisitor)) return true;
+    }
+  }
+  const forwarded = request.headers?.get("forwarded");
+  if (forwarded) {
+    const match = forwarded.match(/(?:^|[;,\s])proto=([a-z]+)/i);
+    if (match) return match[1].toLowerCase() === "https";
+  }
   try {
     return new URL(request.url).protocol === "https:";
   } catch {
@@ -6489,6 +6578,7 @@ function buildVlessWssTls13Outbound({
   host,
   server = "",
   port = 443,
+  tls = true,
   wsPath = "/?ed=2560",
   tag = WSS_TUNNEL_TAG,
   enableEch = false,
@@ -6498,21 +6588,24 @@ function buildVlessWssTls13Outbound({
   const cleanHost = String(host || "").trim() || "your-domain.example.com";
   const targetServer = String(server || "").trim() || cleanHost;
   const path = wsPath.startsWith("/") ? wsPath : `/${wsPath}`;
+  const useTls = tls !== false;
   return {
     type: "vless",
     tag,
     server: targetServer,
-    server_port: Number(port) || 443,
+    server_port: Number(port) || (useTls ? 443 : 80),
     uuid: uuid || "00000000-0000-4000-8000-000000000000",
     ...includeDomainResolver && !isIpAddress(targetServer) ? { domain_resolver: "direct-dns" } : {},
-    tls: {
-      enabled: true,
-      server_name: cleanHost,
-      alpn: ["http/1.1"],
-      min_version: "1.3",
-      utls: { enabled: true, fingerprint: "chrome" },
-      ...enableEch ? { ech: { enabled: true } } : {}
-    },
+    ...useTls ? {
+      tls: {
+        enabled: true,
+        server_name: cleanHost,
+        alpn: ["http/1.1"],
+        min_version: "1.3",
+        utls: { enabled: true, fingerprint: "chrome" },
+        ...enableEch ? { ech: { enabled: true } } : {}
+      }
+    } : {},
     transport: {
       type: "ws",
       path,
@@ -6643,6 +6736,7 @@ function buildModernProfile({
           host: plan.tunnel.host,
           server: plan.tunnel.server || plan.tunnel.host,
           port: plan.tunnel.port || 443,
+          tls: plan.tunnel.tls !== false,
           wsPath: buildRegionWsPath(
             plan.tunnel?.wsPath || (plan.omitEarlyData ? "/" : "/?ed=2560"),
             r.code,
@@ -6662,6 +6756,7 @@ function buildModernProfile({
         host: plan.tunnel.host,
         server: plan.tunnel.server || plan.tunnel.host,
         port: plan.tunnel.port || 443,
+        tls: plan.tunnel.tls !== false,
         wsPath: plan.tunnelWsPath,
         tag: plan.tunnelTag,
         enableEch: plan.enableEch,
@@ -6802,6 +6897,7 @@ function buildWarpNekoboxConfig(renderProfile) {
           host: plan.tunnel.host,
           server: plan.tunnel.server || plan.tunnel.host,
           port: plan.tunnel.port || 443,
+          tls: plan.tunnel.tls !== false,
           wsPath: buildRegionWsPath(
             plan.tunnel?.wsPath || (plan.omitEarlyData ? "/" : "/?ed=2560"),
             r.code,
@@ -6822,6 +6918,7 @@ function buildWarpNekoboxConfig(renderProfile) {
         host: plan.tunnel.host,
         server: plan.tunnel.server || plan.tunnel.host,
         port: plan.tunnel.port || 443,
+        tls: plan.tunnel.tls !== false,
         wsPath: plan.tunnelWsPath,
         tag: plan.tunnelTag,
         enableEch: plan.enableEch,
@@ -6937,6 +7034,7 @@ function buildWarpV2rayngConfig(renderProfile) {
     const vlessTag = plan.tunnelTag;
     const cleanHost = String(plan.tunnel.host || "").trim() || "your-domain.example.com";
     const targetServer = String(plan.tunnel.server || "").trim() || cleanHost;
+    const useTls = plan.tunnel.tls !== false;
     const vlessOutbound = {
       tag: vlessTag,
       protocol: "vless",
@@ -6944,21 +7042,23 @@ function buildWarpV2rayngConfig(renderProfile) {
         vnext: [
           {
             address: targetServer,
-            port: Number(plan.tunnel.port) || 443,
+            port: Number(plan.tunnel.port) || (useTls ? 443 : 80),
             users: [{ id: plan.tunnel.uuid, encryption: "none" }]
           }
         ]
       },
       streamSettings: {
         network: "ws",
-        security: "tls",
-        tlsSettings: {
-          serverName: cleanHost,
-          allowInsecure: false,
-          fingerprint: "chrome",
-          alpn: ["http/1.1"],
-          ...plan.enableEch ? { echConfigList: DEFAULT_ECH_CONFIG } : {}
-        },
+        security: useTls ? "tls" : "none",
+        ...useTls ? {
+          tlsSettings: {
+            serverName: cleanHost,
+            allowInsecure: false,
+            fingerprint: "chrome",
+            alpn: ["http/1.1"],
+            ...plan.enableEch ? { echConfigList: DEFAULT_ECH_CONFIG } : {}
+          }
+        } : {},
         wsSettings: {
           path: plan.tunnelWsPath,
           host: cleanHost,
@@ -7253,6 +7353,9 @@ function panelPage({
   subPrefix = "",
   runtimeSettings = {},
   storageHealth = {},
+  tlsDiagnostics = {},
+  routeDiagnostics = { ok: true, warnings: [] },
+  serverEpochMs = Date.now(),
   antiDetection = {},
   platform = "cloudflare",
   udpRelaySupported = false
@@ -7265,6 +7368,11 @@ function panelPage({
   const kvHealth = storageHealth?.kv || { bound: false, ok: false, state: "unbound", kind: "KV \u5B58\u50A8", label: "\u672A\u7ED1\u5B9A\uFF08\u4F7F\u7528\u73AF\u5883\u53D8\u91CF/\u5185\u5B58\uFF09" };
   const dbHealth = storageHealth?.db || { bound: false, ok: false, state: "unbound", kind: "D1 \u6570\u636E\u5E93", label: "\u672A\u7ED1\u5B9A\uFF08\u53EF\u9009\uFF09" };
   const healthDotClass = (h) => h?.state === "connected" ? "dot-ok" : h?.state === "error" ? "dot-err" : "dot-idle";
+  const activeTimezone = runtimeSettings.timezone || "";
+  const resolvedTz = resolveEffectiveTimezone(activeTimezone, runtimeSettings.warpRegion || "");
+  const tlsModeVal = runtimeSettings.tlsMode || "auto";
+  const tlsStatusText = tlsDiagnostics?.mismatchWarning ? `\u26A0\uFE0F ${tlsDiagnostics.mismatchWarning}` : `\u2705 ${tlsDiagnostics?.directTls === false ? `\u660E\u6587 HTTP/WS (\u7AEF\u53E3 ${tlsDiagnostics?.directPort || 80})` : `TLS 1.3 (\u7AEF\u53E3 ${tlsDiagnostics?.directPort || 443})`} \xB7 \u63A2\u6D4B\u6E90\u534F\u8BAE: ${String(tlsDiagnostics?.detectedProto || "https").toUpperCase()}`;
+  const routeStatusText = routeDiagnostics?.ok !== false ? `\u2705 \u8DEF\u7531\u65E0\u51B2\u7A81 (\u7BA1\u7406\u524D\u7F00: ${routeDiagnostics?.adminBase || base || "/"} \xB7 WS\u524D\u7F00: ${routeDiagnostics?.wsPrefix || "/"})` : `\u26A0\uFE0F ${(routeDiagnostics.warnings || []).join("\uFF1B")}`;
   return `<!doctype html>
 <html lang="zh-CN">
 <head>
@@ -7563,13 +7671,25 @@ body.theme-light .refresh-alert{background:#fffbeb;color:#92400e;border-color:#f
           <div class="meta-label">\u9636\u6BB5 2\uFF1ACloudflare CDN \u7A7F\u900F (cp.cloudflare.com)</div>
           <div class="meta-value" id="diagCfCdn">\u70B9\u51FB\u53F3\u4E0A\u89D2\u6309\u94AE\u68C0\u6D4B PROXYIP/NAT64 \u662F\u5426\u751F\u6548\u2026</div>
         </div>
+        <div class="meta-item">
+          <div class="meta-label">\u9636\u6BB5 3\uFF1A\u5168\u7403\u65F6\u533A\u4E0E\u534F\u8BAE\u65F6\u95F4\u6233\u6821\u9A8C</div>
+          <div class="meta-value" id="diagClockStatus" style="font-family:inherit;line-height:1.55;">\u2705 VLESS / Shadowsocks AEAD \u65E0\u65F6\u95F4\u6233\u7A97\u53E3\u9650\u5236\uFF0C\u5168\u7403\u65F6\u533A\u901A\u7528\uFF1B\u5F53\u524D\u751F\u6548\u65F6\u533A: <strong>${escapeHtml(resolvedTz)}</strong></div>
+        </div>
+        <div class="meta-item">
+          <div class="meta-label">\u9636\u6BB5 4\uFF1ASSL/TLS \u52A0\u5BC6\u6A21\u5F0F\u5339\u914D\u68C0\u6D4B</div>
+          <div class="meta-value" id="diagTlsStatus" style="font-family:inherit;line-height:1.55;color:${tlsDiagnostics?.mismatchWarning ? "var(--yellow)" : "var(--green)"};">${escapeHtml(tlsStatusText)}</div>
+        </div>
+        <div class="meta-item">
+          <div class="meta-label">\u9636\u6BB5 5\uFF1AWorker \u8DEF\u7531\u9694\u79BB\u4E0E\u524D\u7F00\u51B2\u7A81\u68C0\u6D4B</div>
+          <div class="meta-value" id="diagRouteStatus" style="font-family:inherit;line-height:1.55;color:${routeDiagnostics?.ok === false ? "var(--yellow)" : "var(--green)"};">${escapeHtml(routeStatusText)}</div>
+        </div>
       </div>
-      <p class="help-note">\u8BF4\u660E\uFF1A\u5728 v2rayNG / Karing / NekoBox / Clash \u4E2D\u51FA\u73B0\u300CTCP \u901A\u4F46\u771F\u8FDE\u63A5\u5931\u8D25(-1)\u300D\u5E38\u89C1\u539F\u56E0\u6709\u4E8C\uFF1A\u2460 <strong>\u9ED8\u8BA4\u57DF\u540D/SNI \u88AB\u5899</strong>\uFF08\u8BF7\u7ED1\u5B9A\u81EA\u5B9A\u4E49\u57DF\u540D + \u914D\u7F6E\u4F18\u9009 IP \u6216\u5F00\u542F ECH\uFF09\uFF1B\u2461 <strong>\u8BBF\u95EE\u4E86\u5957\u7528 Cloudflare CDN \u7684\u7F51\u7AD9</strong>\uFF08\u5982 ChatGPT / 1.1.1.1\uFF09\uFF0CWorkers \u76F4\u8FDE\u88AB CF \u62E6\u622A\uFF0C\u5FC5\u987B\u914D\u7F6E\u53EF\u7528\u7684 <code>PROXYIP</code> \u6216\u5F00\u542F <code>NAT64</code> \u515C\u5E95\u7A7F\u900F\u3002</p>
+      <p class="help-note">\u8BF4\u660E\uFF1A\u2460 <strong>VLESS / Shadowsocks AEAD \u4E0D\u5BF9\u65F6\u95F4\u6233\u52A0\u7A97\u53E3\u6821\u9A8C</strong>\uFF0C\u8DE8\u65F6\u533A\u4E0D\u4F1A\u65AD\u5F00\uFF0C\u4F46\u7CFB\u7EDF\u65F6\u5DEE\u8FC7\u5927\uFF08&gt;60s\uFF09\u4F1A\u5F71\u54CD TLS 1.3 \u8BC1\u4E66\u4E0E\u5730\u533A\u9632\u98CE\u63A7\uFF1B\u2461 \u82E5 SSL/TLS \u6A21\u5F0F\u4E0E\u53CD\u4EE3\u4E0D\u5339\u914D\uFF08\u5982 Cloudflare \u9009 <code>Flexible</code> \u800C\u6E90\u7AD9\u5F3A\u5236 HTTPS\uFF09\uFF0C\u4F1A\u9020\u6210\u91CD\u5B9A\u5411\u5FAA\u73AF\u6216\u771F\u8FDE\u63A5\u5931\u8D25\uFF1B\u2462 <strong>\u8BBF\u95EE\u5957 CF \u7AD9</strong>\uFF08\u5982 ChatGPT / 1.1.1.1\uFF09\u9700\u914D\u5408 <code>PROXYIP</code> \u6216 <code>NAT64</code>\u3002</p>
     </div>
 
     <div class="card">
       <div class="card-title">
-        <span>\u2699\uFE0F \u5927\u9646\u4F18\u5316\u3001ECH\u3001\u968F\u673A\u4F18\u9009\u4E0E WebSocket \u8DEF\u5F84\u8BBE\u7F6E</span>
+        <span>\u2699\uFE0F \u5927\u9646\u4F18\u5316\u3001\u5168\u5C40\u65F6\u533A\u3001SSL/TLS \u6A21\u5F0F\u4E0E WebSocket \u8DEF\u5F84\u8BBE\u7F6E</span>
         <button class="btn-sm btn-primary" type="button" onclick="saveChinaSettings()">\u{1F4BE} \u4FDD\u5B58\u5E76\u5237\u65B0\u8282\u70B9</button>
       </div>
       <div class="meta-grid" style="margin-bottom:12px;">
@@ -7595,6 +7715,28 @@ body.theme-light .refresh-alert{background:#fffbeb;color:#92400e;border-color:#f
         <div class="meta-item">
           <div class="meta-label">NAT64 IPv6 \u81EA\u52A8\u7A7F\u900F\u515C\u5E95\uFF08\u65E0 PROXYIP \u65F6\u63A8\u8350\u5F00\u542F\uFF09</div>
           <input class="region-input" style="margin:0;" id="cfgNat64" type="text" placeholder="\u586B true \u542F\u7528\u9ED8\u8BA4\u524D\u7F00\uFF0C\u6216\u81EA\u5B9A\u4E49 IPv6 \u524D\u7F00" value="${escapeHtml(runtimeSettings.nat64 || "")}">
+        </div>
+      </div>
+      <div class="meta-grid" style="margin-bottom:12px;">
+        <div class="meta-item">
+          <div class="meta-label">\u{1F570}\uFE0F \u5168\u5C40\u65F6\u533A\u5207\u6362 (TIMEZONE\uFF0C\u786E\u4FDD\u5730\u533A TCP \u771F\u8FDE\u63A5\u4E0E\u65F6\u95F4\u540C\u6B65)</div>
+          <div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center;">
+            <select id="cfgTimezone" class="btn-sm" style="flex:1;min-width:200px;" onchange="onTimezoneChanged(this.value)">
+              ${TIMEZONE_OPTIONS.map((tz) => `<option value="${escapeHtml(tz.value)}" ${activeTimezone === tz.value ? "selected" : ""}>${escapeHtml(tz.label)}</option>`).join("")}
+            </select>
+            <button class="btn-sm" type="button" onclick="autoMatchRegionTimezone()">\u{1F504} \u6309\u5730\u533A\u81EA\u52A8\u5339\u914D\u65F6\u533A</button>
+          </div>
+          <div id="timezonePreview" class="help-note">\u5F53\u524D\u65F6\u533A (${escapeHtml(resolvedTz)})\uFF1A\u52A0\u8F7D\u4E2D\u2026</div>
+        </div>
+        <div class="meta-item">
+          <div class="meta-label">\u{1F512} SSL/TLS \u52A0\u5BC6\u6A21\u5F0F (TLS_MODE\uFF0C\u9632\u6B62 525/526/\u91CD\u5B9A\u5411\u5FAA\u73AF)</div>
+          <select id="cfgTlsMode" class="btn-sm" style="width:100%;">
+            <option value="auto" ${tlsModeVal === "auto" ? "selected" : ""}>\u{1F916} \u81EA\u52A8\u5339\u914D\uFF08HTTPS \u8D70 443 TLS\uFF1B\u76F4\u8FDE HTTP \u7AEF\u53E3\u81EA\u52A8\u514D TLS\uFF09</option>
+            <option value="tls" ${tlsModeVal === "tls" ? "selected" : ""}>\u{1F512} \u5F3A\u5236 Full / Full (Strict) TLS 443\uFF08\u6709\u8BC1\u4E66\u53CD\u4EE3 / CF \u63A8\u8350\uFF09</option>
+            <option value="flexible" ${tlsModeVal === "flexible" ? "selected" : ""}>\u26A0\uFE0F Cloudflare Flexible \u7075\u6D3B\u6A21\u5F0F\uFF08\u8FB9\u7F18 HTTPS \xB7 \u56DE\u6E90 HTTP\uFF09</option>
+            <option value="none" ${tlsModeVal === "none" ? "selected" : ""}>\u{1F310} \u660E\u6587 WebSocket \u65E0 TLS\uFF08\u7EAF HTTP \u7AEF\u53E3 / \u72EC\u89D2\u9CB8\u514D\u8BC1\u4E66\uFF09</option>
+          </select>
+          <div class="help-note">\u82E5\u5728 CF \u63A7\u5236\u53F0\u4F7F\u7528 Flexible \u800C\u6E90\u7AD9\u5F3A\u5236 HTTPS \u4F1A\u5BFC\u81F4\u91CD\u5B9A\u5411\u5FAA\u73AF\uFF1B\u5C0F\u9E21/\u72EC\u89D2\u9CB8\u5E73\u53F0\u76F4\u63A5\u7528\u5206\u914D\u7684 HTTP \u7AEF\u53E3\u65F6\u9009\u300C\u81EA\u52A8\u5339\u914D\u300D\u6216\u300C\u660E\u6587 WS\u300D\u3002</div>
         </div>
       </div>
       <div class="meta-item" style="margin-bottom:12px;">
@@ -7788,6 +7930,16 @@ body.theme-light .refresh-alert{background:#fffbeb;color:#92400e;border-color:#f
         </div>
       </details>
 
+      <div class="meta-item" style="margin-bottom:14px;border-color:${udpRelaySupported ? "rgba(16,185,129,0.5)" : "rgba(245,158,11,0.55)"};">
+        <div class="meta-label" style="color:${udpRelaySupported ? "var(--green)" : "var(--yellow)"};">
+          ${udpRelaySupported ? "\u2705 \u5F53\u524D\u5904\u4E8E\u652F\u6301\u539F\u751F UDP \u8F6C\u53D1\u7684 VPS / Docker \u8FD0\u884C\u65F6\uFF1AWireGuard \u8282\u70B9\u6307\u5B9A\u56FD\u5BB6\u843D\u5730 IP \u771F\u5B9E\u6709\u6548" : "\u26A0\uFE0F \u5B9E\u9A8C\u6027\u9009\u9879\u63D0\u793A\uFF1ACloudflare Workers/Pages \u53CA\u65E0 UDP \u5E73\u53F0 (\u5982 Vercel) \u9650\u5236"}
+        </div>
+        <div style="font-size:12.5px;line-height:1.75;color:var(--text);">
+          \u2022 <strong>\u90E8\u7F72\u5728 Cloudflare (Workers / Pages) \u4E0E\u4E0D\u9002\u914D\u5E73\u53F0\uFF08\u5982 Vercel\uFF09\u65F6\uFF1A</strong>\u7531\u4E8E\u5E73\u53F0\u7981\u6B62\u975E DNS \u51FA\u7AD9 UDP \u5957\u63A5\u5B57\uFF08\u6216\u4E0D\u652F\u6301\u957F\u8FDE\u63A5 WS\uFF09\uFF0C<strong>WireGuard \u539F\u751F\u94FE\u8DEF\u6307\u5B9A\u843D\u5730 IP \u4EC5\u4E3A\u5B9E\u9A8C\u6027\u9009\u9879\uFF0C\u4E0D\u4E00\u5B9A\u6709\u6548</strong>\u2014\u2014\u5BFC\u51FA\u7684\u539F\u751F <code>.conf</code> \u4ECD\u7531 WARP \u5C31\u8FD1\u51FA\u7AD9\uFF0C\u5B89\u5353\u5BA2\u6237\u7AEF\u9009\u62E9\u6307\u5B9A\u56FD\u5BB6\u540E\u5B9E\u9645\u901A\u8FC7 <code>VLESS + WS + TLS 1.3</code> \u51FA\u7AD9\u3002<br>
+          \u2022 <strong>\u90E8\u7F72\u5728\u72EC\u7ACB VPS / Docker (<code>server.mjs</code>\uFF0C\u542B\u539F\u751F UDP \u8F6C\u53D1) \u65F6\uFF1A</strong>WireGuard \u8282\u70B9\u7684\u6307\u5B9A\u56FD\u5BB6\u843D\u5730 IP <strong>\u771F\u5B9E\u6709\u6548</strong>\uFF01\u5177\u4F53\u64CD\u4F5C\uFF1A\u2460 \u5728\u300C\u{1F30D} \u56FD\u5BB6\u843D\u5730 IP \u5207\u6362\u300D\u4E3A\u76EE\u6807\u56FD\u586B\u5165 <strong>\u652F\u6301 UDP \u8F6C\u53D1\u7684 SOCKS5 \u8282\u70B9</strong>\uFF08<code>socks5://user:pass@ip:port</code>\uFF0C\u6216\u7531 VPS \u76F4\u8FDE\u51FA\u7AD9\uFF09\uFF1B\u2461 \u5728\u4E0A\u65B9\u9009\u4E2D\u76EE\u6807\u56FD\u5BB6\u5E76\u5F00\u542F <code>TLS + WebSocket</code> \u5C01\u88C5\uFF08\u786E\u4FDD\u9632\u706B\u5899/Nginx/Caddy \u5DF2\u6B63\u786E\u653E\u884C\u7AEF\u53E3\u4E0E WS Upgrade\uFF09\uFF1B\u2462 \u5BFC\u51FA <code>sing-box</code> / <code>Karing</code> / <code>NekoBox</code> JSON\uFF08VPS \u7AEF <code>nodeUdpConnect</code> \u81EA\u52A8\u627F\u63A5\u975E 53 \u7AEF\u53E3 WireGuard UDP \u6570\u636E\u62A5\u5E76\u4F18\u5148\u901A\u8FC7 IPv4 \u51FA\u53E3\u5B8C\u6210\u63E1\u624B\uFF09\u3002
+        </div>
+      </div>
+
       <details class="meta-item collapsible-sub" style="margin-bottom:14px;">
         <summary class="sub-summary" style="color:var(--accent);">
           <span>\u{1F4D8} \u4F7F\u7528\u8BF4\u660E\uFF1A\u5982\u4F55\u8BA9 WireGuard / \u65B0\u7248 sing-box \u771F\u6B63\u4F7F\u7528\u9009\u5B9A\u56FD\u5BB6\u843D\u5730 IP\uFF1F</span>
@@ -7969,12 +8121,14 @@ body.theme-light .refresh-alert{background:#fffbeb;color:#92400e;border-color:#f
       </div>
       <div style="font-size:13px;line-height:1.85;color:var(--text);">
         <p><strong>\u{1F680} \u591A\u5E73\u53F0\u90E8\u7F72\u652F\u6301\u4E0E\u5927\u9646\u771F\u8FDE\u63A5\u4FEE\u590D\u8981\u70B9\uFF1A</strong><br>
-        \u2022 <strong>Cloudflare Workers / Pages</strong>\uFF1A\u652F\u6301 <strong>VLESS</strong> \u4E0E <strong>Shadowsocks</strong>\uFF08\u5DF2\u53BB\u6389 Trojan \u751F\u6210\uFF09\uFF0C\u652F\u6301\u81EA\u5B9A\u4E49 <code>WS_PATH</code>\uFF08\u5982 <code>/vless</code>\uFF09\u3001<strong>ECH \u5F00\u5173</strong>\u3001<strong>\u4E00\u952E\u300C\u968F\u673A\u4F18\u9009\u300D\uFF08\u7535\u4FE1/\u8054\u901A/\u79FB\u52A8\u6309\u9700\u5206\u914D\uFF09</strong>\u300110 \u4E2A\u5185\u7F6E <code>PROXYIP</code> \u7A7F\u900F\u4E0E 12 \u56FD\u843D\u5730\u51FA\u7AD9\u3002<br>
-        \u2022 <strong>Docker / Docker Compose (+ Caddy) / Railway / Render / Fly.io</strong>\uFF1A\u539F\u751F <code>node server.mjs</code>\uFF0C\u6302\u8F7D <code>/data</code> \u5377\u5373\u53EF\u6C38\u4E45\u4FDD\u5B58\u8BBE\u7F6E\u4E0E WARP \u5386\u53F2\u3002<br>
-        \u2022 <strong>Vercel</strong>\uFF1A\u6258\u7BA1\u63A7\u5236\u53F0\u4E0E <code>/sub/&lt;UUID&gt;</code> \u8BA2\u9605\u4E2D\u5FC3\uFF08\u9700\u914D\u5408 Workers/Docker \u96A7\u9053\u57DF\u540D\uFF09\u3002</p>
-        <p style="margin-top:8px;"><strong>\u{1F4F1} \u5B89\u5353\u7AEF JSON \u5BFC\u5165\u4E0E KV/\u6570\u636E\u5E93\u5FC5\u9009\u8BF4\u660E\uFF1A</strong><br>
-        \u2022 <strong>Karing / NekoBox / v2rayNG / sing-box</strong> \u7684 JSON \u6587\u4EF6\u683C\u5F0F\u4E92\u4E0D\u76F8\u540C\uFF0C\u672C\u9762\u677F\u5DF2\u4E25\u683C\u5206\u533A\u5206\u6587\u4EF6\u8F93\u51FA\uFF0C\u8BF7\u52FF\u6DF7\u7528\u3002<br>
-        \u2022 <strong>KV / D1 \u6570\u636E\u5E93\u8BF4\u660E\uFF1A</strong>\u901A\u8FC7\u73AF\u5883\u53D8\u91CF\u914D\u7F6E\u65F6<strong>\u65E0\u9700 KV/\u6570\u636E\u5E93</strong>\uFF1B\u82E5\u8981\u5728\u7F51\u9875\u7AEF<strong>\u5728\u7EBF\u4FDD\u5B58\u843D\u5730\u56FD\u5BB6 IP\u3001WARP \u907F\u5F00\u56FD\u5BB6\u3001ECH/\u968F\u673A\u4F18\u9009\u8BBE\u7F6E\uFF0C\u6216\u8DE8\u8BBE\u5907\u540C\u6B65 WireGuard \u5386\u53F2\u8BB0\u5F55</strong>\uFF0C\u8BF7\u7ED1\u5B9A Cloudflare <code>KV</code> \u6216 <code>D1 \u6570\u636E\u5E93 (DB)</code>\u3002</p>
+        \u2022 <strong>Cloudflare Workers / Pages</strong>\uFF1A\u652F\u6301 <strong>VLESS</strong> \u4E0E <strong>Shadowsocks</strong>\uFF08\u5DF2\u53BB\u6389 Trojan \u751F\u6210\uFF09\uFF0C\u4FEE\u590D\u8DEF\u7531\u7CBE\u786E\u524D\u7F00\u5339\u914D\u9632\u6B62\u62E6\u622A\u51B2\u7A81\u3001<code>_routes.json</code>\u3001<strong>ECH</strong>\u3001<strong>\u4E00\u952E\u300C\u968F\u673A\u4F18\u9009\u300D</strong>\u4E0E 10 \u4E2A\u5185\u7F6E <code>PROXYIP</code>\u3002<strong>\u6CE8\u610F\uFF1A</strong>\u5728 CF \u4E0E\u4E0D\u652F\u6301 UDP \u7684\u5E73\u53F0\uFF08\u5982 Vercel\uFF09\uFF0CWireGuard \u8282\u70B9\u6307\u5B9A\u843D\u5730 IP \u4EC5\u4E3A\u5B9E\u9A8C\u6027\u9009\u9879\uFF0C\u4E0D\u4E00\u5B9A\u6709\u6548\u3002<br>
+        \u2022 <strong>\u72EC\u7ACB VPS / Docker / Docker Compose (+ Caddy / Nginx)</strong>\uFF1A\u8FD0\u884C <code>node server.mjs</code>\uFF0C\u81EA\u5E26 <code>TCP_NODELAY</code> + Happy Eyeballs \u9632\u5361\u6B7B + IPv4 \u4F18\u5148 UDP Relay\uFF08<strong>WireGuard \u6307\u5B9A\u56FD\u5BB6\u843D\u5730 IP \u5728 VPS \u4E0A\u771F\u5B9E\u6709\u6548</strong>\uFF09\u3002<br>
+        \u2022 <strong>Render / Railway / Fly.io / \u72EC\u89D2\u9CB8\u5E73\u53F0\u7B49\u5C0F\u578B\u670D\u52A1\u5668</strong>\uFF1A\u76F4\u63A5\u4EE5 Node.js 20+ \u8FD0\u884C <code>npm start</code>\uFF0C\u76D1\u542C\u5E73\u53F0\u5206\u914D\u7684 <code>PORT</code>\uFF08<code>HOST=0.0.0.0</code>\uFF09\uFF0C\u6570\u636E\u4FDD\u5B58\u5728 <code>DATA_DIR=./data</code>\uFF08\u65E0\u9700\u989D\u5916\u6570\u636E\u5E93\uFF09\u3002<br>
+        \u2022 <strong>Vercel</strong>\uFF1A\u6258\u7BA1\u63A7\u5236\u53F0\u4E0E <code>/sub/&lt;UUID&gt;</code> \u8BA2\u9605\u4E2D\u5FC3\uFF08Serverless \u4E0D\u652F\u6301\u957F\u8FDE\u63A5 WS \u4E0E UDP\uFF09\u3002</p>
+        <p style="margin-top:8px;"><strong>\u{1F570}\uFE0F \u5168\u5C40\u65F6\u533A\u3001SSL/TLS \u5339\u914D\u4E0E\u72EC\u89D2\u9CB8\u5E73\u53F0\u5FEB\u901F\u90E8\u7F72\uFF1A</strong><br>
+        \u2022 <strong>\u534F\u8BAE\u65F6\u95F4\u6233\uFF1A</strong>VLESS \u4E0E Shadowsocks AEAD \u4E0D\u4F9D\u8D56\u65F6\u95F4\u6233\u6821\u9A8C\uFF0C\u5168\u7403\u4EFB\u610F\u65F6\u533A\u5747\u53EF\u76F4\u63A5\u771F\u8FDE\u63A5\uFF1B\u5728\u300C\u{1F1E8}\u{1F1F3} \u5927\u9646\u4F18\u9009\u300D\u6216\u300C\u2699\uFE0F \u8BBE\u7F6E\u300D\u4E2D\u5207\u6362/\u6309\u5730\u533A\u81EA\u52A8\u5339\u914D\u65F6\u533A\u53EF\u6D88\u9664\u65F6\u95F4\u663E\u793A\u504F\u5DEE\u5E76\u914D\u5408\u5730\u533A\u9632\u98CE\u63A7\u3002<br>
+        \u2022 <strong>SSL/TLS \u52A0\u5BC6\u6A21\u5F0F\uFF1A</strong>Cloudflare \u53CD\u4EE3 VPS \u52A1\u5FC5\u8BBE\u4E3A <strong>Full / Full (Strict)</strong>\uFF0C\u907F\u514D Flexible \u5F15\u8D77\u91CD\u5B9A\u5411\u5FAA\u73AF\uFF1B\u5C0F\u9E21/\u72EC\u89D2\u9CB8\u5E73\u53F0\u82E5\u76F4\u63A5\u66B4\u9732\u5E73\u53F0\u5206\u914D\u7684 HTTP \u7AEF\u53E3\u4E14\u65E0\u57DF\u540D\u8BC1\u4E66\uFF0C\u8BF7\u5728\u9762\u677F\u9009\u62E9 <strong>\u300C\u81EA\u52A8\u5339\u914D\u300D\u6216\u300C\u660E\u6587 WS (\u65E0 TLS)\u300D</strong>\u3002<br>
+        \u2022 <strong>\u72EC\u89D2\u9CB8\u5E73\u53F0\u7B49\u5C0F\u578B\u670D\u52A1\u5668 4 \u6B65\u90E8\u7F72\uFF1A</strong>\u2460 \u4E0A\u4F20\u4EE3\u7801\u6216\u62C9\u53D6\u4ED3\u5E93\uFF0C\u9009 Node.js 20/22 \u73AF\u5883\uFF1B\u2461 \u8BBE\u73AF\u5883\u53D8\u91CF <code>UUID</code>\u3001<code>PASSWORD</code>\u3001<code>PREFERRED_IPS=direct</code>\u3001<code>DATA_DIR=./data</code>\u3001<code>DEPLOY_PLATFORM=docker</code>\uFF1B\u2462 \u542F\u52A8\u547D\u4EE4\u8BBE\u4E3A <code>npm start</code>\uFF08\u81EA\u52A8\u8BFB\u53D6\u5E73\u53F0 <code>PORT</code> \u5E76\u7ED1\u5B9A <code>0.0.0.0</code>\uFF09\uFF1B\u2463 \u82E5\u6709\u7ED1\u5B9A HTTPS \u57DF\u540D\u8BBE <code>DOMAIN=\u4F60\u7684\u57DF\u540D</code> \u4E14 <code>TLS_MODE=tls</code>\uFF0C\u82E5\u76F4\u63A5\u7528\u5E73\u53F0\u5206\u914D HTTP \u7AEF\u53E3\u8BBF\u95EE\u5219\u4FDD\u6301 <code>TLS_MODE=auto</code> \u6216 <code>none</code>\uFF0C\u767B\u5F55\u540E\u5728\u300C\u771F\u8FDE\u63A5\u8BCA\u65AD\u300D\u4E00\u952E\u6838\u9A8C\uFF01</p>
       </div>
     </div>
 
@@ -7992,17 +8146,17 @@ body.theme-light .refresh-alert{background:#fffbeb;color:#92400e;border-color:#f
           <tbody>
             <tr style="border-bottom:1px solid var(--border);">
               <td style="padding:8px 10px;font-weight:600;">\u4F20\u8F93\u4E0E\u6297\u963B\u65AD</td>
-              <td style="padding:8px 10px;">\u539F\u751F UDP 2408 \u6781\u6613\u88AB\u9650\u901F\u963B\u65AD\uFF0C\u5927\u9646\u63A8\u8350\u5BFC\u51FA <strong>sing-box / Karing / NekoBox / v2rayNG JSON</strong> \u8D70 TCP 443 WSS</td>
-              <td style="padding:8px 10px;"><strong>\u6781\u5F3A</strong>\uFF1ACloudflare / \u817E\u8BAF\u4E91 / \u963F\u91CC\u4E91 CDN HTTPS \u4F2A\u88C5 + ECH \u9690\u85CF SNI + \u968F\u673A\u4F18\u9009</td>
+              <td style="padding:8px 10px;">\u539F\u751F UDP 2408 \u6781\u6613\u88AB\u9650\u901F\u963B\u65AD\uFF1BCF/\u4E0D\u9002\u914D\u5E73\u53F0\u6307\u5B9A\u843D\u5730\u4EC5\u4E3A\u5B9E\u9A8C\u6027\u9009\u9879\uFF1B<strong>VPS \u4E0A\u914D\u5408 WSS/UDP Relay \u771F\u6B63\u6709\u6548</strong></td>
+              <td style="padding:8px 10px;"><strong>\u6781\u5F3A</strong>\uFF1ACloudflare / \u817E\u8BAF\u4E91 / \u963F\u91CC\u4E91 CDN HTTPS \u4F2A\u88C5 + ECH \u9690\u85CF SNI + \u968F\u673A\u4F18\u9009 + \u5168\u7403\u4EFB\u610F\u65F6\u533A\u771F\u8FDE\u63A5</td>
             </tr>
             <tr style="border-bottom:1px solid var(--border);">
               <td style="padding:8px 10px;font-weight:600;">\u591A\u56FD\u7EAF\u51C0\u843D\u5730 IP</td>
-              <td style="padding:8px 10px;">\u9700\u9009\u4E2D\u300C\u{1F30D} WARP \u8282\u70B9\u843D\u5730\u56FD\u5BB6/\u5730\u533A\u9009\u62E9\u300D\u540E\u5BFC\u51FA\u5BF9\u5E94 JSON \u76F4\u8FDE\u8BE5\u56FD VLESS WSS \u51FA\u53E3</td>
+              <td style="padding:8px 10px;">VPS \u90E8\u7F72\u65F6\u6709\u6548\uFF1BCF \u4E0B\u9009\u4E2D\u300C\u{1F30D} WARP \u8282\u70B9\u843D\u5730\u56FD\u5BB6/\u5730\u533A\u9009\u62E9\u300D\u5BFC\u51FA\u7684 JSON \u4F1A\u5207\u6362\u81F3 VLESS WSS \u51FA\u53E3</td>
               <td style="padding:8px 10px;"><strong>\u539F\u751F\u652F\u6301 12 \u56FD</strong>\u72EC\u7ACB\u4F4F\u5B85 SOCKS5/HTTP/PROXYIP \u7CBE\u786E\u51FA\u7AD9</td>
             </tr>
             <tr>
               <td style="padding:8px 10px;font-weight:600;">\u9009\u578B\u5EFA\u8BAE</td>
-              <td style="padding:8px 10px;">\u6D77\u5916\u4F4E\u5EF6\u8FDF/\u7701\u7535\u7EED\u822A\uFF1B\u5927\u9646\u8BF7\u914D\u5408\u9762\u677F JSON \u5BA2\u6237\u7AEF\u5BFC\u5165</td>
+              <td style="padding:8px 10px;">\u6D77\u5916\u4F4E\u5EF6\u8FDF/\u7701\u7535\u7EED\u822A\uFF1BVPS \u4E0A\u53EF\u642D\u914D WSS \u9690\u85CF\u6E90\u7AD9\u5E76\u5207\u533A</td>
               <td style="padding:8px 10px;"><strong>\u4E2D\u56FD\u5927\u9646\u4E3B\u529B\u7A7F\u5899\u3001ChatGPT/TikTok \u89E3\u9501\u3001\u56FA\u5B9A\u56FD\u5BB6 IP \u9996\u9009</strong></td>
             </tr>
           </tbody>
@@ -8014,11 +8168,21 @@ body.theme-light .refresh-alert{background:#fffbeb;color:#92400e;border-color:#f
   <!-- TAB 6: SETTINGS -->
   <div id="tab-settings" class="tab-content" style="display:none;">
     <div class="card">
-      <div class="card-title">\u2699\uFE0F \u9762\u677F\u8BBE\u7F6E</div>
+      <div class="card-title">\u2699\uFE0F \u9762\u677F\u8BBE\u7F6E\u4E0E\u65F6\u533A\u6821\u51C6</div>
       <div class="uuid-hint" style="margin:0 0 20px;padding:0;border:0;">
         <div>\u5F53\u524D\u8282\u70B9 UUID\uFF1A<code>${escapeHtml(uuid)}</code>\u3002\u5982\u9700\u66F4\u6362\uFF0C\u8BF7\u751F\u6210\u540E\u5728\u6258\u7BA1\u5E73\u53F0\u66F4\u65B0\u52A0\u5BC6\u53D8\u91CF <code>UUID</code> \u5E76\u91CD\u65B0\u90E8\u7F72\u3002</div>
         <div class="uuid-tools"><input id="newUuid" type="text" readonly aria-label="\u65B0\u751F\u6210\u7684 UUID"><button class="btn-sm" type="button" onclick="generatePanelUuid()">\u751F\u6210 UUID</button><button class="btn-sm" type="button" onclick="copyPanelUuid()">\u590D\u5236 UUID</button></div>
         <div class="help-note">\u6B64\u5904\u751F\u6210\u4E0D\u4F1A\u7ACB\u5373\u8F6E\u6362\u670D\u52A1\u7AEF UUID\uFF0C\u907F\u514D\u5F53\u524D\u8282\u70B9\u548C\u8BA2\u9605\u7A81\u7136\u5931\u6548\u3002</div>
+      </div>
+      <div style="max-width:480px;margin-bottom:22px;">
+        <div class="meta-label">\u5168\u5C40\u65F6\u533A\u5FEB\u901F\u8BBE\u5B9A\uFF08\u8DE8\u8BBE\u5907\u6301\u4E45\u5316\u540C\u6B65\uFF09</div>
+        <div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:6px;">
+          <select id="settingsTimezone" class="btn-sm" style="flex:1;min-width:210px;" onchange="syncTimezoneFromSettings(this.value)">
+            ${TIMEZONE_OPTIONS.map((tz) => `<option value="${escapeHtml(tz.value)}" ${activeTimezone === tz.value ? "selected" : ""}>${escapeHtml(tz.label)}</option>`).join("")}
+          </select>
+          <button class="btn-sm btn-primary" type="button" onclick="saveTimezoneQuick()">\u{1F4BE} \u4FDD\u5B58\u65F6\u533A</button>
+        </div>
+        <div class="help-note">\u5207\u6362\u540E\u5373\u65F6\u66F4\u65B0\u5386\u53F2\u65F6\u95F4\u663E\u793A\u3001\u5BFC\u51FA ZIP \u65F6\u95F4\u6233\u53CA\u5730\u533A\u51FA\u53E3\u771F\u8FDE\u63A5\u65F6\u533A\u4E0A\u4E0B\u6587\u3002</div>
       </div>
       <div style="max-width:400px;">
         <div class="meta-label">\u5728\u7EBF\u4FEE\u6539\u9762\u677F\u5BC6\u7801</div>
@@ -8043,9 +8207,12 @@ const RAW_WS_PATH=${JSON.stringify(wsPath || "/?ed=2560")};
 const TEST_WS_PATH=RAW_WS_PATH.startsWith('/')?RAW_WS_PATH:('/'+RAW_WS_PATH);
 const SUB_PREFIX=${JSON.stringify(subPrefix)};
 const WARP_REGIONS=${JSON.stringify(POPULAR_REGIONS)};
+const REGION_TIMEZONES=${JSON.stringify(REGION_TIMEZONES)};
+const SERVER_CLOCK_OFFSET_MS=${Number(serverEpochMs || Date.now())} - Date.now();
 const WARP_AVOID_PRESETS=['CN','HK','MO','TW','RU','US','JP','SG','KR','DE','GB'];
 const WARP_HISTORY_STORAGE_KEY='bjh-warp-history-v1';
 
+let activeTimezoneSetting=${JSON.stringify(runtimeSettings.timezone || "")};
 let selectedWarpRegion=${JSON.stringify(runtimeSettings.warpRegion || "")};
 let avoidWarpRegions=${JSON.stringify(runtimeSettings.warpAvoidRegions || [])};
 let lastWarpProfile = null;
@@ -8555,13 +8722,91 @@ async function testTunnel(idx){
 }
 function testAllLatency(){document.querySelectorAll('#nodeList .node-card').forEach((el)=>{const idx=el.dataset.idx;if(idx!==undefined)testTunnel(Number(idx));});}
 
+function resolveActiveTimezone(){
+  if(activeTimezoneSetting) return activeTimezoneSetting;
+  const code = (selectedWarpRegion || (currentRegionFilter !== 'ALL' ? currentRegionFilter : '') || '').toUpperCase();
+  return REGION_TIMEZONES[code] || Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC';
+}
+
+function formatDateInActiveTz(isoOrDate){
+  const tz = resolveActiveTimezone();
+  const d = isoOrDate ? new Date(isoOrDate) : new Date();
+  if(Number.isNaN(d.getTime())) return '\u672A\u77E5\u65F6\u95F4';
+  try{
+    return new Intl.DateTimeFormat('zh-CN', {
+      timeZone: tz,
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+      hour: '2-digit',
+      minute: '2-digit',
+      second: '2-digit',
+      hour12: false,
+    }).format(d) + ' (' + tz + ')';
+  }catch{
+    return d.toLocaleString('zh-CN', { hour12: false });
+  }
+}
+
+function updateTimezonePreview(){
+  const tz = resolveActiveTimezone();
+  const prev = document.getElementById('timezonePreview');
+  const skewSec = Math.round(Math.abs(SERVER_CLOCK_OFFSET_MS) / 1000);
+  if(prev){
+    prev.textContent = '\u751F\u6548\u65F6\u533A ' + tz + ' \xB7 \u5F53\u524D\u65F6\u95F4: ' + formatDateInActiveTz(Date.now() + SERVER_CLOCK_OFFSET_MS) + '\uFF08\u7AEF\u4E91\u65F6\u5DEE\u7EA6 ' + skewSec + 's\uFF09';
+  }
+}
+
+function syncTimezoneSelectors(val){
+  activeTimezoneSetting = val || '';
+  const a = document.getElementById('cfgTimezone');
+  const b = document.getElementById('settingsTimezone');
+  if(a && a.value !== activeTimezoneSetting) a.value = activeTimezoneSetting;
+  if(b && b.value !== activeTimezoneSetting) b.value = activeTimezoneSetting;
+  updateTimezonePreview();
+  renderWarpHistory();
+}
+
+function onTimezoneChanged(val){ syncTimezoneSelectors(val); }
+function syncTimezoneFromSettings(val){ syncTimezoneSelectors(val); }
+
+function autoMatchRegionTimezone(){
+  const regionCode = (selectedWarpRegion || (currentRegionFilter !== 'ALL' ? currentRegionFilter : '') || '').toUpperCase();
+  const matched = REGION_TIMEZONES[regionCode] || '';
+  syncTimezoneSelectors(matched);
+  showToast(matched ? ('\u5DF2\u5339\u914D\u5730\u533A ' + regionCode + ' \u65F6\u533A\uFF1A' + matched + '\uFF08\u70B9\u51FB\u4FDD\u5B58\u751F\u6548\uFF09') : '\u5DF2\u5207\u6362\u4E3A\u6309\u8282\u70B9\u5730\u533A/\u6D4F\u89C8\u5668\u81EA\u52A8\u5339\u914D');
+}
+
+async function saveTimezoneQuick(){
+  const tz = document.getElementById('settingsTimezone')?.value ?? activeTimezoneSetting;
+  syncTimezoneSelectors(tz);
+  try{
+    const res = await fetch('${base}/api/settings', {
+      method: 'POST',
+      headers: {'content-type': 'application/json'},
+      body: JSON.stringify({ timezone: tz }),
+    });
+    const d = await res.json();
+    if(d.ok){
+      showToast('\u5DF2\u4FDD\u5B58\u5168\u5C40\u65F6\u533A\uFF1A' + (tz || '\u81EA\u52A8\u5339\u914D') + '\uFF08\u5B58\u50A8\u4E8E ' + d.backend + '\uFF09');
+    }else{
+      showToast(d.error || '\u4FDD\u5B58\u65F6\u533A\u5931\u8D25');
+    }
+  }catch(e){
+    showToast('\u4FDD\u5B58\u65F6\u533A\u5F02\u5E38: ' + e.message);
+  }
+}
+
 async function runTrueConnDiag(){
   const gEl = document.getElementById('diagGstatic');
   const cEl = document.getElementById('diagCfCdn');
+  const clkEl = document.getElementById('diagClockStatus');
+  const tlsEl = document.getElementById('diagTlsStatus');
+  const rtEl = document.getElementById('diagRouteStatus');
   if(gEl){ gEl.style.color='var(--muted)'; gEl.textContent='\u5B9E\u6D4B\u4E2D\u2026'; }
   if(cEl){ cEl.style.color='var(--muted)'; cEl.textContent='\u5B9E\u6D4B\u4E2D\u2026'; }
   try{
-    const res = await fetch('${base}/api/diag');
+    const res = await fetch('${base}/api/diag?region=' + encodeURIComponent(selectedWarpRegion || ''));
     const d = await res.json();
     const g = d.directGstatic || {};
     const c = d.cfCdnCheck || {};
@@ -8574,6 +8819,27 @@ async function runTrueConnDiag(){
       cEl.textContent = c.ok
         ? ('\u2705 \u5DF2\u7A7F\u900F CF CDN (HTTP ' + c.statusCode + ' via ' + c.via + ' ' + (c.viaTarget || '') + ', ' + c.latencyMs + 'ms)')
         : ('\u26A0\uFE0F \u672A\u7A7F\u900F CF CDN\uFF08\u9700\u914D\u7F6E PROXYIP \u6216\u5F00\u542F NAT64\uFF09: ' + (c.error || ''));
+    }
+    if(clkEl){
+      const skewMs = d.serverEpochMs ? Math.abs(Date.now() - Number(d.serverEpochMs)) : 0;
+      const tzLabel = d.effectiveTimezone || resolveActiveTimezone();
+      clkEl.style.color = skewMs > 60000 ? 'var(--yellow)' : 'var(--green)';
+      clkEl.textContent = (skewMs > 60000 ? '\u26A0\uFE0F \u65F6\u5DEE\u504F\u5927 (' + Math.round(skewMs / 1000) + 's\uFF0C\u5EFA\u8BAE\u6821\u65F6) \xB7 ' : '\u2705 \u65F6\u5DEE\u6B63\u5E38 (' + Math.round(skewMs / 1000) + 's) \xB7 ') +
+        'VLESS/SS \u5168\u7403\u65F6\u533A\u901A\u7528 \xB7 \u5F53\u524D\u65F6\u533A: ' + tzLabel;
+    }
+    if(tlsEl && d.tlsDiagnostics){
+      const td = d.tlsDiagnostics;
+      tlsEl.style.color = td.mismatchWarning ? 'var(--yellow)' : 'var(--green)';
+      tlsEl.textContent = td.mismatchWarning
+        ? ('\u26A0\uFE0F ' + td.mismatchWarning)
+        : ('\u2705 ' + (td.directTls === false ? ('\u660E\u6587 HTTP/WS \u7AEF\u53E3 ' + td.directPort) : ('TLS 1.3 \u7AEF\u53E3 ' + td.directPort)) + ' \xB7 \u6A21\u5F0F: ' + td.tlsMode + ' \xB7 \u63A2\u6D4B\u534F\u8BAE: ' + String(td.detectedProto || 'https').toUpperCase());
+    }
+    if(rtEl && d.routeDiagnostics){
+      const rd = d.routeDiagnostics;
+      rtEl.style.color = rd.ok ? 'var(--green)' : 'var(--yellow)';
+      rtEl.textContent = rd.ok
+        ? ('\u2705 \u8DEF\u7531\u7CBE\u51C6\u5339\u914D\u65E0\u51B2\u7A81 (\u7BA1\u7406: ' + rd.adminBase + ' \xB7 WS: ' + rd.wsPrefix + ')')
+        : ('\u26A0\uFE0F ' + (rd.warnings || []).join('\uFF1B'));
     }
   }catch(e){
     if(gEl){ gEl.style.color='var(--red)'; gEl.textContent='\u8BCA\u65AD\u5F02\u5E38: ' + e.message; }
@@ -8607,6 +8873,8 @@ async function saveChinaSettings(){
   const enableEch = Boolean(document.getElementById('cfgEnableEch')?.checked);
   const randomPreferred = Boolean(document.getElementById('cfgRandomPreferred')?.checked);
   const disableEarlyData = Boolean(document.getElementById('cfgDisableEarlyData')?.checked);
+  const timezone = (document.getElementById('cfgTimezone')?.value || '').trim();
+  const tlsMode = (document.getElementById('cfgTlsMode')?.value || 'auto').trim();
   const payload = {
     domain: (document.getElementById('cfgDomain')?.value || '').trim(),
     wsPath: (document.getElementById('cfgWsPath')?.value || '').trim(),
@@ -8623,6 +8891,8 @@ async function saveChinaSettings(){
     tencentPreferredIPs: (document.getElementById('cfgTencentPreferredIPs')?.value || '').trim(),
     aliyunDomain: (document.getElementById('cfgAliyunDomain')?.value || '').trim(),
     aliyunPreferredIPs: (document.getElementById('cfgAliyunPreferredIPs')?.value || '').trim(),
+    timezone,
+    tlsMode,
   };
   try{
     const res = await fetch('${base}/api/settings', {
@@ -8632,6 +8902,7 @@ async function saveChinaSettings(){
     });
     const d = await res.json();
     if(d.ok){
+      syncTimezoneSelectors(timezone);
       const subCdn = document.getElementById('subCdnSelect');
       if(subCdn) subCdn.value = cdnMode === 'cloudflare' ? '' : cdnMode;
       const qe = document.getElementById('quickEchToggle');
@@ -8834,11 +9105,46 @@ function zipCrc32(bytes){
   return (crc^0xffffffff)>>>0;
 }
 
-function buildClientZipArchive(entries){
+function getDosDatePartsInTz(date, tz){
+  try{
+    const parts = new Intl.DateTimeFormat('en-US', {
+      timeZone: tz || 'UTC',
+      year: 'numeric',
+      month: 'numeric',
+      day: 'numeric',
+      hour: 'numeric',
+      minute: 'numeric',
+      second: 'numeric',
+      hour12: false,
+    }).formatToParts(date);
+    const map = {};
+    for(const p of parts){ if(p.type !== 'literal') map[p.type] = Number(p.value); }
+    return {
+      year: map.year || date.getFullYear(),
+      month: map.month || (date.getMonth() + 1),
+      day: map.day || date.getDate(),
+      hours: (map.hour || 0) % 24,
+      minutes: map.minute || 0,
+      seconds: map.second || 0,
+    };
+  }catch{
+    return {
+      year: date.getFullYear(),
+      month: date.getMonth() + 1,
+      day: date.getDate(),
+      hours: date.getHours(),
+      minutes: date.getMinutes(),
+      seconds: date.getSeconds(),
+    };
+  }
+}
+
+function buildClientZipArchive(entries, options){
   const enc=new TextEncoder();
   const now=new Date();
-  const dosTime=((now.getHours()&0x1f)<<11)|((now.getMinutes()&0x3f)<<5)|((now.getSeconds()>>1)&0x1f);
-  const dosDate=(((Math.max(1980,now.getFullYear())-1980)&0x7f)<<9)|(((now.getMonth()+1)&0x0f)<<5)|(now.getDate()&0x1f);
+  const dp=getDosDatePartsInTz(now, (options && options.timezone) || resolveActiveTimezone());
+  const dosTime=((dp.hours&0x1f)<<11)|((dp.minutes&0x3f)<<5)|((dp.seconds>>1)&0x1f);
+  const dosDate=(((Math.max(1980,dp.year)-1980)&0x7f)<<9)|((dp.month&0x0f)<<5)|(dp.day&0x1f);
   const localParts=[];
   const centralParts=[];
   let offset=0;
@@ -9174,7 +9480,7 @@ function renderWarpHistory(){
   }
   container.innerHTML = warpHistoryItems.map((item, idx) => {
     const opts = item.options || {};
-    const timeStr = item.createdAt ? new Date(item.createdAt).toLocaleString('zh-CN', { hour12: false }) : '\u672A\u77E5\u65F6\u95F4';
+    const timeStr = item.createdAt ? formatDateInActiveTz(item.createdAt) : '\u672A\u77E5\u65F6\u95F4';
     const regionTag = opts.region ? opts.region : 'WARP \u667A\u80FD';
     const avoidTag = Array.isArray(opts.avoidRegions) && opts.avoidRegions.length ? (' \xB7 \u907F\u5F00 ' + opts.avoidRegions.join(',')) : '';
     const v4Addr = (item.profile && item.profile.v4) ? item.profile.v4 : '';
@@ -9552,7 +9858,7 @@ function downloadWarpZip(){
   }
   const confName = lastWarpFiles.conf || 'bjh-warp.conf';
   const zipName = lastWarpFiles.zip || 'bjh-warp.zip';
-  const zipBytes = buildClientZipArchive([{ name: confName, data: text }]);
+  const zipBytes = buildClientZipArchive([{ name: confName, data: text }], { timezone: resolveActiveTimezone() });
   downloadBlob(new Blob([zipBytes], { type: 'application/zip' }), zipName);
   showToast('\u5DF2\u5F00\u59CB\u4E0B\u8F7D ' + zipName + '\uFF08\u5185\u542B ' + confName + '\uFF09');
 }
@@ -9565,6 +9871,7 @@ function copyWarpLink(){
   }
 }
 
+updateTimezonePreview();
 renderWarpAvoidPills();
 renderWarpRegionQuickPills();
 renderActiveWarpClientViewer();
@@ -9771,6 +10078,87 @@ function filterHeaders(headers, host) {
 }
 
 // src/app.js
+function detectRouteConflicts({ adminBase = "", wsPath = "", hideSub = false } = {}) {
+  const warnings = [];
+  const normAdmin = String(adminBase || "").replace(/\/+$/, "");
+  const wsPrefix = String(wsPath || "").split("?")[0].replace(/\/+$/, "");
+  const reserved = ["/api", "/login", "/logout"];
+  if (normAdmin) {
+    if (normAdmin === "/sub" || normAdmin.startsWith("/sub/")) {
+      warnings.push(`ADMIN_PATH (${normAdmin}) \u4E0E\u9ED8\u8BA4\u8BA2\u9605\u8DEF\u5F84 /sub \u51B2\u7A81\uFF0C\u5EFA\u8BAE\u6539\u4E3A\u72EC\u7ACB\u524D\u7F00\uFF08\u5982 /admin-panel\uFF09\u3002`);
+    }
+    if (reserved.some((r) => normAdmin === r || normAdmin.startsWith(`${r}/`))) {
+      warnings.push(`ADMIN_PATH (${normAdmin}) \u4F7F\u7528\u4E86\u7CFB\u7EDF\u4FDD\u7559\u8DEF\u7531\u524D\u7F00\uFF0C\u53EF\u80FD\u5BFC\u81F4\u767B\u5F55\u6216\u63A5\u53E3\u62E6\u622A\u51B2\u7A81\u3002`);
+    }
+  }
+  if (wsPrefix && wsPrefix !== "/") {
+    if (wsPrefix === "/sub" || wsPrefix.startsWith("/sub/") || reserved.some((r) => wsPrefix === r || wsPrefix.startsWith(`${r}/`))) {
+      warnings.push(`WS_PATH (${wsPrefix}) \u4E0E\u9762\u677F\u8DEF\u7531\u91CD\u53E0\uFF1B\u867D\u4F1A\u6309 Upgrade \u8BF7\u6C42\u5934\u533A\u5206\uFF0C\u4ECD\u5EFA\u8BAE\u6539\u4E3A\u72EC\u7ACB\u8DEF\u5F84\uFF08\u5982 /vless\uFF09\u3002`);
+    }
+    if (normAdmin && (wsPrefix === normAdmin || wsPrefix.startsWith(`${normAdmin}/`))) {
+      warnings.push(`WS_PATH (${wsPrefix}) \u843D\u5728 ADMIN_PATH (${normAdmin}) \u4E0B\uFF0C\u5EFA\u8BAE\u5C06 WebSocket \u8DEF\u5F84\u4E0E\u7BA1\u7406\u5165\u53E3\u5206\u79BB\u3002`);
+    }
+  }
+  if (hideSub && !normAdmin) {
+    warnings.push("\u5DF2\u5F00\u542F HIDE_SUB=true \u4F46\u672A\u8BBE\u7F6E ADMIN_PATH\uFF0C\u8BA2\u9605\u8DEF\u5F84\u4ECD\u4F4D\u4E8E /sub/\uFF0C\u8BF7\u540C\u65F6\u914D\u7F6E ADMIN_PATH\u3002");
+  }
+  return {
+    ok: warnings.length === 0,
+    adminBase: normAdmin || "/",
+    wsPrefix: wsPrefix || "/",
+    warnings
+  };
+}
+function resolveEffectiveTlsContext({ request, url, runtimeSettings = {}, activePlatform = "cloudflare" } = {}) {
+  const tlsMode = normalizeTlsMode(runtimeSettings.tlsMode || "auto");
+  const xfProto = (request?.headers?.get("x-forwarded-proto") || "").split(",")[0].trim().toLowerCase();
+  let cfVisitorScheme = "";
+  const cfVisitorRaw = request?.headers?.get("cf-visitor") || "";
+  if (cfVisitorRaw) {
+    try {
+      cfVisitorScheme = String(JSON.parse(cfVisitorRaw)?.scheme || "").toLowerCase();
+    } catch {
+    }
+  }
+  const forwarded = request?.headers?.get("forwarded") || "";
+  const fwdMatch = forwarded.match(/\bproto=(https?)\b/i);
+  const forwardedProto = fwdMatch ? fwdMatch[1].toLowerCase() : "";
+  const detectedProto = xfProto || cfVisitorScheme || forwardedProto || url.protocol.replace(":", "").toLowerCase();
+  const explicitDomain = Boolean(runtimeSettings.domain);
+  const urlPort = Number(url.port) || (detectedProto === "http" ? 80 : 443);
+  const isCfFlexibleHint = cfVisitorScheme === "https" && url.protocol === "http:" || xfProto === "https" && url.protocol === "http:" && activePlatform !== "cloudflare";
+  let directTls = true;
+  let directPort = 443;
+  let forceNoTls = false;
+  let mismatchWarning = "";
+  if (tlsMode === "none") {
+    directTls = false;
+    directPort = urlPort;
+    forceNoTls = true;
+  } else if (tlsMode === "tls" || tlsMode === "flexible") {
+    directTls = true;
+    directPort = 443;
+  } else if (detectedProto === "http" && !explicitDomain && activePlatform !== "cloudflare") {
+    directTls = false;
+    directPort = urlPort;
+  }
+  if (tlsMode === "flexible" || isCfFlexibleHint && activePlatform !== "cloudflare") {
+    mismatchWarning = "\u68C0\u6D4B\u5230\u5904\u4E8E Cloudflare Flexible\uFF08\u7075\u6D3B\uFF09SSL \u6A21\u5F0F\uFF08\u8FB9\u7F18 HTTPS\u3001\u56DE\u6E90 HTTP\uFF09\uFF1A\u82E5\u6E90\u7AD9\u5F00\u542F HTTPS \u5F3A\u5236\u8DF3\u8F6C\u4F1A\u89E6\u53D1\u91CD\u5B9A\u5411\u5FAA\u73AF\uFF1B\u82E5\u51FA\u73B0 525/526 \u8BF7\u5207\u6362 Cloudflare SSL \u4E3A Full / Full (Strict)\u3002";
+  } else if (!directTls && !/^(?:direct|host)$/i.test(String(runtimeSettings.preferredIPs || "").trim()) && activePlatform !== "cloudflare") {
+    mismatchWarning = `\u5F53\u524D\u4EE5 HTTP (\u7AEF\u53E3 ${directPort}) \u8BBF\u95EE\u76F4\u8FDE\u670D\u52A1\u5668\uFF0C\u5EFA\u8BAE\u70B9\u51FB\u300C\u8BBE\u4E3A\u76F4\u8FDE\u539F\u57DF\u540D (direct)\u300D\u6216\u914D\u7F6E HTTPS \u53CD\u5411\u4EE3\u7406\u540E\u5207\u56DE TLS \u6A21\u5F0F\u3002`;
+  } else if (directTls && detectedProto === "http" && !explicitDomain && tlsMode !== "flexible" && tlsMode !== "tls") {
+    mismatchWarning = "\u5F53\u524D\u8BF7\u6C42\u534F\u8BAE\u4E3A HTTP\uFF0C\u82E5\u6E90\u7AD9\u5C1A\u672A\u542F\u7528 443 TLS \u8BC1\u4E66\uFF0C\u5BA2\u6237\u7AEF\u5C06\u65E0\u6CD5\u5B8C\u6210 TLS \u63E1\u624B\uFF1B\u8BF7\u914D\u7F6E HTTPS \u6216\u5C06 SSL/TLS \u6A21\u5F0F\u6539\u4E3A\u300C\u660E\u6587 WS (\u65E0 TLS)\u300D\u3002";
+  }
+  return {
+    tlsMode,
+    detectedProto,
+    cfVisitorScheme: cfVisitorScheme || void 0,
+    directTls,
+    directPort,
+    forceNoTls,
+    mismatchWarning
+  };
+}
 function json(data, init = {}) {
   return new Response(JSON.stringify(data), {
     headers: {
@@ -9842,8 +10230,13 @@ function createApp({ connect: connect2, udpConnect = null, platform = "cloudflar
     const trojanPasswords = [...new Set([env.TROJAN_PASSWORD, env.TUIC_PASSWORD, userID].filter(Boolean))];
     const ssPassword = env.SS_PASSWORD || env.TROJAN_PASSWORD || env.TUIC_PASSWORD || userID;
     const ssPasswords = [...new Set([env.SS_PASSWORD, env.TROJAN_PASSWORD, env.TUIC_PASSWORD, userID].filter(Boolean))];
+    const activePlatform = env.DEPLOY_PLATFORM || platform;
+    const hideSub = env.HIDE_SUB === "true" || env.HIDE_SUB === "1";
+    const wsPrefix = wsPath ? wsPath.split("?")[0].replace(/\/+$/, "") : "";
+    const routeDiagnostics = detectRouteConflicts({ adminBase, wsPath, hideSub });
+    const tlsCtx = resolveEffectiveTlsContext({ request, url, runtimeSettings, activePlatform });
     if ((request.headers.get("Upgrade") || "").toLowerCase() === "websocket") {
-      if (wsPath && !path.startsWith(wsPath.split("?")[0])) {
+      if (wsPrefix && wsPrefix !== "/" && path !== wsPrefix && !path.startsWith(`${wsPrefix}/`)) {
         return camouflage(request, env, url);
       }
       const regionExits = await loadRegionExits(env);
@@ -9855,7 +10248,7 @@ function createApp({ connect: connect2, udpConnect = null, platform = "cloudflar
         socks5Relay,
         landingFirst,
         strictRegion,
-        preferProxyOverCfIp: (env.DEPLOY_PLATFORM || platform) === "cloudflare",
+        preferProxyOverCfIp: activePlatform === "cloudflare",
         nat64,
         dohUrl,
         regionExits,
@@ -9863,7 +10256,6 @@ function createApp({ connect: connect2, udpConnect = null, platform = "cloudflar
         ...wsExtras || {}
       });
     }
-    const hideSub = env.HIDE_SUB === "true" || env.HIDE_SUB === "1";
     const subPath = hideSub && adminBase ? `${adminBase}/sub/` : "/sub/";
     if (path.startsWith(subPath)) {
       const subUuid = path.slice(subPath.length).split("/")[0];
@@ -9882,7 +10274,6 @@ function createApp({ connect: connect2, udpConnect = null, platform = "cloudflar
       const randParam = url.searchParams.get("rand");
       const randomPreferred = randParam === null ? Boolean(runtimeSettings.randomPreferred) : randParam === "1" || randParam === "true";
       const networkInfo = detectClientNetwork(request);
-      const isPlainHttpDocker = (env.DEPLOY_PLATFORM || platform) === "docker" && !runtimeSettings.domain && url.protocol === "http:" && Boolean(url.port);
       const resolvedWsPath = wsPath ? runtimeSettings.disableEarlyData ? wsPath : normalizeWsPath(wsPath) : "";
       const body = buildSubscription(
         {
@@ -9907,7 +10298,7 @@ function createApp({ connect: connect2, udpConnect = null, platform = "cloudflar
           enableEch,
           includeNoTls: runtimeSettings.includeNoTls,
           upstreamProxy,
-          ...isPlainHttpDocker ? { directPort: Number(url.port), directTls: false } : {}
+          ...!tlsCtx.directTls ? { directPort: tlsCtx.directPort, directTls: false, forceNoTls: tlsCtx.forceNoTls } : {}
         },
         type
       );
@@ -9937,12 +10328,15 @@ function createApp({ connect: connect2, udpConnect = null, platform = "cloudflar
       hideSub,
       adminBase,
       runtimeSettings,
-      platform: env.DEPLOY_PLATFORM || platform
+      tlsCtx,
+      routeDiagnostics,
+      platform: activePlatform
     };
-    if (adminBase && path.startsWith(adminBase)) {
-      return handleAdmin(request, env, url, path.slice(adminBase.length) || "/", adminBase, ctx);
-    }
-    if (!adminBase) {
+    if (adminBase) {
+      if (path === adminBase || path.startsWith(`${adminBase}/`)) {
+        return handleAdmin(request, env, url, path.slice(adminBase.length) || "/", adminBase, ctx);
+      }
+    } else {
       const adminResp = await handleAdmin(request, env, url, path, "", ctx);
       if (adminResp) return adminResp;
     }
@@ -9964,6 +10358,8 @@ function createApp({ connect: connect2, udpConnect = null, platform = "cloudflar
       dohUrl,
       hideSub,
       runtimeSettings,
+      tlsCtx,
+      routeDiagnostics,
       platform: activePlatform
     } = ctx;
     if (route === "/login" && request.method === "POST") {
@@ -10009,7 +10405,6 @@ function createApp({ connect: connect2, udpConnect = null, platform = "cloudflar
         const cdnParam = url.searchParams.get("cdn");
         const cdn = cdnParam ? normalizeCdnMode(cdnParam) : runtimeSettings.cdnMode || "cloudflare";
         const networkInfo = detectClientNetwork(request);
-        const isPlainHttpDocker = activePlatform === "docker" && !runtimeSettings.domain && url.protocol === "http:" && Boolean(url.port);
         const resolvedWsPath = wsPath ? runtimeSettings.disableEarlyData ? wsPath : normalizeWsPath(wsPath) : "";
         const cfg = {
           uuid,
@@ -10033,7 +10428,7 @@ function createApp({ connect: connect2, udpConnect = null, platform = "cloudflar
           enableEch: Boolean(runtimeSettings.enableEch),
           includeNoTls: runtimeSettings.includeNoTls,
           upstreamProxy,
-          ...isPlainHttpDocker ? { directPort: Number(url.port), directTls: false } : {}
+          ...!tlsCtx.directTls ? { directPort: tlsCtx.directPort, directTls: false, forceNoTls: tlsCtx.forceNoTls } : {}
         };
         const nodesData = buildNodes(cfg);
         return json({
@@ -10043,6 +10438,11 @@ function createApp({ connect: connect2, udpConnect = null, platform = "cloudflar
           cdn,
           detectedNetwork: networkInfo,
           runtimeSettings,
+          serverTimeUtc: (/* @__PURE__ */ new Date()).toISOString(),
+          serverEpochMs: Date.now(),
+          effectiveTimezone: resolveEffectiveTimezone(runtimeSettings.timezone, regionFilter),
+          tlsDiagnostics: tlsCtx,
+          routeDiagnostics,
           storageHealth,
           builtinProxyIPs: BUILTIN_PROXYIPS,
           defaultPreferredIPs: DEFAULT_PREFERRED.map((p) => `${p.addr}:${p.port}#${p.note}`),
@@ -10084,7 +10484,22 @@ function createApp({ connect: connect2, udpConnect = null, platform = "cloudflar
           dohUrl,
           testProxyIP
         });
-        return json(diag);
+        const now = /* @__PURE__ */ new Date();
+        const regionHint = url.searchParams.get("region") || runtimeSettings.warpRegion || "";
+        return json({
+          ...diag,
+          serverTimeUtc: now.toISOString(),
+          serverEpochMs: now.getTime(),
+          timezone: runtimeSettings.timezone || "",
+          effectiveTimezone: resolveEffectiveTimezone(runtimeSettings.timezone, regionHint),
+          protocolTimestampInfo: {
+            vless: "\u65E0\u65F6\u95F4\u6233\u7A97\u53E3\u6821\u9A8C\uFF08\u5168\u7403\u4EFB\u610F\u65F6\u533A\u76F4\u63A5\u771F\u8FDE\u63A5\uFF09",
+            shadowsocks: "AEAD \u968F\u673A\u76D0\u503C\u52A0\u5BC6\uFF0C\u65E0\u65F6\u95F4\u6233\u7A97\u53E3\u9650\u5236\uFF08\u5168\u7403\u4EFB\u610F\u65F6\u533A\u76F4\u63A5\u771F\u8FDE\u63A5\uFF09",
+            wireguardWss: "\u53D7\u63A7\u4E8E\u7CFB\u7EDF\u65F6\u949F\u7528\u4E8E TLS 1.3 \u8BC1\u4E66\u4E0E WARP API \u6CE8\u518C\uFF08\u5EFA\u8BAE\u504F\u5DEE < 60s\uFF09"
+          },
+          tlsDiagnostics: tlsCtx,
+          routeDiagnostics
+        });
       }
       if (route === "/api/regions") {
         if (request.method === "POST") {
@@ -10132,7 +10547,8 @@ function createApp({ connect: connect2, udpConnect = null, platform = "cloudflar
             uuid: userID,
             host,
             server: tunnelServer,
-            port: 443,
+            port: tlsCtx.directTls ? 443 : tlsCtx.directPort,
+            tls: tlsCtx.directTls,
             wsPath: tunnelWsPath,
             disableEarlyData: Boolean(runtimeSettings.disableEarlyData),
             enableEch: Boolean(runtimeSettings.enableEch)
@@ -10272,6 +10688,9 @@ function createApp({ connect: connect2, udpConnect = null, platform = "cloudflar
             subPrefix: hideSub && base ? base : "",
             runtimeSettings,
             storageHealth,
+            tlsDiagnostics: tlsCtx,
+            routeDiagnostics,
+            serverEpochMs: Date.now(),
             platform: activePlatform,
             udpRelaySupported: Boolean(udpConnect),
             antiDetection: {
