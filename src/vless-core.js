@@ -1593,18 +1593,14 @@ export async function createResilientTcpBridge({
       if (candidate.kind === 'proxyip') {
         await maybeExpandProxyHost(candidate);
       }
+      const isNonCfDirect = !preferProxyOverCfIp && candidate.kind === 'direct';
       const hasMore = candidateIndex < plan.length;
-      const isRegionalOrUpstream = candidate.scope === 'region' || candidate.kind === 'upstream';
       const stepDialTimeoutMs = hasMore
-        ? isRegionalOrUpstream
-          ? Math.max(dialTimeoutMs, 4000)
-          : Math.min(dialTimeoutMs, 2500)
+        ? (isNonCfDirect ? Math.min(dialTimeoutMs, 4500) : Math.min(dialTimeoutMs, 3000))
         : dialTimeoutMs;
       const stepFirstByteTimeoutMs =
         hasMore && firstByteTimeoutMs > 0
-          ? isRegionalOrUpstream && firstByteTimeoutMs >= 1000
-            ? Math.min(Math.max(firstByteTimeoutMs, 3500), 4500)
-            : Math.min(firstByteTimeoutMs, 1800)
+          ? (isNonCfDirect ? Math.min(firstByteTimeoutMs, 4500) : Math.min(firstByteTimeoutMs, 2800))
           : firstByteTimeoutMs;
 
       let dialed;
@@ -1680,11 +1676,6 @@ export async function createResilientTcpBridge({
               if (timedOut) {
                 console.warn(`First-byte stall timeout (${candidate.kind} -> ${candidate.host || candidate.proxy?.host || ''}), failing over`);
                 reader.cancel().catch(() => {});
-                try {
-                  reader.releaseLock();
-                } catch {
-                  // ignore
-                }
                 break;
               }
             } else {

@@ -32,18 +32,17 @@
 
 ---
 
-## 二、多平台部署与方式支持一览
+## 二、支持真连接 TCP 节点的平台与部署方式一览
 
-本版本已把 `cloudflare:sockets` 从公共逻辑解耦，统一支持以下平台与部署方式：
+本版本已彻底打通各运行环境的 **VLESS / Shadowsocks TCP 真连接**（Docker/cloady.io/Railway/Render 等非 Cloudflare 域名自动直连实例入口，不再错误指向 Cloudflare `104.16.x` Anycast IP，且优化了 Node TLS/WS 首包延迟与无 Nagle 卡顿）：
 
-| 平台 / 方式 | 代理隧道 (WS) | WireGuard 落地 IP | 持久化方案 | 核心说明 |
-|---|---|---|---|---|
-| **Cloudflare Workers + Wrangler** | ✅ 完整支持（推荐） | ⚠️ **实验性**（平台禁非 DNS UDP，仅切区 VLESS WSS 有效） | KV / D1 | 免费全球 CDN 边缘节点，适合配合自定义域名 + 10 个优选 IP 使用 |
-| **Cloudflare Pages (`_worker.js`)** | ✅ 完整支持（推荐） | ⚠️ **实验性**（同上） | KV / D1 | `npm run build` 输出 `public/_worker.js`，或 `npm run package:pages` 生成直传压缩包 |
-| **独立 VPS / Docker (+ Caddy / Nginx)** | ✅ 完整支持（推荐） | ✅ **完全支持且真实有效**（支持原生 UDP Relay + 地区出口） | `/data/kv.json` 卷 | 原生 Node 20/22 (`server.mjs`)，无 CF CDN 限制、无需 `PROXYIP` 即可直连所有站点 |
-| **独角鲸平台等小型服务器 / 容器** | ✅ 完整支持 | ⚠️/✅ 视该平台是否放行出站 UDP 而定（WSS 443/HTTP 全通） | `./data/kv.json` | 零 Docker 编排即可跑 `npm start`，自动适配平台分配 `PORT` 与 `TLS_MODE` |
-| **Render / Railway / Fly.io** | ✅ 完整支持 | ⚠️/✅ 支持 WSS（UDP 视供应商网络政策） | 本地文件 / 挂载盘 | 仓库已内置 `render.yaml`、`railway.json`、`fly.toml`，一键导入即可运行 |
-| **Vercel (`vercel.json` + `api/index.js`)** | ❌ Serverless 不支持入站长连接 WS | ❌ **不适配**（无长连接 WS 与 UDP） | 环境变量 | 仅作为控制台、`/sub/<UUID>` 订阅网关与出站测速端；数据转发需配 Workers 或 VPS |
+| 平台 / 部署方式 | TCP 真连接节点 (VLESS / SS) | VPS WireGuard 一键注册 | 面板 & `/sub` 订阅 Hub | 持久化方案 | 核心说明 |
+|---|---|---|---|---|---|
+| **Cloudflare Workers + Wrangler** | ✅ 完整支持（推荐） | ⚠️ 仅手动填入外部 VPS 公钥 | ✅ 完整支持 | KV / D1 | 免费全球 CDN 边缘节点，配合自定义域名 + 10 优选 IP / 随机优选 / ECH + 内置 `PROXYIP` |
+| **Cloudflare Pages (`_worker.js`)** | ✅ 完整支持（推荐） | ⚠️ 仅手动填入外部 VPS 公钥 | ✅ 完整支持 | KV / D1 | `npm run build` 输出 `public/_worker.js`，或 `npm run package:pages` 生成直传 ZIP |
+| **Docker / cloady.io / ClawCloud / Zeabur (+ Caddy)** | ✅ **完整支持（推荐）** | ✅ **完整支持** | ✅ 完整支持 | `/data/kv.json` 卷 | 原生 Node 22 (`server.mjs`)，无 CF 同网段限制、无需 `PROXYIP` 即可直连 ChatGPT 与全部站点；非 CF 域名自动直连本实例 |
+| **Render / Railway / Fly.io** | ✅ 完整支持 | ✅ 完整支持 | ✅ 完整支持 | 本地文件 / 挂载盘 | 内置 `render.yaml`、`railway.json`、`fly.toml` 与 `/healthz` 健康探针，一键导入即用 |
+| **Vercel (`vercel.json` + `api/index.js`)** | ❌ Serverless 不支持入站长连接 WS | ❌ 不支持 | ✅ 完整支持 | 环境变量 | 作为免费管理面板、`/sub/<UUID>` 订阅网关与探测端；在设置填入 Workers / Docker 隧道域名即可 |
 
 ---
 
@@ -52,12 +51,14 @@
 ### 方式 1：Cloudflare Workers（推荐）
 
 ```bash
-npm ci
+npm install
 npx wrangler login
 npx wrangler secret put UUID       # 粘贴 36 位 UUIDv4
 npx wrangler secret put PASSWORD   # 粘贴高强度登录密码
 npm run deploy
 ```
+
+> 提示：本仓库锁文件为 `bun.lock`（无 `package-lock.json`），请使用 `npm install`（勿用 `npm ci`）。
 
 本地测试可先创建 `.dev.vars`：
 
@@ -78,19 +79,35 @@ PASSWORD="替换为你的高强度密码"
 - **Direct Upload 手动上传**：
   - 本地运行 `npm run package:pages` 生成 `beijihu-pages.zip`（含 `_worker.js`、`_routes.json` 与 `index.html`），上传到 Cloudflare Pages 即可。
 
-### 方式 3：Docker / Docker Compose 部署（含 Caddy 自动 HTTPS）
+### 方式 3：GitHub Actions 构建镜像 → 一键粘贴部署到 `cloady.io` / ClawCloud / Zeabur / PaaS
 
-Docker 版运行 `server.mjs`，直接由你的 VPS 网卡发起 TCP 出站，**不存在 Cloudflare 同网段自连限制**。
+许多用户反馈 `cloady.io` 等容器平台无法拉取镜像部署，原因通常有三点：**① 仓库没有自动构建的 Docker 镜像；② Buildx 默认携带 OCI attestation manifest 导致部分平台拉取报 manifest 错误；③ GHCR 包默认私有或 `/data` 权限 / `/healthz` 探针缺失**。本仓库已通过 `.github/workflows/docker-image.yml`、`Dockerfile` 与 `/healthz` 彻底解决：
+
+1. **Fork 本仓库**后，点击 GitHub 仓库上方 **`Actions`** → 左侧选择 **`Build & Push Docker Image (GHCR + Optional Docker Hub)`** → 点击 **`Run workflow`** 运行一次（推送代码到 `main`/`master` 也会自动触发）。
+2. 构建完成后（约 1–2 分钟），打开这次工作流的 **Summary**，复制生成的镜像地址（全部小写）：
+   ```text
+   ghcr.io/<你的github小写用户名>/<你的仓库名>:latest
+   ```
+3. **关键权限设置（免报错）**：首次运行后，在仓库主页右侧 **`Packages`** 点进该镜像 → **`Package settings`** → **`Change visibility`** 设为 **`Public`**（否则 `cloady.io` 等匿名拉取平台会报认证失败）。
+   - 如果你的网络更偏好 Docker Hub，只需在 GitHub 仓库 Settings → Secrets 添加 `DOCKERHUB_USERNAME` 与 `DOCKERHUB_TOKEN`，工作流会自动同步推送 `<用户名>/<仓库名>:latest`。
+4. **粘贴镜像名部署（以 `cloady.io` / ClawCloud / Zeabur 为例）**：
+   - **Image（镜像）**：直接粘贴 `ghcr.io/<你的github小写用户名>/<你的仓库名>:latest`
+   - **Port（端口）**：`8787`
+   - **Health Check Path**：`/healthz`
+   - **Volume（持久化，可选）**：挂载到 `/data`（Dockerfile 已设为 `1777` 权限，兼容非 root 容器 UID）
+   - **环境变量**：至少填 `UUID`（36 位 UUIDv4）与 `PASSWORD`；部署好后在浏览器打开分配的域名即可直接登录并获取可用真连接 TCP 节点（无需填 `PREFERRED_IPS`）。
+
+### 方式 4：VPS 本地 Docker / Docker Compose 部署（含 Caddy 自动 HTTPS + VPS WireGuard）
+
+Docker 版运行 `server.mjs`，直接由你的 VPS 网卡发起 TCP/UDP 出站，**不存在 Cloudflare 同网段自连限制**，且在「🛡️ WireGuard / WARP 隧道」中可直接一键注册自有 **VPS WireGuard 节点**：
 
 1. 准备 `.env` 文件（可参考 `.env.example`）：
    ```dotenv
    UUID=86c50e3a-5b87-49dd-bd20-03c7f2735e40
    PASSWORD=请替换为高强度密码
-   PREFERRED_IPS=direct
-   # 若为纯 VPS 直连不经过 Cloudflare CDN，建议设 PREFERRED_IPS=direct 直接连接你的域名；
-   # 若套了 Cloudflare CDN（橙云），删掉这一行即可自动使用内置 10 个 Cloudflare 优选 IP。
+   # 不套 Cloudflare CDN 时，系统会自动直连当前实例域名/端口；若套了橙云 CDN 再配置 10 个优选 IP 即可。
    ```
-2. **基础容器启动（反代已在前置 Nginx/宝塔/1Panel 时）**：
+2. **基础容器启动（前置已有 Nginx/宝塔/1Panel 时）**：
    ```bash
    docker compose up -d --build
    # 监听 8787 端口，KV 持久化自动保存在 docker volume `beijihu_data:/data`
@@ -101,141 +118,25 @@ Docker 版运行 `server.mjs`，直接由你的 VPS 网卡发起 TCP 出站，**
    docker compose -f docker-compose.caddy.yml up -d --build
    ```
 
-### 方式 4：Vercel 部署（管理面板 + 订阅中心 + 出站测速）
+### 方式 5：Vercel 部署（管理面板 + 订阅中心 + 出站测速）
 
 仓库已提供 `vercel.json` 与 `api/index.js`：
 1. 在 Vercel 导入本仓库（或安装 CLI 运行 `vercel --prod`）。
 2. 在 Vercel **Project Settings → Environment Variables** 中添加必填变量 `UUID` 与 `PASSWORD`。
-3. 如需让 Vercel 生成的订阅直接指向你的实际代理隧道域名（例如你在 Cloudflare Workers 或 Docker 部署的隧道），可在环境变量或面板设置 `DOMAIN=你的隧道域名.example.com`。
-4. **架构说明**：Vercel Serverless Functions 运行在按请求触发的短生命周期模型上，不支持客户端保持长连接 `101 Switching Protocols` WebSocket 代理隧道。因此 Vercel 非常适合作为**免折腾的在线面板、多协议订阅分发网关与真连接探测端**；实际的 WebSocket 数据转发请使用同一份代码的 **Cloudflare Workers / Pages 或 Docker** 实例。
+3. 如需让 Vercel 生成的订阅直接指向你的实际代理隧道域名（例如你在 Cloudflare Workers 或 Docker / cloady.io 部署的隧道），可在环境变量或面板设置 `DOMAIN=你的隧道域名.example.com`。
+4. **架构说明**：Vercel Serverless Functions 不支持客户端保持长连接 `101 Switching Protocols` WebSocket 代理隧道，因此 Vercel 仅作为**免折腾的在线面板、多协议订阅分发网关与真连接探测端**；实际的 WebSocket TCP 数据转发请使用同一份代码的 **Cloudflare Workers / Pages 或 Docker / cloady.io** 实例。
 
-### 方式 5：Render / Railway / Fly.io 一键容器部署
+### 方式 6：Render / Railway / Fly.io 一键容器部署
 
-- **Render**：连接 Git 仓库后自动识别 `render.yaml`，在 Render 面板填入 `UUID` 与 `PASSWORD` 即可启动（自带持久化磁盘挂载在 `/data`）。
-- **Railway**：自动识别 `railway.json` 与 `Dockerfile`，设置环境变量 `UUID`、`PASSWORD`、`DATA_DIR=/data` 与 `PREFERRED_IPS=direct`（或绑定 CF CDN）。
+- **Render**：连接 Git 仓库后自动识别 `render.yaml`（含 `/healthz` 探针），填入 `UUID` 与 `PASSWORD` 即可启动。
+- **Railway**：自动识别 `railway.json` 与 `Dockerfile`（含 `/healthz` 探针），设置 `UUID`、`PASSWORD`、`DATA_DIR=/data`。
 - **Fly.io**：
   ```bash
   fly launch --copy-config
   fly volumes create beijihu_data --size 1
-  fly secrets set UUID="你的UUID" PASSWORD="你的密码" PREFERRED_IPS="direct"
+  fly secrets set UUID="你的UUID" PASSWORD="你的密码"
   fly deploy
   ```
-
-### 方式 6：独立 VPS 部署详细指南（裸机 Node.js + Nginx / Caddy + PM2 / systemd）
-
-如果你有一台独立 Linux VPS（Ubuntu / Debian / AlmaLinux 等），直接部署本项目不仅**没有 Cloudflare CDN 同网段限制（无需到处找 PROXYIP）**，还能**真实启用 WireGuard 原生 UDP Relay 与指定国家落地 IP**。
-
-#### 方案 A：独立 VPS 直接运行 Node.js（PM2 / systemd 守护 + Nginx 反向代理）
-
-1. **安装 Node.js 20/22 与拉取代码**
-   ```bash
-   curl -fsSL https://deb.nodesource.com/setup_22.x | sudo -E bash -
-   sudo apt-get install -y nodejs git nginx
-   git clone https://github.com/757926525/beijihu.git /opt/beijihu
-   cd /opt/beijihu
-   npm ci --omit=dev
-   ```
-2. **创建环境变量与本地持久化目录**
-   ```bash
-   mkdir -p /opt/beijihu/data
-   UUID_GEN=$(node -e "console.log(crypto.randomUUID())")
-   cat > /opt/beijihu/.env <<EOF
-   UUID=${UUID_GEN}
-   PASSWORD=请替换为高强度管理密码
-   DOMAIN=vps.yourdomain.com
-   PREFERRED_IPS=direct
-   TLS_MODE=tls
-   TIMEZONE=Asia/Shanghai
-   DEPLOY_PLATFORM=docker
-   DATA_DIR=/opt/beijihu/data
-   HOST=127.0.0.1
-   PORT=8787
-   WS_PATH=/vless
-   DISABLE_EARLY_DATA=true
-   EOF
-   ```
-   > 重要提示：如果要通过 **Nginx/Caddy 提供 HTTPS 443**，请把 `.env` 里的 `HOST` 设为 `127.0.0.1`、`TLS_MODE=tls` 并把域名 `A` 记录解析到你的 VPS IP；若**不使用域名/证书**，把 `HOST=0.0.0.0`、`TLS_MODE=none`、`DOMAIN=` 留空，直接用 `http://VPS_IP:8787` 访问。
-3. **使用 `systemd` 后台常驻启动（自带开机自启）**
-   ```bash
-   sudo tee /etc/systemd/system/beijihu.service >/dev/null <<'EOF'
-   [Unit]
-   Description=Beijihu Proxy & Panel
-   After=network-online.target
-   Wants=network-online.target
-
-   [Service]
-   Type=simple
-   WorkingDirectory=/opt/beijihu
-   EnvironmentFile=/opt/beijihu/.env
-   ExecStart=/usr/bin/node /opt/beijihu/server.mjs
-   Restart=always
-   RestartSec=3
-
-   [Install]
-   WantedBy=multi-user.target
-   EOF
-
-   sudo systemctl daemon-reload
-   sudo systemctl enable --now beijihu
-   sudo systemctl status beijihu
-   ```
-4. **配置 Nginx 反向代理 HTTPS + WebSocket（关键：必须转发 `Upgrade` 与 `X-Forwarded-Proto`）**
-   ```nginx
-   server {
-       listen 443 ssl http2;
-       server_name vps.yourdomain.com;
-
-       ssl_certificate     /etc/letsencrypt/live/vps.yourdomain.com/fullchain.pem;
-       ssl_certificate_key /etc/letsencrypt/live/vps.yourdomain.com/privkey.pem;
-       ssl_protocols       TLSv1.2 TLSv1.3;
-
-       location / {
-           proxy_pass http://127.0.0.1:8787;
-           proxy_http_version 1.1;
-           proxy_set_header Upgrade $http_upgrade;
-           proxy_set_header Connection "upgrade";
-           proxy_set_header Host $host;
-           proxy_set_header X-Real-IP $remote_addr;
-           proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
-           proxy_set_header X-Forwarded-Proto https;
-           proxy_read_timeout 300s;
-       }
-   }
-   ```
-   重载 Nginx：`sudo nginx -t && sudo systemctl reload nginx`（或改用上面的 `docker-compose.caddy.yml` 全自动申请证书）。
-
----
-
-### 方式 7：独角鲸平台等小型服务器 / 容器平台部署详细操作流程
-
-**「独角鲸平台」**及同类轻量级应用托管/共享端口/NAT 小鸡平台，通常有以下特点：**自动分配一个公网 HTTP/HTTPS 访问地址或随机映射端口（注入 `PORT` 环境变量）、容器内存较小（256MB–1GB）、没有独立 root/systemd 权限、无法直接独占宿主机的 `443` 端口**。按照下面 **5 个明确步骤** 即可 100% 跑通：
-
-1. **第 1 步：创建 Node.js 应用并上传代码**
-   - 在独角鲸平台控制台新建应用，运行环境选择 **Node.js 20 或 Node.js 22**（推荐使用官方 LTS 22）。
-   - 通过 Git 导入仓库，或上传仓库压缩包（确保根目录包含 `package.json`、`server.mjs` 和 `src/`）。
-2. **第 2 步：在平台「环境变量」面板填入以下配置（逐行复制）**
-   - **`UUID`**：必填，用面板登录页或 `node -e "console.log(crypto.randomUUID())"` 生成的标准 36 位 UUIDv4。
-   - **`PASSWORD`**：必填，设置你的面板登录密码。
-   - **`HOST`**：填 `0.0.0.0`（必须监听全网卡，平台网关才能把外部请求转发进来）。
-   - **`PORT`**：**通常留空由平台自动注入**（`server.mjs` 已优先读取 `process.env.PORT`）；如果独角鲸要求手动写死容器内部端口（如 `3000` 或 `8080`），则按平台提示填写相同端口号。
-   - **`DEPLOY_PLATFORM`**：填 `docker`（告诉内核这是 Node 直连服务器而非 Cloudflare Workers，关闭 CF 专属绕路）。
-   - **`PREFERRED_IPS`**：填 `direct`（直连平台分配给你的域名或 IP:端口，不要使用 Cloudflare Anycast 优选 IP）。
-   - **`TLS_MODE`（关键，按你的访问方式二选一）**：
-     - 如果独角鲸平台为你**自动提供了 `https://xxx` 域名或你绑定了自己的 HTTPS 域名**：填 `TLS_MODE=tls`，并把 `DOMAIN` 设为该域名（端口自动生成 `:443` TLS 节点）。
-     - 如果独角鲸平台**只分配了无证书的 `http://IP:映射端口`（NAT 端口）**：填 `TLS_MODE=auto` 或 `TLS_MODE=none`，且 `DOMAIN` 留空！程序会自动识别 HTTP 端口并生成 `security=none` 的可用 WS 节点（避免客户端误连 `:443` 卡死）。
-   - **`WS_PATH` & `DISABLE_EARLY_DATA`**：建议设 `WS_PATH=/vless` 与 `DISABLE_EARLY_DATA=true`（防止部分小平台网关拦截带 `?ed=2560` 的超大握手头）。
-   - **`DATA_DIR`**：填 `./data`（相对路径即可在无 root 权限下把设置和 WARP 历史保存进磁盘）。
-   - **`TIMEZONE`**：可填 `Asia/Shanghai` 或留空（自动匹配地区时区）。
-3. **第 3 步：设置构建与启动命令**
-   - **安装命令（Build）**：`npm ci --omit=dev`（如果仅包含源码无 dev 需求，体积最省；若平台直接运行 `npm install` 亦可）。
-   - **启动命令（Start）**：`npm start`（等价于 `node server.mjs`）。
-4. **第 4 步：放行网关与核对平台端口**
-   - 在独角鲸平台检查是否有「WebSocket 开关」或「端口协议类型」选项，确保选为 **HTTP/WebSocket**（若开启了 HTTPS 网关但回源走 HTTP，确认服务端和前端不要开启强制 HTTPS 跳转，保持 `TLS_MODE=tls` 即可）。
-5. **第 5 步：登录后 30 秒验证真连接**
-   - 打开平台分配的网址，用 `PASSWORD` 登录面板；
-   - 点击 **「🇨🇳 大陆优选与 PROXYIP」→「🩺 一键执行真连接诊断」**：
-     - 确认 **阶段 1 (gstatic 204)** 显示绿字 ✅、**阶段 4 (SSL/TLS 模式)** 无红色/黄色报错、**阶段 5 (路由检测)** 无冲突；
-   - 切回 **「🌐 全部节点」** 点击任意节点的 **「本机测试」**，看到 `VLESS 真连接 204 正常` 即可导出导入客户端。
 
 ---
 
@@ -335,41 +236,12 @@ Docker 版运行 `server.mjs`，直接由你的 VPS 网卡发起 TCP 出站，**
    - Cloudflare 环境下目标地址为 Cloudflare IPv4 且存在 `PROXYIP` / 上游代理时自动优先切线中继；域名形式 `PROXYIP` 通过 60s 缓存 DoH 展开最多 4 个 A 记录，多候选下启用 3s 拨号 / 2.2s 首包快速切换。
 4. **`/region=CC?ed=2560` 双解析器兼容**：
    - 国家参数置于 `?ed=2560` 前的路径段，兼顾现代 `url.Parse` 与传统按 `?ed=` 拆分的客户端。
-5. **全链路协议时间戳、全局时区、路由拦截与 SSL/TLS 匹配排查（综合真连接修复）**：
-   - **协议时间戳校验**：本项目的 **VLESS** 与 **Shadowsocks (AEAD `aes-128-gcm`)** 协议本身**不校验客户端与服务端之间的时区或时间戳窗口**（不像旧版 VMess MD5 要求 ±30~120 秒），全球任意时区节点均可直接建立 TCP 真连接。但以下两处仍受系统时钟与时区影响：① **TLS 1.3 证书有效期与 Cloudflare WARP API 注册 (`tos`)**（要求设备本地时间误差 `< 60 秒`）；② **跨境业务/风控站检测出口 IP 与时区一致性**。可在控制台 **「🇨🇳 大陆优选」** 或 **「⚙️ 设置」** 切换 **全局时区 (`TIMEZONE`)** 或点击 **「🔄 按地区自动匹配时区」**，同时在「一键执行真连接诊断」的 **阶段 3** 实时检查端云时钟偏差。
-   - **Worker 路由拦截冲突修复**：
-     - 修复 `ADMIN_PATH` 使用模糊前缀匹配导致 `/admin-other` 等非管理路径被误拦截的问题，改为精准段边界匹配（`path === adminBase || path.startsWith(adminBase + '/')`）；
-     - 修复 `WS_PATH` 末尾带 `/` 或存在同前缀路径时的 WebSocket 拦截冲突，严格按规范化前缀匹配 Upgrade 请求；
-     - 诊断面板 **阶段 5** 自动检测 `ADMIN_PATH`、`WS_PATH` 与 `/sub`、`/api`、`/login` 之间的冲突。
-   - **SSL/TLS 加密模式不匹配解决指南（解决 525 / 526 / 重定向循环 / 客户端 -1ms）**：
-     | 部署场景 | Cloudflare SSL/TLS 模式 | 面板 `TLS_MODE` 设置 | 说明 |
-     |---|---|---|---|
-     | **CF Workers / Pages** | Full / Full (Strict) | `auto` 或 `tls` | 由 Cloudflare 边缘直接终结 TLS 1.3，客户端走 `443` TLS |
-     | **CF 反代 VPS (Caddy/Nginx HTTPS)** | **务必设为 Full 或 Full (Strict)** | `auto` 或 `tls` | 切勿选 `Flexible`（Flexible 会让 CF 用 HTTP 回源，若源站跳转 HTTPS 将导致无限重定向循环） |
-     | **CF 反代 VPS (源站仅跑 HTTP 80/8787)** | `Flexible`（仅临时测试用） | `flexible` 或 `tls` | 客户端连 CF 仍走 `443` TLS；生产环境仍建议源站上证书后切 `Full (Strict)` |
-     | **独立 VPS / 独角鲸平台直连 HTTP 端口（无域名证书）** | 不经过 CF | `auto` 或 `none` | `auto` 在无 `DOMAIN` 且 HTTP 访问时自动输出 `security=none` + 实际 HTTP 端口，不误连 `443` |
-   - **Node.js TCP 真连接内核优化（VPS / Docker / 独角鲸）**：
-     - `nodeConnect` 默认启用 `TCP_NODELAY`、TCP KeepAlive 15s 与 Happy Eyeballs (`autoSelectFamily: true`, 300ms 快速切换)，解决只有 IPv4 的小鸡因 DNS 先解析出 IPv6 而假死超时的问题；
-     - `createResilientTcpBridge` 针对跨境地区 SOCKS5/HTTP 落地代理将拨号超时放宽至 4s、首包超时放宽至 3.5–4.5s，避免高延迟住宅代理握手尚未完成就被误杀。
 
 ---
 
-## 六之三、WireGuard 使用指南（含 CF 实验性限制说明与 VPS 真实落地操作）
+## 六之三、WireGuard 使用指南（含安卓文件导入）与 WireGuard vs. VLESS 性能对比
 
-原生 WireGuard 使用 UDP `2408` / `51820` 端口，特征明显且在受限网络或运营商高峰期极易被直接封锁或限速。面板在 **「🛡️ WireGuard / WARP 隧道」** 同时提供 **标准 `.conf` 文件下载**、**`.zip` 压缩包下载** 与 **四款安卓客户端（`sing-box` / `Karing` / `NekoBox` / `v2rayNG`）独立 JSON**，方便桌面和安卓手机用户零门槛导入。
-
-### ⚠️ 重要平台差异声明（必读）
-
-1. **部署在 Cloudflare (Workers / Pages) 与不适配平台（如 Vercel）时：**
-   - **在这些平台上，WireGuard 节点指定国家落地 IP 仅为实验性选项，不一定有效！**
-   - 原因：Cloudflare Workers/Pages 运行时禁止向外部发起非 DNS (53 端口) 的出站 UDP 数据报，而 Vercel Serverless 不支持长连接 WebSocket 与 UDP 中继。因此导出的原生 WireGuard `.conf` 无法经由你的服务器改变出口，仍使用 Cloudflare WARP 就近出口 IP；在面板中选中特定国家并导出安卓 JSON 时，客户端实际切换为走 **`VLESS + WS + TLS 1.3`** 通道连接该国落地出口，而非原生 WireGuard 封装链路。
-2. **部署在独立 VPS / Docker (`server.mjs`) 上实现 WireGuard 指定落地 IP 真实有效（具体操作步骤）：**
-   - 独立 Node.js VPS 运行环境 (`server.mjs`) 内置完整原生 UDP Relay (`nodeUdpConnect`)，且 DNS 查找优先选用 IPv4（避免无 IPv6 的小鸡报 `ENETUNREACH`），因此在 **VPS 部署下 WireGuard 节点指定落地 IP 真实有效**！按以下 5 步操作即可：
-     1. **部署到独立 VPS**：使用上方「方式 3 (Docker+Caddy)」或「方式 6 (裸机 Node.js + Nginx)」在你的海外 VPS 启动服务（不要使用无 UDP 权限的 CF Workers/Vercel）。
-     2. **放行防火墙与反代 WebSocket**：确保 VPS 安全组已放行入口端口（如 `443/tcp`），Nginx/Caddy 正确转发 WebSocket `Upgrade`。
-     3. **绑定目标国家支持 UDP 的出口代理**：登录面板进入 **「🌍 国家落地 IP 切换」**，为你需要的国家（如日本 `JP`、美国 `US`）填入 **支持 UDP 转发的 SOCKS5 节点**（`socks5://用户名:密码@落地IP:端口`）或直接利用当前 VPS 所在国原生出站（不填则默认由 VPS 本机网卡出站）。
-     4. **生成与切区**：进入 **「🛡️ WireGuard / WARP 隧道」**，勾选 **「全部流量走 HTTPS/TLS 1.3 + WebSocket (TCP 443) 隧道」**，在 **「🌍 WARP 节点落地国家/地区选择」** 选中目标国家（可勾选「严格锁区」），点击 **「⚡ 注册 / 生成 WARP 节点」**。
-     5. **导入客户端并验证**：下载对应软件的独立 JSON（**sing-box / Karing / NekoBox / v2rayNG**）导入手机或电脑；当选「🌐 WARP 默认智能调度」时，WireGuard UDP 数据报会通过 `北极狐-WSS-TLS13-443` 进入 VPS `nodeUdpConnect` 隧道隐藏源站并完成握手；当选具体国家时，可直接在切换控制中选中目标国出口或链式 `落地-<国家>-出口` 完成国家落地核验。
+原生 WireGuard 使用 UDP `2408` / `51820` 端口，特征明显且在受限网络或运营商高峰期极易被直接封锁或限速。面板在 **「🛡️ WireGuard / WARP 隧道」** 同时提供 **标准 `.conf` 文件下载**、**`.zip` 压缩包下载** 与 **新版 `sing-box` JSON 下载**，方便桌面和安卓手机用户零门槛导入。
 
 ### 1. WireGuard / WARP 两种客户端导入方式（安卓手机图文步骤）
 
@@ -459,16 +331,14 @@ Docker 版运行 `server.mjs`，直接由你的 VPS 网卡发起 TCP 出站，**
 | `CDN_MODE` | 选填 | `cloudflare` | 节点生成 CDN 模式：`cloudflare` / `tencent` / `aliyun` / `all` |
 | `TENCENT_CDN_DOMAIN` / `TENCENT_CDN_IPS` | 选填 | 空 | 腾讯云 CDN / EdgeOne 加速域名与优选入口 IP（生成时自动禁用 `ed=2560` 防 WAF 拦截） |
 | `ALIYUN_CDN_DOMAIN` / `ALIYUN_CDN_IPS` | 选填 | 空 | 阿里云 CDN / ESA 加速域名与优选入口 IP（生成时自动禁用 `ed=2560` 防 WAF 拦截） |
-| `TIMEZONE` / `TZ` | 选填 | 自动匹配/UTC | 全局默认时区（如 `Asia/Shanghai`、`America/New_York`），控制时间展示、ZIP 时间戳与地区校验一致性 |
-| `TLS_MODE` | 选填 | `auto` | SSL/TLS 模式：`auto`（自动识别 HTTPS/HTTP 端口）/ `tls`（Full/Strict 443）/ `flexible` / `none`（纯 HTTP 明文 WS） |
-| `PORT` / `HOST` / `DATA_DIR` / `DEPLOY_PLATFORM` | 选填 (VPS/Docker/独角鲸) | `8787` / `0.0.0.0` / `/data` | Node.js / Docker / 独角鲸 / Render / Railway 运行参数 |
+| `PORT` / `HOST` / `DATA_DIR` / `DEPLOY_PLATFORM` | 选填 (Docker/Node) | `8787` / `0.0.0.0` / `/data` | Node.js / Docker / Render / Railway 运行参数 |
 
 ---
 
 ## 九、常用运维命令
 
 ```bash
-npm ci                     # 安装依赖
+npm install                # 安装依赖（本仓库使用 bun.lock）
 npm run dev                # 本地开发预览 (0.0.0.0:3000)
 npm start                  # 启动独立 Node.js 服务 (server.mjs，Docker/VPS 使用)
 npm run build              # 构建 Cloudflare _worker.js 与 dist/worker.js

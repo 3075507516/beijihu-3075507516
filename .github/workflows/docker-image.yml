@@ -1,0 +1,110 @@
+name: Build & Push Docker Image (GHCR + Optional Docker Hub)
+
+on:
+  push:
+    branches:
+      - main
+      - master
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: '自定义镜像标签 (默认同时发布 latest)'
+        required: false
+        default: 'latest'
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  docker:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Normalize image name (lowercase)
+        id: meta_name
+        run: |
+          OWNER=$(echo "${{ github.repository_owner }}" | tr '[:upper:]' '[:lower:]')
+          REPO=$(echo "${{ github.event.repository.name }}" | tr '[:upper:]' '[:lower:]')
+          echo "ghcr_image=ghcr.io/${OWNER}/${REPO}" >> "$GITHUB_OUTPUT"
+          echo "repo_name=${REPO}" >> "$GITHUB_OUTPUT"
+
+      - name: Set up QEMU (multi-arch amd64 + arm64)
+        uses: docker/setup-qemu-action@v3
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GitHub Container Registry (GHCR)
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Log in to Docker Hub (optional, if secrets configured)
+        if: ${{ vars.DOCKERHUB_USERNAME != '' || secrets.DOCKERHUB_USERNAME != '' }}
+        uses: docker/login-action@v3
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME || vars.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      - name: Compute Docker tags
+        id: tags
+        run: |
+          GHCR="${{ steps.meta_name.outputs.ghcr_image }}"
+          TAGS="${GHCR}:latest"
+          INPUT_TAG="${{ github.event.inputs.tag }}"
+          if [ -n "$INPUT_TAG" ] && [ "$INPUT_TAG" != "latest" ]; then
+            TAGS="${TAGS},${GHCR}:${INPUT_TAG}"
+          fi
+          if [[ "${{ github.ref }}" == refs/tags/* ]]; then
+            REF_TAG="${GITHUB_REF_NAME#v}"
+            TAGS="${TAGS},${GHCR}:${REF_TAG}"
+          fi
+          DH_USER="${{ secrets.DOCKERHUB_USERNAME || vars.DOCKERHUB_USERNAME }}"
+          if [ -n "$DH_USER" ] && [ -n "${{ secrets.DOCKERHUB_TOKEN != '' && '1' || '' }}" ]; then
+            DH_USER_LOWER=$(echo "$DH_USER" | tr '[:upper:]' '[:lower:]')
+            DH_IMAGE="${DH_USER_LOWER}/${{ steps.meta_name.outputs.repo_name }}"
+            TAGS="${TAGS},${DH_IMAGE}:latest"
+            if [ -n "$INPUT_TAG" ] && [ "$INPUT_TAG" != "latest" ]; then
+              TAGS="${TAGS},${DH_IMAGE}:${INPUT_TAG}"
+            fi
+          fi
+          echo "tags=${TAGS}" >> "$GITHUB_OUTPUT"
+
+      - name: Build and push Docker image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: ./Dockerfile
+          platforms: linux/amd64,linux/arm64
+          push: true
+          provenance: false
+          sbom: false
+          tags: ${{ steps.tags.outputs.tags }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Print paste-ready deployment image name
+        run: |
+          IMAGE="${{ steps.meta_name.outputs.ghcr_image }}:latest"
+          {
+            echo "## 🐳 Docker 镜像构建完成（可直接复制粘贴部署）"
+            echo ""
+            echo "在 **cloady.io / ClawCloud / Zeabur / Railway / 1Panel / Docker** 粘贴下方镜像名："
+            echo ""
+            echo "\`\`\`text"
+            echo "$IMAGE"
+            echo "\`\`\`"
+            echo ""
+            echo "- **容器端口**: \`8787\`"
+            echo "- **健康检查路径**: \`/healthz\`"
+            echo "- **持久化卷 (可选)**: \`/data\`"
+            echo "- **必填环境变量**: \`UUID\`（36位标准 UUIDv4）与 \`PASSWORD\`"
+            echo "- **提示**: 如 cloady.io 提示拉取权限错误，请前往 GitHub 仓库右侧 **Packages → 包名 → Package settings → Change visibility → Public** 设为公开即可免登录拉取。"
+          } >> "$GITHUB_STEP_SUMMARY"

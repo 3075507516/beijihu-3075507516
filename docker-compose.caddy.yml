@@ -1,6 +1,7 @@
 services:
-  # 北极狐代理后端 (轻量 Node.js 核心，原生支持 VLESS/Trojan/Shadowsocks + WS + /data 持久化)
+  # 北极狐代理后端 (轻量 Node.js 核心，原生支持 VLESS/Shadowsocks + WS + VPS WireGuard + /data 持久化)
   beijihu:
+    # image: ghcr.io/<你的github用户名>/<你的仓库名>:latest
     build: .
     container_name: beijihu
     restart: unless-stopped
@@ -12,8 +13,10 @@ services:
       PASSWORD: "${PASSWORD:-change-this-password}"
       # 绑定域名（解析到此 VPS 机器的实际域名）
       DOMAIN: "${DOMAIN:-vpn.example.com}"
-      # 若直连本容器而非套 Cloudflare CDN，可设为 direct（或留空用 10 个 CF 优选 IP）
-      # PREFERRED_IPS: "direct"
+      # 不套 Cloudflare CDN 时容器会自动直连本域名；如需强制指定也可设 PREFERRED_IPS=direct
+      PREFERRED_IPS: "${PREFERRED_IPS:-}"
+      WG_VPS_ENDPOINT: "${WG_VPS_ENDPOINT:-}"
+      WG_VPS_PUBLIC_KEY: "${WG_VPS_PUBLIC_KEY:-}"
       # 抗主动探测伪装站点（可选）
       # FAKE_WEBSITE: "https://example.com"
       # ADMIN_PATH: "/mysecret"

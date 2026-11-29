@@ -142,26 +142,13 @@ function buildVlessWssTls13Outbound({
   const cleanHost = String(host || '').trim() || 'your-domain.example.com';
   const targetServer = String(server || '').trim() || cleanHost;
   const path = wsPath.startsWith('/') ? wsPath : `/${wsPath}`;
-  const useTls = tls !== false;
-  return {
+  const out = {
     type: 'vless',
     tag,
     server: targetServer,
-    server_port: Number(port) || (useTls ? 443 : 80),
+    server_port: Number(port) || (tls ? 443 : 80),
     uuid: uuid || '00000000-0000-4000-8000-000000000000',
     ...(includeDomainResolver && !isIpAddress(targetServer) ? { domain_resolver: 'direct-dns' } : {}),
-    ...(useTls
-      ? {
-          tls: {
-            enabled: true,
-            server_name: cleanHost,
-            alpn: ['http/1.1'],
-            min_version: '1.3',
-            utls: { enabled: true, fingerprint: 'chrome' },
-            ...(enableEch ? { ech: { enabled: true } } : {}),
-          },
-        }
-      : {}),
     transport: {
       type: 'ws',
       path,
@@ -174,6 +161,17 @@ function buildVlessWssTls13Outbound({
         : {}),
     },
   };
+  if (tls !== false) {
+    out.tls = {
+      enabled: true,
+      server_name: cleanHost,
+      alpn: ['http/1.1'],
+      min_version: '1.3',
+      utls: { enabled: true, fingerprint: 'chrome' },
+      ...(enableEch ? { ech: { enabled: true } } : {}),
+    };
+  }
+  return out;
 }
 
 function buildChainedCountryExitOutbound(regionCode, regionExits = {}, baseDetourTag = '') {

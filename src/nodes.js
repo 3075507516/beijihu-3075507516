@@ -198,7 +198,7 @@ function escapeYaml(str) {
 function resolveEndpoints(cfg) {
   const rawPref = String(cfg.preferred || '').trim();
   if (/^(?:direct|host)$/i.test(rawPref)) {
-    const directPort = Number(cfg.directPort) || 443;
+    const directPort = Number(cfg.directPort) || (cfg.directTls === false ? 80 : 443);
     return [{ addr: cfg.host, port: directPort, note: '直连入口', tag: 'stable' }];
   }
   if (cfg.randomPreferred) {
@@ -210,6 +210,10 @@ function resolveEndpoints(cfg) {
   }
   const preferred = parsePreferred(cfg.preferred);
   if (preferred.length) return preferred;
+  if (cfg.autoDirect) {
+    const directPort = Number(cfg.directPort) || (cfg.directTls === false ? 80 : 443);
+    return [{ addr: cfg.host, port: directPort, note: '直连当前实例', tag: 'best' }];
+  }
   return DEFAULT_PREFERRED;
 }
 

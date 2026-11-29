@@ -725,14 +725,17 @@ function sanitizeWarpHistoryEntry(raw) {
   const updatedAt = raw.updatedAt && !Number.isNaN(Date.parse(raw.updatedAt))
     ? new Date(raw.updatedAt).toISOString()
     : createdAt;
+  const kind = raw.kind === 'vps-wg' ? 'vps-wg' : 'warp';
+  const presharedKey = String(profile.presharedKey || raw.presharedKey || '').trim().slice(0, 128);
   const rawId = String(raw.id || '').trim();
   const id = /^[A-Za-z0-9_-]{4,64}$/.test(rawId)
     ? rawId
-    : `warp-${Date.parse(createdAt).toString(36)}-${v4.split('/')[0].replace(/[^0-9a-z]/gi, '').slice(-6) || 'node'}`;
-  const label = String(raw.label || raw.name || (region ? `北极狐-WARP-${region}` : '北极狐-WARP-Cloudflare')).trim().slice(0, 80);
+    : `${kind === 'vps-wg' ? 'vpswg' : 'warp'}-${Date.parse(createdAt).toString(36)}-${v4.split('/')[0].replace(/[^0-9a-z]/gi, '').slice(-6) || 'node'}`;
+  const label = String(raw.label || raw.name || (kind === 'vps-wg' ? '北极狐-VPS-WG' : region ? `北极狐-WARP-${region}` : '北极狐-WARP-Cloudflare')).trim().slice(0, 80);
 
   return {
     id,
+    kind,
     label,
     createdAt,
     updatedAt,
@@ -741,6 +744,7 @@ function sanitizeWarpHistoryEntry(raw) {
       v4,
       v6,
       peerPublicKey,
+      ...(presharedKey ? { presharedKey } : {}),
       reserved,
       endpoint,
     },

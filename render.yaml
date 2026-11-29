@@ -4,6 +4,7 @@ services:
     env: node
     plan: free
     region: oregon
+    healthCheckPath: /healthz
     buildCommand: npm install --omit=dev
     startCommand: node server.mjs
     envVars:

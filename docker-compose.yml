@@ -1,5 +1,7 @@
 services:
   beijihu:
+    # 可直接改为拉取 GitHub Actions 构建好的镜像（例如在 cloady.io / VPS 无需本地编译）：
+    # image: ghcr.io/<你的github用户名>/<你的仓库名>:latest
     build: .
     container_name: beijihu
     restart: unless-stopped
@@ -15,11 +17,15 @@ services:
       DOMAIN: "${DOMAIN:-}"
       PREFERRED_IPS: "${PREFERRED_IPS:-}"
       PROXYIP: "${PROXYIP:-}"
-      TROJAN_PASSWORD: "${TROJAN_PASSWORD:-}"
       SS_PASSWORD: "${SS_PASSWORD:-}"
       ADMIN_PATH: "${ADMIN_PATH:-}"
       WS_PATH: "${WS_PATH:-}"
       FAKE_WEBSITE: "${FAKE_WEBSITE:-}"
+      # 可选：预设宿主机 / 外部 VPS WireGuard 一键注册参数
+      WG_VPS_ENDPOINT: "${WG_VPS_ENDPOINT:-}"
+      WG_VPS_PUBLIC_KEY: "${WG_VPS_PUBLIC_KEY:-}"
+      WG_VPS_PORT: "${WG_VPS_PORT:-51820}"
+      WG_VPS_SUBNET: "${WG_VPS_SUBNET:-10.66.66}"
       DATA_DIR: "/data"
       PORT: "8787"
 

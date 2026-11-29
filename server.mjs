@@ -8,31 +8,26 @@ import {
   nodeUdpConnect,
   createNodeWebSocketBridge,
   createDiskKv,
-  resolveRequestProto,
   nodeRequestToWeb,
   sendWebResponseToNode,
+  createNodeVpsWgHost,
 } from './src/node-runtime.js';
 
 const platform = process.env.DEPLOY_PLATFORM || 'docker';
-const { handleFetch } = createApp({ connect: nodeConnect, udpConnect: nodeUdpConnect, platform });
+const vpsWgHost = createNodeVpsWgHost();
+const { handleFetch } = createApp({
+  connect: nodeConnect,
+  udpConnect: nodeUdpConnect,
+  platform,
+  vpsWgHost,
+});
 
 const dataDir = process.env.DATA_DIR || '';
 const kvFile = process.env.KV_FILE || (dataDir ? path.join(dataDir, 'kv.json') : '');
 const kvStore = kvFile ? createDiskKv(kvFile) : null;
 
-const devDefaults = {};
-if (process.env.NODE_ENV !== 'production') {
-  if (!process.env.UUID) {
-    devDefaults.UUID = '86c50e3a-5b87-49dd-bd20-03c7f2735e40';
-  }
-  if (!process.env.PASSWORD) {
-    devDefaults.PASSWORD = 'admin';
-  }
-}
-
 function buildEnv() {
   return {
-    ...devDefaults,
     ...process.env,
     ...(kvStore ? { KV: kvStore } : {}),
   };
@@ -53,9 +48,12 @@ const server = http.createServer(async (req, res) => {
 });
 
 server.on('upgrade', async (req, socket, head) => {
+  socket.on('error', () => {
+    if (!socket.destroyed) socket.destroy();
+  });
   try {
-    const host = req.headers['x-forwarded-host'] || req.headers.host || 'localhost';
-    const proto = resolveRequestProto(req);
+    const host = String(req.headers['x-forwarded-host'] || req.headers.host || 'localhost').split(',')[0].trim();
+    const proto = String(req.headers['x-forwarded-proto'] || (req.socket?.encrypted ? 'https' : 'http')).split(',')[0].trim();
     const url = `${proto}://${host}${req.url || '/'}`;
     const headers = new Headers();
     for (const [k, v] of Object.entries(req.headers || {})) {
@@ -74,7 +72,7 @@ server.on('upgrade', async (req, socket, head) => {
   }
 });
 
-const port = Number(process.env.PORT || process.env.DEV_PORT || 3000);
+const port = Number(process.env.PORT || 8787);
 const host = process.env.HOST || '0.0.0.0';
 server.listen(port, host, () => {
   console.log(`[beijihu] Node.js proxy & panel server listening on http://${host}:${port} (platform=${platform})`);
