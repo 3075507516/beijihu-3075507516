@@ -1,99 +1,104 @@
-# 北极狐 · 多协议抗探测代理与 WireGuard / WARP 节点控制面板
+# 北极狐 (Beijihu) · 多协议抗探测代理与节点控制面板
 
-全平台 **VLESS / Shadowsocks + WebSocket + TLS 1.3 / ECH** 与 **WireGuard / WARP + 安卓四端独立 JSON** 控制面板，开箱支持 **真连接 (`204` 实测与稳定穿透)**、**10 个 Cloudflare 优选 IP + 一键随机优选**、**10 个内置 `PROXYIP`**、**12 国独立落地 IP 切换**，以及 **Docker / VPS 一键注册自有 WireGuard 节点**。
-
----
-
-## 一、支持真连接 TCP 节点的运行平台对照
-
-> 并不是所有托管平台都支持入站 WebSocket 长连接隧道；请按下方表格选择部署平台：
-
-| 平台 / 部署方式 | TCP 真连接节点 (VLESS / SS) | VPS WireGuard 一键注册 | 持久化方案 | 核心特点与适配说明 |
-|---|---|---|---|---|
-| **Cloudflare Workers / Pages** | ✅ 完整支持 | ⚠️ 仅可导入外部 VPS 公钥 | `KV` / `D1` | 免费全球边缘节点；默认 10 优选 IP + 随机优选 + ECH；搭配自定义域名与内置 `PROXYIP` 大陆稳连 |
-| **Docker / VPS / cloady.io / ClawCloud / Zeabur / Railway / Render / Fly.io** | ✅ **全能原生支持** | ✅ **完整支持** | 挂载 `/data` 卷 | 原生 Node.js (`nodeConnect`)，**无需 `PROXYIP` 即可直连 ChatGPT 与全部网站**；非 CF 域名自动直连当前容器入口，支持 UDP-over-WSS 与 `wg0.conf` 一键初始化 |
-| **Vercel Serverless** | ❌ 不支持入站长连接 WS | ❌ 不支持 | 环境变量 | 作为免费 **控制台面板 + `/sub/<UUID>` 订阅中心 + 探测端**，在面板填好你的 Workers / Docker 隧道域名即可统一下发节点 |
+简单易用的多协议代理面板与节点订阅系统，原生支持 **VLESS + WebSocket + TLS 1.3 (含 ECH)**、**Shadowsocks (AEAD + v2ray-plugin)**、**Cloudflare WARP 注册**，以及在 **独立 VPS / Docker 上一键注册自建 WireGuard 节点（含 WSS 443 UDP Relay 穿透）**。
 
 ---
 
-## 二、为什么之前 `cloady.io` 等平台无法拉取 Docker 镜像？以及 Docker 工作流一键部署方法
+## 一、快速看懂：哪些平台支持产生有效 TCP 节点与 WireGuard？
 
-### 为什么之前无法直接拉取部署？
-1. 仓库缺少自动构建镜像的 **GitHub Actions Docker 工作流**，没有现成可拉取的镜像地址；
-2. 部分免费容器平台（如 **cloady.io / ClawCloud / Zeabur** 等）不支持 Buildx 附加的 OCI attestation manifest，导致提示无法识别清单或拉取失败；
-3. 容器启动初期尚未设置 `UUID` / `PASSWORD` 或容器内 `/data` 权限不足时，旧版缺少 `/healthz` 健康探针会导致健康检查重启循环。
+| 部署平台 | 产生有效 TCP 真连接节点 | WireGuard / 国家落地说明 | 推荐启动方式 |
+|---|---|---|---|
+| **Cloudflare Workers / Pages** | ✅ **完全支持**（推荐） | WARP 切区走 VLESS WSS；原生 WG 选国家为实验性（CF 禁普通 UDP） | `npm run deploy` / 上传 `beijihu-pages.zip` |
+| **独立 VPS / Docker (+ Caddy/Nginx)** | ✅ **完全支持**（无需找 PROXYIP） | ✅ **支持一键注册 VPS WireGuard 节点 + 原生 UDP Relay 真实落地** | `docker compose -f docker-compose.caddy.yml up -d --build` |
+| **cloady.io / ClawCloud / Zeabur / Koyeb / 1Panel** | ✅ **完全支持**（自动直连 `direct`） | 支持 TCP/WSS 节点；容器已放开 `/data` 权限，支持直接粘贴镜像名启动 | 粘贴镜像名 `ghcr.io/<用户名>/<仓库名>:latest` |
+| **Render / Railway / Fly.io** | ✅ **完全支持**（自动直连 `direct`） | 内置 `render.yaml` / `railway.json` / `fly.toml`，一键导入即运行 | Git 导入自动识别 |
+| **独角鲸平台等小型服务器** | ✅ **完全支持**（自动匹配端口/TLS） | 直接运行 Node 20/22，自动绑定 `PORT` 与 `0.0.0.0` | `npm install --omit=dev && npm start` |
+| **Vercel Serverless** | ❌ **不支持入站 TCP/WS 隧道** | 仅适合作为面板 UI、`/sub/<UUID>` 订阅网关与网络诊断中心 | Git 导入自动部署 |
 
-本仓库已全面修复以上问题（新增 `.github/workflows/docker-image.yml`，关闭 `provenance` 兼容旧版拉取、支持 `linux/amd64` + `linux/arm64` 双架构、增加免鉴权 `/healthz` 与非 root `/data` 目录权限）。
-
-### 3 步通过 GitHub Actions 一键获取镜像名并部署到 `cloady.io` / PaaS
-
-1. **Fork 本仓库到你的 GitHub 账号**（点击右上角 `Fork`）。
-2. **手动或自动运行 Docker 构建工作流**：
-   - 打开你 Fork 后仓库的 **`Actions`** 标签页；
-   - 在左侧找到并点击 **`Build & Push Docker Image (GHCR + Optional Docker Hub)`**；
-   - 点击右侧 **`Run workflow`**（无需填写 Secrets 即可自动使用 `GITHUB_TOKEN` 构建推送到 GitHub Container Registry；如需同时推送到 Docker Hub，可在仓库 Secrets 添加 `DOCKERHUB_USERNAME` 与 `DOCKERHUB_TOKEN`）。
-3. **设为公开镜像并直接粘贴部署**：
-   - 工作流跑完后，进入该次运行页面底部 **Summary**，即可直接复制生成好的镜像地址：
-     ```text
-     ghcr.io/<你的github小写用户名>/<你的仓库名>:latest
-     ```
-   - **关键一步（首次发布必看）**：若 `cloady.io` 等免密平台提示拉取失败 / Unauthorized，请回到 GitHub 仓库主页右侧 **`Packages`** → 点开刚生成的包 → **`Package settings`** → 拉到最底 **`Change visibility`** → 改为 **`Public`**，即可免账号密码直接拉取！
-   - 在 **cloady.io / ClawCloud / Zeabur / Railway / 1Panel** 创建镜像应用时填入：
-     - **镜像名称 (Image)**：`ghcr.io/<你的github小写用户名>/<你的仓库名>:latest`
-     - **容器端口 (Port)**：`8787`
-     - **健康检查路径 (Health Check)**：`/healthz`
-     - **持久化卷 (可选)**：挂载到 `/data`
-     - **必填环境变量**：`UUID`（36 位标准 UUIDv4）与 `PASSWORD`（控制台密码）
-
-> 支持一键工作流/直接拉取或源码构建的平台：**GitHub Actions (`ghcr.io`)、Docker Hub、cloady.io、ClawCloud Run、Zeabur、Railway、Render、Fly.io、1Panel、Dokploy、Coolify、Linux VPS (`docker compose`)**。
+> **关键真连接修复（已内置）：** 在非 Cloudflare 平台（如 `cloady.io`、Docker、VPS、Render、Railway、独角鲸）部署时，只要未绑定 CF 代理且未填 `PREFERRED_IPS`，节点与订阅会**自动切换为 `direct` 直连本机域名/IP**，不会再误用 Cloudflare Anycast IP 导致连接失败！
 
 ---
 
-## 三、WireGuard：VPS 一键注册 vs Cloudflare WARP
+## 二、Docker 一键构建与粘贴镜像名称部署教程（解决 `cloady.io` 等平台拉取失败）
 
-在 **「🛡️ WireGuard / WARP 隧道」** 页签现已提供两套互不冲突的注册能力（共享 4 端 JSON 分区预览、历史记录追加保存与云端同步）：
+很多容器平台（如 **`cloady.io`、`ClawCloud`、`Zeabur`、`Koyeb`、`Sealos`、`1Panel`**）只需要输入一个 Docker 镜像名就能运行。过去拉取失败通常只有两个原因：**① 仓库没有自动构建并推送镜像到 GHCR；② GitHub Packages 默认是私有的，或容器以非 root 用户启动无 `/data` 写入权限。** 本仓库已全部修复！
 
-1. **🖥️ VPS / Docker WireGuard 一键注册**：
-   - 部署在 **Docker / VPS / cloady.io** 等支持原生 `nodeUdpConnect` 的环境时，面板自动探测并生成服务端 X25519 公私钥与 `/etc/wireguard/wg0.conf` 安装命令，一键为手机/电脑分配 `.2`、`.3`… 客户端，同时生成 **标准 `.conf` / `.zip` / 扫码** 与 **sing-box / Karing / NekoBox / v2rayNG** 四端独立 JSON（可选套一层 TCP 443 VLESS WSS 隧道穿透封锁）。
-   - 部署在 Cloudflare Workers / Pages / Vercel 时，面板会诚实提示不支持自动托管内核服务端，但仍可填入外部自建 VPS 的公钥与 `Endpoint` 生成客户端配置。
-2. **🛡️ Cloudflare WARP WireGuard 注册**：
-   - 免费向 Cloudflare 申请 WARP 凭证，支持选定 **12 国落地出口**（修复 `8.8.8.8` DoH 与分流直连后真正生效）、**避开指定国家列表 (`CN,HK,RU` 等)** 与导出四款安卓 JSON。
+### 第 1 步：运行 GitHub Docker 工作流生成你的镜像名
+
+1. 将本仓库 **Fork** 或推送到你自己的 GitHub 账号下。
+2. 打开你 GitHub 仓库顶部的 **Actions** 选项卡。
+3. 在左侧工作流列表中点击 **「Build and Publish Docker Image」**。
+4. 点击右侧的 **Run workflow** 按钮运行一次（以后每次往 `main`/`master` 推送代码或打 `v*` 标签也会自动触发，同时构建 `linux/amd64` + `linux/arm64` 双架构镜像）。
+
+> 💡 提示：如果你想同时推送到 **Docker Hub**（`docker.io/用户名/仓库名`），只需在仓库 **Settings → Secrets and variables → Actions** 中新增 Secrets `DOCKERHUB_USERNAME` 和 `DOCKERHUB_TOKEN`（如仅使用免费的 GitHub Container Registry `ghcr.io`，**无需任何额外配置**）。
+
+### 第 2 步：⚠️ 最关键一步——把镜像改为 Public（公开），否则 `cloady.io` 拉取必败！
+
+1. 工作流跑完绿勾后，回到你的 GitHub 仓库主页右侧，点击 **Packages** 里的镜像包（或在个人主页 Packages 中查找）。
+2. 进入右上角/右侧 **Package settings** → 滑到底部 **Danger Zone** → **Change visibility** → 改为 **Public**。
+3. 你的可粘贴 Docker 镜像名称为（**注意全部小写**）：
+   ```text
+   ghcr.io/你的github用户名/你的仓库名:latest
+   ```
+
+### 第 3 步：直接粘贴镜像名部署到 `cloady.io` / ClawCloud / Zeabur / VPS
+
+在 `cloady.io` / `ClawCloud` / `Zeabur` / `1Panel` 新建容器应用：
+
+1. **Docker 镜像地址（Image）**：直接粘贴 `ghcr.io/你的github用户名/你的仓库名:latest`
+2. **容器端口（Port）**：`8787`（协议选 HTTP / WebSocket）
+3. **环境变量（Environment Variables）**：
+   - `UUID`：填入 36 位标准 UUIDv4（如在登录页生成或执行 `node -e "console.log(crypto.randomUUID())"`）
+   - `PASSWORD`：填入你的面板登录密码（**必填，切勿使用弱密码**）
+   - `PREFERRED_IPS`：`direct`（直连本容器域名；如前方套了 Cloudflare 橙云则留空）
+   - `TLS_MODE`：`auto`（平台自动分配 HTTPS 域名时自动生成 `:443` TLS 节点；纯 HTTP 端口自动切为免 TLS 节点）
+   - `WS_PATH`：`/vless`（可选，搭配 `DISABLE_EARLY_DATA=true` 兼容性最好）
+   - `DATA_DIR`：`/data`（Dockerfile 已设为 `0777` 权限，兼容任何非 root 容器运行账号）
 
 ---
 
-## 四、快速命令参考
+## 三、常用部署方式速览
 
-### 1. Cloudflare Workers / Pages 部署
+### 方式 1：Cloudflare Workers / Pages（全球免费边缘）
 
 ```bash
-npm install
+npm install --no-audit --no-fund
 npx wrangler login
 npx wrangler secret put UUID
 npx wrangler secret put PASSWORD
 npm run deploy
 ```
 
-- **Cloudflare Pages Git 构建**：Build command 填 `npm run build`，输出目录填 `public`（内置 `_worker.js` 与 `_routes.json`）。
-- **Cloudflare Pages 直传压缩包**：运行 `npm run package:pages` 自动生成纯 Node 构建的 `beijihu-pages.zip` 上传即可（GitHub Actions 打 `v*` 标签也会自动发布 Release ZIP）。
+- **Cloudflare Pages**：构建命令 `npm run build`，输出目录 `public`（内置 `_worker.js` 与 `_routes.json`）；也可运行 `npm run package:pages` 生成 `beijihu-pages.zip` 手动上传。
+- **中国大陆提示**：默认的 `*.workers.dev` / `*.pages.dev` 在大陆易受 DNS/SNI 阻断，请绑定个人域名并按需绑定 `KV` 或 `DB` (D1) 用于在线保存落地配置与 WARP 历史记录。
 
-### 2. 本地 Docker / Caddy 一键部署
+### 方式 2：独立 VPS / Docker Compose（推荐 · 全功能 + WireGuard 一键注册）
 
 ```bash
-cp .env.example .env   # 修改 UUID 与 PASSWORD
-docker compose up -d --build
-# 或使用 Caddy 自动 HTTPS：
+# 带 Caddy 自动申请 HTTPS 证书（先在 .env 填入 DOMAIN=你的域名、UUID、PASSWORD）
 docker compose -f docker-compose.caddy.yml up -d --build
 ```
 
-### 3. 本地开发、测试与检查
+- 部署在支持原生 UDP 的 VPS / Docker 上时，打开面板 **「🛡️ WireGuard / WARP 隧道」** 底部的新增专区 **「🖥️ VPS / Docker 一键注册自建 WireGuard 节点」**：
+  - 点击 **「⚡ 一键注册 VPS WireGuard 节点」** 自动生成客户端 X25519 密钥、PresharedKey、`.conf` / `.zip` / 二维码 / 四端 JSON（`sing-box`、`Karing`、`NekoBox`、`v2rayNG`，可选经由 `VLESS WSS 443` 封装通过本机 UDP Relay 穿墙），同时一键输出可直接复制到 VPS 执行的 `/etc/wireguard/wg0.conf` 与增量 `wg set` 命令！
+
+### 方式 3：独角鲸平台等小型服务器（纯 Node.js 20/22）
+
+1. 导入代码（运行环境选 Node.js 20 或 22）。
+2. 设置环境变量：`UUID`、`PASSWORD`、`HOST=0.0.0.0`、`PREFERRED_IPS=direct`、`DEPLOY_PLATFORM=docker`、`DATA_DIR=./data`；无 HTTPS 证书时设 `TLS_MODE=auto` 或 `none`，有 HTTPS 域名设 `TLS_MODE=tls`。
+3. 构建命令：`npm install --omit=dev`；启动命令：`npm start`（自动读取平台注入的 `PORT`）。
+
+---
+
+## 四、常用检查与维护命令
 
 ```bash
-npm install            # 安装依赖（本仓库使用 bun.lock，请用 npm install 而非 npm ci）
-npm run dev            # 本地预览 (http://127.0.0.1:3000)
-npm start              # 启动独立 Node.js 服务 (http://0.0.0.0:8787)
-npm test               # 运行全部单元测试
-npm run lint           # ESLint 代码检查
-npm run package:pages  # 打包 Cloudflare Pages ZIP
+npm install         # 安装依赖
+npm run dev         # 本地预览面板 (http://127.0.0.1:3000)
+npm start           # 启动独立 Node.js 服务 (server.mjs)
+npm test            # 运行全部单元测试
+npm run lint        # 代码规范检查 (ESLint)
+npm run build       # 构建 Cloudflare Workers / Pages 产物
 ```
 
-> 详细参数、PROXYIP 获取、12 国落地切换、多 CDN（Cloudflare / 腾讯云 / 阿里云）配置与部署排错请参阅 **[`docs/DEPLOY.md`](docs/DEPLOY.md)**。
+- 完整平台教程、环境变量全表、PROXYIP 获取、12 国落地设置与 SSL/TLS 排查请查看：**[`docs/DEPLOY.md`](docs/DEPLOY.md)**。

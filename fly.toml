@@ -7,6 +7,8 @@ primary_region = "sin"
 [env]
   PORT = "8787"
   DEPLOY_PLATFORM = "fly"
+  PREFERRED_IPS = "direct"
+  TLS_MODE = "tls"
   DATA_DIR = "/data"
 
 [http_service]

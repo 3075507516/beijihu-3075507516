@@ -103,17 +103,40 @@ test('panel includes 10 built-in PROXYIPs, KV/DB health indicators, collapsible 
   assert.match(workersPanel, /NekoBox/);
   assert.match(workersPanel, /v2rayNG/);
   assert.match(workersPanel, /WireGuard vs\. VLESS/);
+  assert.match(workersPanel, /id="cfgTimezone"/);
+  assert.match(workersPanel, /id="settingsTimezone"/);
+  assert.match(workersPanel, /id="cfgTlsMode"/);
+  assert.match(workersPanel, /id="diagClockStatus"/);
+  assert.match(workersPanel, /id="diagTlsStatus"/);
+  assert.match(workersPanel, /id="diagRouteStatus"/);
+  assert.match(workersPanel, /autoMatchRegionTimezone/);
+  assert.match(workersPanel, /实验性选项/);
+  assert.match(workersPanel, /独角鲸平台/);
   assert.match(workersPanel, /id="vpsWgSection"/);
-  assert.match(workersPanel, /registerVpsWg/);
-  assert.match(workersPanel, /initVpsWgServer/);
-  assert.match(workersPanel, /saveVpsWgConfig/);
+  assert.match(workersPanel, /registerVpsWgNode/);
   assert.match(workersPanel, /cloady\.io/);
-  assert.match(workersPanel, /支持生成真连接 TCP 节点的运行平台/);
+  assert.match(workersPanel, /ghcr\.io/);
+  assert.match(workersPanel, /const TCP_SUPPORTED=true/);
+  assert.match(workersPanel, /const UDP_RELAY_SUPPORTED=false/);
   assert.doesNotMatch(workersPanel, /<option value="trojan"/);
   assert.doesNotMatch(workersPanel, /id="warpRegionPills"/);
   assert.doesNotMatch(workersPanel, /cfgWgMultiCountry/);
   assert.doesNotMatch(workersPanel, /wgMultiCountrySection/);
   assert.doesNotMatch(workersPanel, /saveWgPoolBundle/);
   for (const script of scriptsFrom(workersPanel)) assert.doesNotThrow(() => new Function(script));
+
+  const dockerPanel = panelPage({
+    uuid: '86c50e3a-5b87-49dd-bd20-03c7f2735e40',
+    host: 'vps.example.com',
+    platform: 'docker',
+    tcpSupported: true,
+    udpRelaySupported: true,
+    passwordBackend: '磁盘 KV',
+  });
+  assert.match(dockerPanel, /const TCP_SUPPORTED=true/);
+  assert.match(dockerPanel, /const UDP_RELAY_SUPPORTED=true/);
+  assert.match(dockerPanel, /id="vpsWgClientSelectorBar"/);
+  for (const script of scriptsFrom(dockerPanel)) assert.doesNotThrow(() => new Function(script));
 });
+
 

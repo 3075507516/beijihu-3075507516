@@ -1,0 +1,94 @@
+name: Build and Publish Docker Image
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - main
+      - master
+    tags:
+      - 'v*'
+    paths-ignore:
+      - 'README.md'
+      - 'docs/**'
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  docker:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up QEMU (multi-arch arm64/amd64)
+        uses: docker/setup-qemu-action@v3
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Compute lowercase image name
+        id: meta_name
+        run: |
+          OWNER=$(echo "${{ github.repository_owner }}" | tr '[:upper:]' '[:lower:]')
+          REPO=$(echo "${{ github.event.repository.name }}" | tr '[:upper:]' '[:lower:]')
+          echo "ghcr_image=ghcr.io/${OWNER}/${REPO}" >> "$GITHUB_OUTPUT"
+
+      - name: Log in to GitHub Container Registry (GHCR)
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Optional log in to Docker Hub (if secrets configured)
+        if: ${{ vars.DOCKERHUB_USERNAME != '' || secrets.DOCKERHUB_USERNAME != '' }}
+        uses: docker/login-action@v3
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      - name: Extract Docker metadata & tags
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: |
+            ${{ steps.meta_name.outputs.ghcr_image }}
+          tags: |
+            type=raw,value=latest,enable={{is_default_branch}}
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+            type=sha,prefix=sha-
+
+      - name: Build and push multi-arch Docker image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Write one-click paste summary
+        run: |
+          {
+            echo "## 🐳 Docker 镜像构建完成（可直接粘贴镜像名称一键部署）"
+            echo ""
+            echo "### 1. 复制下方镜像名称到 cloady.io / ClawCloud / Zeabur / Koyeb / 1Panel："
+            echo "\`\`\`"
+            echo "${{ steps.meta_name.outputs.ghcr_image }}:latest"
+            echo "\`\`\`"
+            echo ""
+            echo "### 2. ⚠️ 首次构建必做：将镜像设为 Public（否则 cloady.io 会拉取失败）"
+            echo "1. 打开仓库右侧 **Packages**（或访问 \`https://github.com/users/${{ github.repository_owner }}/packages\`）。"
+            echo "2. 点进镜像包 → **Package settings** → **Change visibility** → 改为 **Public**。"
+            echo ""
+            echo "### 3. 平台部署填写参考"
+            echo "- **监听端口**：\`8787\`（协议 HTTP/WebSocket）"
+            echo "- **必填环境变量**：\`UUID\`、\`PASSWORD\`"
+            echo "- **推荐环境变量**：\`PREFERRED_IPS=direct\`、\`DEPLOY_PLATFORM=docker\`、\`DATA_DIR=/data\`、\`TLS_MODE=auto\`"
+          } >> "$GITHUB_STEP_SUMMARY"

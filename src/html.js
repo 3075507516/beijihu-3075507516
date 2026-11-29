@@ -3,7 +3,13 @@
 // ECH & network-aware random preferred IP switches, and local theme preference.
 import { FOX_AVATAR } from './avatar.js';
 import { evpBytesToKey } from './vless-core.js';
-import { BUILTIN_PROXYIPS, POPULAR_REGIONS } from './regions.js';
+import {
+  BUILTIN_PROXYIPS,
+  POPULAR_REGIONS,
+  TIMEZONE_OPTIONS,
+  REGION_TIMEZONES,
+  resolveEffectiveTimezone,
+} from './regions.js';
 import { DEFAULT_PREFERRED, buildXrayVisionTemplate } from './nodes.js';
 import { WARP_ENDPOINTS } from './warp.js';
 
@@ -103,9 +109,12 @@ export function panelPage({
   subPrefix = '',
   runtimeSettings = {},
   storageHealth = {},
-  vpsWgCapabilities = null,
+  tlsDiagnostics = {},
+  routeDiagnostics = { ok: true, warnings: [] },
+  serverEpochMs = Date.now(),
   antiDetection = {},
   platform = 'cloudflare',
+  tcpSupported = platform !== 'vercel',
   udpRelaySupported = false,
 }) {
   const effectiveHost = String(host || reqHost || '');
@@ -120,15 +129,15 @@ export function panelPage({
   const kvHealth = storageHealth?.kv || { bound: false, ok: false, state: 'unbound', kind: 'KV 存储', label: '未绑定（使用环境变量/内存）' };
   const dbHealth = storageHealth?.db || { bound: false, ok: false, state: 'unbound', kind: 'D1 数据库', label: '未绑定（可选）' };
   const healthDotClass = (h) => (h?.state === 'connected' ? 'dot-ok' : h?.state === 'error' ? 'dot-err' : 'dot-idle');
-  const vpsCaps = vpsWgCapabilities || {
-    supported: Boolean(udpRelaySupported) && platform !== 'cloudflare' && platform !== 'vercel',
-    mode: platform === 'cloudflare' || platform === 'vercel' ? 'unsupported' : 'container',
-    statusText: '正在探测当前平台 WireGuard 能力…',
-    suggestedEndpoint: '',
-    effectivePublicKey: '',
-    config: { port: 51820, subnetPrefix: '10.66.66', iface: 'wg0', registeredCount: 0 },
-  };
-  const vpsCfg = vpsCaps.config || {};
+  const activeTimezone = runtimeSettings.timezone || '';
+  const resolvedTz = resolveEffectiveTimezone(activeTimezone, runtimeSettings.warpRegion || '');
+  const tlsModeVal = runtimeSettings.tlsMode || 'auto';
+  const tlsStatusText = tlsDiagnostics?.mismatchWarning
+    ? `⚠️ ${tlsDiagnostics.mismatchWarning}`
+    : `✅ ${tlsDiagnostics?.directTls === false ? `明文 HTTP/WS (端口 ${tlsDiagnostics?.directPort || 80})` : `TLS 1.3 (端口 ${tlsDiagnostics?.directPort || 443})`} · 探测源协议: ${String(tlsDiagnostics?.detectedProto || 'https').toUpperCase()}`;
+  const routeStatusText = routeDiagnostics?.ok !== false
+    ? `✅ 路由无冲突 (管理前缀: ${routeDiagnostics?.adminBase || base || '/'} · WS前缀: ${routeDiagnostics?.wsPrefix || '/'})`
+    : `⚠️ ${(routeDiagnostics.warnings || []).join('；')}`;
 
   return `<!doctype html>
 <html lang="zh-CN">
@@ -402,7 +411,15 @@ body.theme-light .refresh-alert{background:#fffbeb;color:#92400e;border-color:#f
         <span class="pill active" onclick="filterRegion('ALL',this)">全部</span>
       </div>
       <div id="nodeList" class="node-list">加载中…</div>
-      <p class="help-note">默认已为 VLESS / Shadowsocks 内置 <strong>10 个 Cloudflare 优选 IP</strong>（开启上方「随机优选」后，会在每次订阅拉取时根据电信/联通/移动/全球网络动态分配官方优选 IP）。如需切换单个国家的真实出站 IP，请前往「🌍 国家落地 IP 切换」绑定该国出口。</p>
+      <div class="meta-item" style="margin-top:12px;border-color:${tcpSupported ? 'rgba(16,185,129,0.45)' : 'rgba(245,158,11,0.5)'};">
+        <div class="meta-label" style="color:${tcpSupported ? 'var(--green)' : 'var(--yellow)'};">
+          ${tcpSupported ? `✅ 当前平台 (${escapeHtml(String(platform).toUpperCase())}) 支持产生有效 TCP 真连接节点` : '⚠️ 当前为 Vercel Serverless：仅托管面板与订阅，不支持入站 TCP/WS 隧道'}
+        </div>
+        <div style="font-size:12px;color:var(--muted);line-height:1.65;">
+          • <strong>支持产生有效 TCP 节点的平台：</strong><strong>Cloudflare Workers / Pages</strong>、<strong>Docker / 独立 VPS</strong>、<strong>cloady.io / ClawCloud / Zeabur / Koyeb</strong>、<strong>Render / Railway / Fly.io</strong>、<strong>独角鲸等 Node.js 容器平台</strong>（非 CF 平台未设置 <code>PREFERRED_IPS</code> 时会自动切为 <code>direct</code> 直连本机域名/IP，避免误连 CF Anycast 导致无真连接）。<br>
+          • 默认已为 VLESS / Shadowsocks 内置 <strong>10 个 Cloudflare 优选 IP</strong>（开启上方「随机优选」后按运营商动态下发）。如需切换单个国家的真实出站 IP，请前往「🌍 国家落地 IP 切换」绑定该国出口。
+        </div>
+      </div>
     </div>
   </div>
 
@@ -428,33 +445,25 @@ body.theme-light .refresh-alert{background:#fffbeb;color:#92400e;border-color:#f
           <div class="meta-label">阶段 2：Cloudflare CDN 穿透 (cp.cloudflare.com)</div>
           <div class="meta-value" id="diagCfCdn">点击右上角按钮检测 PROXYIP/NAT64 是否生效…</div>
         </div>
+        <div class="meta-item">
+          <div class="meta-label">阶段 3：全球时区与协议时间戳校验</div>
+          <div class="meta-value" id="diagClockStatus" style="font-family:inherit;line-height:1.55;">✅ VLESS / Shadowsocks AEAD 无时间戳窗口限制，全球时区通用；当前生效时区: <strong>${escapeHtml(resolvedTz)}</strong></div>
+        </div>
+        <div class="meta-item">
+          <div class="meta-label">阶段 4：SSL/TLS 加密模式匹配检测</div>
+          <div class="meta-value" id="diagTlsStatus" style="font-family:inherit;line-height:1.55;color:${tlsDiagnostics?.mismatchWarning ? 'var(--yellow)' : 'var(--green)'};">${escapeHtml(tlsStatusText)}</div>
+        </div>
+        <div class="meta-item">
+          <div class="meta-label">阶段 5：Worker 路由隔离与前缀冲突检测</div>
+          <div class="meta-value" id="diagRouteStatus" style="font-family:inherit;line-height:1.55;color:${routeDiagnostics?.ok === false ? 'var(--yellow)' : 'var(--green)'};">${escapeHtml(routeStatusText)}</div>
+        </div>
       </div>
-      <p class="help-note">说明：在 v2rayNG / Karing / NekoBox / Clash 中出现「TCP 通但真连接失败(-1)」常见原因有二：① <strong>默认域名/SNI 被墙</strong>（请绑定自定义域名 + 配置优选 IP 或开启 ECH）；② <strong>访问了套用 Cloudflare CDN 的网站</strong>（如 ChatGPT / 1.1.1.1），Workers 直连被 CF 拦截，必须配置可用的 <code>PROXYIP</code> 或开启 <code>NAT64</code> 兜底穿透。</p>
+      <p class="help-note">说明：① <strong>VLESS / Shadowsocks AEAD 不对时间戳加窗口校验</strong>，跨时区不会断开，但系统时差过大（&gt;60s）会影响 TLS 1.3 证书与地区防风控；② 若 SSL/TLS 模式与反代不匹配（如 Cloudflare 选 <code>Flexible</code> 而源站强制 HTTPS），会造成重定向循环或真连接失败；③ <strong>访问套 CF 站</strong>（如 ChatGPT / 1.1.1.1）需配合 <code>PROXYIP</code> 或 <code>NAT64</code>。</p>
     </div>
 
     <div class="card">
       <div class="card-title">
-        <span>📡 支持生成真连接 TCP 节点的运行平台与适配说明</span>
-      </div>
-      <div class="meta-grid">
-        <div class="meta-item" style="border-color:rgba(16,185,129,0.45);">
-          <div class="meta-label">✅ Cloudflare Workers / Pages</div>
-          <div class="meta-value" style="font-family:inherit;line-height:1.65;">完整支持 <strong>VLESS / Shadowsocks (WS+TLS)</strong>。默认下发 10 个 CF 优选 IP（支持随机优选 + ECH）；访问套 CF 网站自动经由内置 <code>PROXYIP</code> 穿透，绑定自定义域名后即可大陆稳定真连接。</div>
-        </div>
-        <div class="meta-item" style="border-color:rgba(99,102,241,0.45);">
-          <div class="meta-label">✅ Docker / VPS / cloady.io / ClawCloud / Railway / Render / Fly.io</div>
-          <div class="meta-value" style="font-family:inherit;line-height:1.65;">原生 Node.js TCP 隧道，<strong>无需 PROXYIP 即可直连 ChatGPT 与全部网站</strong>；非 Cloudflare 域名自动直连当前容器入口（支持自建 HTTPS/WSS 与明文 HTTP 端口调试），并原生支持 <strong>VPS WireGuard 一键注册</strong>。</div>
-        </div>
-        <div class="meta-item" style="border-color:rgba(245,158,11,0.45);">
-          <div class="meta-label">⚠️ Vercel Serverless（仅面板与订阅中心）</div>
-          <div class="meta-value" style="font-family:inherit;line-height:1.65;">Vercel 无服务器函数不支持入站 WebSocket 长连接隧道；请将其作为面板与 <code>/sub</code> 订阅网关，并在下方「自定义域名 DOMAIN」填入你的 Workers / Docker 实例域名。</div>
-        </div>
-      </div>
-    </div>
-
-    <div class="card">
-      <div class="card-title">
-        <span>⚙️ 大陆优化、ECH、随机优选与 WebSocket 路径设置</span>
+        <span>⚙️ 大陆优化、全局时区、SSL/TLS 模式与 WebSocket 路径设置</span>
         <button class="btn-sm btn-primary" type="button" onclick="saveChinaSettings()">💾 保存并刷新节点</button>
       </div>
       <div class="meta-grid" style="margin-bottom:12px;">
@@ -480,6 +489,28 @@ body.theme-light .refresh-alert{background:#fffbeb;color:#92400e;border-color:#f
         <div class="meta-item">
           <div class="meta-label">NAT64 IPv6 自动穿透兜底（无 PROXYIP 时推荐开启）</div>
           <input class="region-input" style="margin:0;" id="cfgNat64" type="text" placeholder="填 true 启用默认前缀，或自定义 IPv6 前缀" value="${escapeHtml(runtimeSettings.nat64 || '')}">
+        </div>
+      </div>
+      <div class="meta-grid" style="margin-bottom:12px;">
+        <div class="meta-item">
+          <div class="meta-label">🕰️ 全局时区切换 (TIMEZONE，确保地区 TCP 真连接与时间同步)</div>
+          <div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center;">
+            <select id="cfgTimezone" class="btn-sm" style="flex:1;min-width:200px;" onchange="onTimezoneChanged(this.value)">
+              ${TIMEZONE_OPTIONS.map((tz) => `<option value="${escapeHtml(tz.value)}" ${activeTimezone === tz.value ? 'selected' : ''}>${escapeHtml(tz.label)}</option>`).join('')}
+            </select>
+            <button class="btn-sm" type="button" onclick="autoMatchRegionTimezone()">🔄 按地区自动匹配时区</button>
+          </div>
+          <div id="timezonePreview" class="help-note">当前时区 (${escapeHtml(resolvedTz)})：加载中…</div>
+        </div>
+        <div class="meta-item">
+          <div class="meta-label">🔒 SSL/TLS 加密模式 (TLS_MODE，防止 525/526/重定向循环)</div>
+          <select id="cfgTlsMode" class="btn-sm" style="width:100%;">
+            <option value="auto" ${tlsModeVal === 'auto' ? 'selected' : ''}>🤖 自动匹配（HTTPS 走 443 TLS；直连 HTTP 端口自动免 TLS）</option>
+            <option value="tls" ${tlsModeVal === 'tls' ? 'selected' : ''}>🔒 强制 Full / Full (Strict) TLS 443（有证书反代 / CF 推荐）</option>
+            <option value="flexible" ${tlsModeVal === 'flexible' ? 'selected' : ''}>⚠️ Cloudflare Flexible 灵活模式（边缘 HTTPS · 回源 HTTP）</option>
+            <option value="none" ${tlsModeVal === 'none' ? 'selected' : ''}>🌐 明文 WebSocket 无 TLS（纯 HTTP 端口 / 独角鲸免证书）</option>
+          </select>
+          <div class="help-note">若在 CF 控制台使用 Flexible 而源站强制 HTTPS 会导致重定向循环；小鸡/独角鲸平台直接用分配的 HTTP 端口时选「自动匹配」或「明文 WS」。</div>
         </div>
       </div>
       <div class="meta-item" style="margin-bottom:12px;">
@@ -673,6 +704,16 @@ body.theme-light .refresh-alert{background:#fffbeb;color:#92400e;border-color:#f
         </div>
       </details>
 
+      <div class="meta-item" style="margin-bottom:14px;border-color:${udpRelaySupported ? 'rgba(16,185,129,0.5)' : 'rgba(245,158,11,0.55)'};">
+        <div class="meta-label" style="color:${udpRelaySupported ? 'var(--green)' : 'var(--yellow)'};">
+          ${udpRelaySupported ? '✅ 当前处于支持原生 UDP 转发的 VPS / Docker 运行时：WireGuard 节点指定国家落地 IP 真实有效' : '⚠️ 实验性选项提示：Cloudflare Workers/Pages 及无 UDP 平台 (如 Vercel) 限制'}
+        </div>
+        <div style="font-size:12.5px;line-height:1.75;color:var(--text);">
+          • <strong>部署在 Cloudflare (Workers / Pages) 与不适配平台（如 Vercel）时：</strong>由于平台禁止非 DNS 出站 UDP 套接字（或不支持长连接 WS），<strong>WireGuard 原生链路指定落地 IP 仅为实验性选项，不一定有效</strong>——导出的原生 <code>.conf</code> 仍由 WARP 就近出站，安卓客户端选择指定国家后实际通过 <code>VLESS + WS + TLS 1.3</code> 出站。<br>
+          • <strong>部署在独立 VPS / Docker (<code>server.mjs</code>，含原生 UDP 转发) 时：</strong>WireGuard 节点的指定国家落地 IP <strong>真实有效</strong>！具体操作：① 在「🌍 国家落地 IP 切换」为目标国填入 <strong>支持 UDP 转发的 SOCKS5 节点</strong>（<code>socks5://user:pass@ip:port</code>，或由 VPS 直连出站）；② 在上方选中目标国家并开启 <code>TLS + WebSocket</code> 封装（确保防火墙/Nginx/Caddy 已正确放行端口与 WS Upgrade）；③ 导出 <code>sing-box</code> / <code>Karing</code> / <code>NekoBox</code> JSON（VPS 端 <code>nodeUdpConnect</code> 自动承接非 53 端口 WireGuard UDP 数据报并优先通过 IPv4 出口完成握手）。
+        </div>
+      </div>
+
       <details class="meta-item collapsible-sub" style="margin-bottom:14px;">
         <summary class="sub-summary" style="color:var(--accent);">
           <span>📘 使用说明：如何让 WireGuard / 新版 sing-box 真正使用选定国家落地 IP？</span>
@@ -684,60 +725,6 @@ body.theme-light .refresh-alert{background:#fffbeb;color:#92400e;border-color:#f
           • 修复了旧版把 WARP UDP 套进国家 VLESS WSS（造成回环或回退 Cloudflare WARP 本机 IP、且 Cloudflare Workers 不支持 UDP 转发）的问题；选择指定国家时，导出的配置会默认直连对应的 <strong><code>北极狐-WSS-TLS13-443-&lt;国家代码&gt;</code></strong>（或直连下串联 <code>落地-&lt;国家&gt;-出口</code>），真正切换到你在 <strong>「🌍 国家落地 IP 切换」</strong> 绑定好的该国出口 IP！<br>
           • 修复了 <code>wg-doh</code> 指向 <code>1.1.1.1</code> 在无 PROXYIP 时被 CF 拦截导致无网的问题，现统一升级为 <strong><code>8.8.8.8/dns-query</code></strong>。<br>
           <strong>3. 安卓多客户端独立 JSON 支持：</strong>下方提供 <strong>sing-box / Karing / NekoBox / v2rayNG</strong> 独立显示选区与一键下载，四种客户端结构互不混淆。
-        </div>
-      </details>
-
-      <details id="vpsWgSection" class="meta-item collapsible-sub" style="margin-bottom:14px;border-color:rgba(16,185,129,0.5);" open>
-        <summary class="sub-summary">
-          <span>🖥️ VPS / Docker WireGuard 节点一键注册（Docker / cloady.io / VPS 专属增强）</span>
-          <span class="chev-hint"><span class="chev-open">收起 ▴</span><span class="chev-close">展开 ▾</span></span>
-        </summary>
-        <div id="vpsWgStatusBanner" class="help-note" style="margin-top:0;margin-bottom:10px;color:${vpsCaps.supported ? 'var(--green)' : 'var(--yellow)'};font-weight:600;">
-          ${escapeHtml(vpsCaps.statusText || '')}
-        </div>
-        <div class="meta-grid" style="margin-bottom:10px;">
-          <div class="meta-item">
-            <div class="meta-label">VPS 对端接入地址 (Endpoint IP:端口)</div>
-            <input class="region-input" style="margin:0;" id="vpsWgEndpoint" type="text" placeholder="自动探测或填 IP:51820 / wg.domain.com:51820" value="${escapeHtml(vpsCfg.endpoint || vpsCaps.suggestedEndpoint || '')}">
-          </div>
-          <div class="meta-item">
-            <div class="meta-label">VPS WireGuard 服务端公钥 (PublicKey)</div>
-            <input class="region-input" style="margin:0;" id="vpsWgPublicKey" type="text" placeholder="留空则点右侧「初始化服务端」或「一键注册」自动生成" value="${escapeHtml(vpsCfg.publicKey || vpsCaps.effectivePublicKey || '')}">
-          </div>
-          <div class="meta-item">
-            <div class="meta-label">监听端口 &amp; 内网网段</div>
-            <div style="display:flex;gap:6px;">
-              <input class="region-input" style="margin:0;width:96px;" id="vpsWgPort" type="number" min="1" max="65535" value="${escapeHtml(vpsCfg.port || 51820)}" aria-label="WireGuard 监听端口">
-              <input class="region-input" style="margin:0;flex:1;" id="vpsWgSubnet" type="text" placeholder="10.66.66" value="${escapeHtml(vpsCfg.subnetPrefix || '10.66.66')}" aria-label="内网网段前缀">
-            </div>
-          </div>
-          <div class="meta-item">
-            <div class="meta-label">客户端备注名称（可选）</div>
-            <input class="region-input" style="margin:0;" id="vpsWgPeerName" type="text" placeholder="留空自动编号，如 北极狐-VPS-WG-2">
-          </div>
-        </div>
-        <div style="display:flex;gap:14px;flex-wrap:wrap;margin-bottom:10px;">
-          <label style="display:flex;align-items:center;gap:6px;font-size:12.5px;cursor:pointer;">
-            <input type="checkbox" id="vpsWgWssTunnel" checked style="width:auto;">
-            <span>启用 Docker/VPS UDP-over-WSS TLS 1.3 (TCP 443) 穿透（<code>detour: 北极狐-VPS-WSS-TLS13-443</code>）</span>
-          </label>
-          <label style="display:flex;align-items:center;gap:6px;font-size:12.5px;cursor:pointer;">
-            <input type="checkbox" id="vpsWgUsePsk" checked style="width:auto;">
-            <span>附带 256-bit PresharedKey（抗量子抓包加固）</span>
-          </label>
-        </div>
-        <div class="sub-bar" style="margin-top:0;margin-bottom:8px;">
-          <button class="btn-sm btn-primary" type="button" onclick="registerVpsWg()">⚡ 一键注册 VPS WireGuard 节点</button>
-          <button class="btn-sm" type="button" onclick="initVpsWgServer()">🔑 初始化/生成服务端 wg0.conf</button>
-          <button class="btn-sm" type="button" onclick="saveVpsWgConfig()">💾 保存服务端参数</button>
-        </div>
-        <div id="vpsWgOpMsg" class="help-note" style="margin-top:0;"></div>
-        <div id="vpsWgServerBox" style="display:none;margin-top:10px;">
-          <div class="meta-label" style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">
-            <span>宿主机 VPS 配置片段 / 一键写入命令（请到 VPS SSH 中执行或追加到 <code>/etc/wireguard/wg0.conf</code>）</span>
-            <button class="btn-sm" type="button" onclick="copyText('vpsWgServerOutput')">📋 复制服务端片段</button>
-          </div>
-          <textarea id="vpsWgServerOutput" rows="6" readonly></textarea>
         </div>
       </details>
 
@@ -803,6 +790,115 @@ body.theme-light .refresh-alert{background:#fffbeb;color:#92400e;border-color:#f
         </div>
         <p class="help-note" style="margin-top:0;margin-bottom:10px;">每次注册生成新 WARP 节点时会自动追加保存（最多保留 30 条），再也不会清空历史老节点！绑定 Cloudflare <code>KV</code> / <code>D1 数据库</code>（或 Docker <code>/data</code>）后自动跨设备云端双向同步。</p>
         <div id="warpHistoryList" class="node-list">正在加载历史记录…</div>
+      </details>
+    </div>
+
+    <div class="card" id="vpsWgSection" style="border-color:${udpRelaySupported ? 'rgba(16,185,129,0.5)' : 'rgba(245,158,11,0.55)'};">
+      <div class="card-title">
+        <span>🖥️ VPS / Docker 一键注册自建 WireGuard 节点（X25519 + PSK + UDP Relay）</span>
+        <div class="sub-controls">
+          <button class="btn-sm" type="button" onclick="loadVpsWgState(true)">🔄 刷新状态</button>
+          <button class="btn-sm" type="button" onclick="resetVpsWgAll()">🗑️ 重置服务端密钥</button>
+        </div>
+      </div>
+
+      <div class="meta-item" style="margin-bottom:12px;border-color:${udpRelaySupported ? 'rgba(16,185,129,0.45)' : 'rgba(245,158,11,0.5)'};">
+        <div class="meta-label" style="color:${udpRelaySupported ? 'var(--green)' : 'var(--yellow)'};">
+          ${udpRelaySupported
+            ? `✅ 当前运行在支持原生 UDP 的平台 (${escapeHtml(String(platform).toUpperCase())})：可一键注册 VPS WireGuard 节点并生成 wg0.conf`
+            : `⚠️ 当前平台 (${escapeHtml(String(platform).toUpperCase())}) 不支持出站 UDP：无法启用 VPS 一键 WireGuard，请改用 Docker / 独立 VPS 或支持 UDP 的容器平台`}
+        </div>
+        <div id="vpsWgStatusBanner" style="font-size:12px;color:var(--muted);line-height:1.65;">
+          ${udpRelaySupported
+            ? '点击下方「⚡ 一键注册 VPS WireGuard 节点」会自动为你的服务器分配 X25519 密钥对、PresharedKey 与唯一隧道内网 IP（10.66.66.x/32），同时输出客户端 .conf / 四端 JSON（支持 WSS 443 封装穿过 VPS UDP Relay）和服务端 wg0.conf 部署命令。'
+            : '在 Cloudflare Workers / Pages 或 Vercel Serverless 上运行时禁止发起普通 UDP 连接，因此仅保留上方 Cloudflare WARP 注册与 VLESS WSS 多国出站；部署到 Docker / VPS 后该区域自动解锁。'}
+        </div>
+      </div>
+
+      <div class="meta-grid" style="margin-bottom:12px;">
+        <div class="meta-item">
+          <div class="meta-label">设备备注名称 (Peer Name)</div>
+          <input class="region-input" style="margin:0;" id="vpsWgPeerName" type="text" placeholder="例如 iphone-15 或 home-router" value="bjh-device-1">
+        </div>
+        <div class="meta-item">
+          <div class="meta-label">服务器连接地址 (公网 IP 或域名 Endpoint)</div>
+          <input class="region-input" style="margin:0;" id="vpsWgEndpointHost" type="text" placeholder="例如 ${escapeHtml(effectiveHost)}" value="${escapeHtml(effectiveHost)}">
+        </div>
+        <div class="meta-item">
+          <div class="meta-label">WireGuard 监听端口 (UDP Port)</div>
+          <input class="region-input" style="margin:0;" id="vpsWgListenPort" type="number" min="1" max="65535" value="51820">
+        </div>
+        <div class="meta-item">
+          <div class="meta-label">已有 VPS wg0 公钥（可选，留空自动生成服务端密钥对）</div>
+          <input class="region-input" style="margin:0;" id="vpsWgCustomPub" type="text" placeholder="如已有 wg0 可填 wg show wg0 public-key 输出">
+        </div>
+      </div>
+
+      <div class="sub-bar" style="margin-bottom:12px;">
+        <label style="display:flex;align-items:center;gap:8px;font-size:13px;cursor:pointer;margin:0;flex:1;min-width:220px;">
+          <input type="checkbox" id="vpsWgWssTunnel" checked style="width:auto;">
+          <span>🔒 四端 JSON 同时封装走 <code>VLESS WSS 443</code> + VPS <code>UDP Relay</code>（免暴露 UDP 51820 防墙）</span>
+        </label>
+        <button class="btn-sm btn-primary" type="button" onclick="registerVpsWgNode()">⚡ 一键注册 VPS WireGuard 节点</button>
+      </div>
+
+      <div class="warp-result-grid" style="margin-bottom:14px;">
+        <div>
+          <textarea id="vpsWgConf" rows="9" readonly placeholder="点击上方「⚡ 一键注册 VPS WireGuard 节点」后在此生成专属 .conf 配置文件…"></textarea>
+          <div class="sub-bar">
+            <button class="btn-sm" type="button" onclick="copyText('vpsWgConf')">复制 .conf</button>
+            <button class="btn-sm" type="button" onclick="downloadVpsWgConf()">⬇️ 下载 .conf</button>
+            <button class="btn-sm" type="button" onclick="downloadVpsWgZip()">📦 下载 .zip</button>
+            <button class="btn-sm" type="button" onclick="copyVpsWgLink()">复制 wireguard:// 链接</button>
+          </div>
+        </div>
+        <div class="warp-qr-card">
+          <div class="meta-label">VPS WireGuard 扫码导入</div>
+          <img id="vpsWgQr" class="warp-qr" alt="VPS WireGuard 二维码" style="display:none;">
+          <p id="vpsWgQrNote" class="help-note">注册成功后生成二维码，可用官方 WireGuard App 直接扫码导入。</p>
+        </div>
+      </div>
+
+      <details class="meta-item collapsible-sub" style="margin-bottom:14px;">
+        <summary class="sub-summary">
+          <span>📱 VPS WireGuard · 四端 JSON 独立选区 (sing-box / Karing / NekoBox / v2rayNG)</span>
+          <span class="chev-hint"><span class="chev-open">收起 ▴</span><span class="chev-close">展开 ▾</span></span>
+        </summary>
+        <div id="vpsWgClientSelectorBar" class="client-selector-bar">
+          <button class="tab-btn active" type="button" data-client="singbox" onclick="selectVpsWgClientFormat('singbox', this)">sing-box</button>
+          <button class="tab-btn" type="button" data-client="karing" onclick="selectVpsWgClientFormat('karing', this)">Karing</button>
+          <button class="tab-btn" type="button" data-client="nekobox" onclick="selectVpsWgClientFormat('nekobox', this)">NekoBox</button>
+          <button class="tab-btn" type="button" data-client="v2rayng" onclick="selectVpsWgClientFormat('v2rayng', this)">v2rayNG</button>
+        </div>
+        <div class="sub-controls" style="margin-bottom:8px;">
+          <button class="btn-sm" type="button" onclick="downloadActiveVpsWgClientJson()">⬇️ 下载当前 JSON</button>
+          <button class="btn-sm btn-primary" type="button" onclick="copyText('vpsWgClientViewer')">📋 复制当前 JSON</button>
+        </div>
+        <textarea id="vpsWgClientViewer" rows="12" readonly>一键注册 VPS WireGuard 节点后在此生成四款安卓客户端专属配置。</textarea>
+      </details>
+
+      <details class="meta-item collapsible-sub" style="margin-bottom:14px;">
+        <summary class="sub-summary">
+          <span>🛠️ 服务端 /etc/wireguard/wg0.conf 与增量 wg set 生效命令（复制到 VPS 执行）</span>
+          <span class="chev-hint"><span class="chev-open">收起 ▴</span><span class="chev-close">展开 ▾</span></span>
+        </summary>
+        <div class="sub-controls" style="margin-bottom:8px;">
+          <button class="btn-sm" type="button" onclick="copyText('vpsWgAddCmd')">复制增量 wg set 命令</button>
+          <button class="btn-sm btn-primary" type="button" onclick="copyText('vpsWgServerConf')">复制完整 wg0.conf</button>
+        </div>
+        <div class="meta-label">已运行 wg0 时直接追加新设备命令：</div>
+        <input class="region-input" id="vpsWgAddCmd" type="text" readonly placeholder="注册设备后生成 wg set wg0 peer ... 命令">
+        <div class="meta-label">全新 VPS 完整 /etc/wireguard/wg0.conf 模板：</div>
+        <textarea id="vpsWgServerConf" rows="9" readonly placeholder="注册设备后自动汇总所有 Peer 生成完整 wg0.conf"></textarea>
+        <p class="help-note">Docker 部署时请确保宿主机或 WireGuard 容器放行 UDP 端口（如 <code>-p 51820:51820/udp</code>）；若开启了上方的 WSS 443 封装，客户端经由 443 HTTPS 隧道接入本服务，再由本机 <code>nodeUdpConnect</code> 中继到 <code>51820/udp</code>。</p>
+      </details>
+
+      <details class="meta-item collapsible-sub" open>
+        <summary class="sub-summary">
+          <span>📋 已注册的 VPS WireGuard 设备列表 (Peers)</span>
+          <span class="chev-hint"><span class="chev-open">收起 ▴</span><span class="chev-close">展开 ▾</span></span>
+        </summary>
+        <div id="vpsWgPeerList" class="node-list">正在读取设备列表…</div>
       </details>
     </div>
   </div>
@@ -907,13 +1003,19 @@ body.theme-light .refresh-alert{background:#fffbeb;color:#92400e;border-color:#f
         <div class="meta-item"><div class="meta-label">严格锁区防泄露 (STRICT_REGION)</div><div class="meta-value">${antiDetection.strictRegion ? '✅ 已开启（禁止跨区回退）' : '自动故障转移（未通时回退兜底）'}</div></div>
       </div>
       <div style="font-size:13px;line-height:1.85;color:var(--text);">
-        <p><strong>🚀 多平台真连接能力与 Docker 工作流说明：</strong><br>
-        • <strong>Cloudflare Workers / Pages</strong>：支持 <strong>VLESS</strong> 与 <strong>Shadowsocks</strong>（已去掉 Trojan 生成），支持自定义 <code>WS_PATH</code>（如 <code>/vless</code>）、<strong>ECH 开关</strong>、<strong>一键「随机优选」</strong>、10 个内置 <code>PROXYIP</code> 穿透与 12 国落地出站。<br>
-        • <strong>Docker / Docker Compose (+ Caddy) / cloady.io / ClawCloud / Zeabur / Railway / Render / Fly.io / VPS</strong>：原生 <code>node server.mjs</code> 与 <code>nodeConnect</code> 直连，<strong>无需 PROXYIP</strong> 即可真连接所有网站，非 CF 域名自动直连当前实例，并支持 <strong>VPS WireGuard 一键注册</strong>（挂载 <code>/data</code> 卷永久保存）。内置 GitHub Actions 自动构建多架构镜像 <code>ghcr.io/&lt;用户名&gt;/&lt;仓库名&gt;:latest</code>，在 <code>cloady.io</code> 等平台可直接粘贴镜像名一键部署，开放 <code>8787</code> 端口与 <code>/healthz</code> 健康检查。<br>
-        • <strong>Vercel</strong>：托管控制台与 <code>/sub/&lt;UUID&gt;</code> 订阅中心（需配合 Workers 或 Docker/cloady.io 隧道域名）。</p>
-        <p style="margin-top:8px;"><strong>📱 安卓端 JSON 导入与 KV/数据库必选说明：</strong><br>
-        • <strong>Karing / NekoBox / v2rayNG / sing-box</strong> 的 JSON 文件格式互不相同，本面板已严格分区分文件输出，请勿混用。<br>
-        • <strong>KV / D1 数据库说明：</strong>通过环境变量配置时<strong>无需 KV/数据库</strong>；若要在网页端<strong>在线保存落地国家 IP、WARP 避开国家、ECH/随机优选设置，或跨设备同步 WireGuard 历史记录</strong>，请绑定 Cloudflare <code>KV</code> 或 <code>D1 数据库 (DB)</code>（Docker 容器挂载 <code>/data</code> 即可）。</p>
+        <p><strong>🚀 支持产生有效 TCP 节点的适配平台一览：</strong><br>
+        • <strong>Cloudflare Workers / Pages</strong>：✅ 完整支持 <strong>VLESS / Shadowsocks TCP 真连接</strong>（已修复 <code>_routes.json</code>、<code>Sec-WebSocket-Protocol</code>、路由隔离与 10 个优选 IP）。<em>WireGuard 指定落地 IP 在 CF 仅为实验性选项（平台禁止普通 UDP）</em>。<br>
+        • <strong>独立 VPS / Docker / Docker Compose (+ Caddy / Nginx)</strong>：✅ 完整支持 <strong>TCP 节点直连 + 原生 UDP Relay + 一键注册 VPS WireGuard 节点</strong>（未配 <code>PREFERRED_IPS</code> 时自动直连原域名/IP，无需找 PROXYIP）。<br>
+        • <strong>cloady.io / ClawCloud / Zeabur / Koyeb / Render / Railway / Fly.io</strong>：✅ 支持 <strong>TCP 节点直连</strong>（非 CF 访问自动走 <code>direct</code>；支持粘贴 Docker 镜像名 <code>ghcr.io/&lt;用户名&gt;/&lt;仓库名&gt;:latest</code> 一键运行，容器 <code>/data</code> 已开放非 root 写入权限）。<br>
+        • <strong>独角鲸平台等小型服务器</strong>：✅ 支持 <strong>TCP 节点直连</strong>（Node.js 20/22 运行 <code>npm start</code>，自动匹配分配端口与 <code>TLS_MODE</code>）。<br>
+        • <strong>Vercel Serverless</strong>：❌ <strong>不支持产生 TCP/WS 代理节点</strong>（Serverless 无长连接 WS/UDP），仅托管管理面板与 <code>/sub/&lt;UUID&gt;</code> 订阅中心。</p>
+        <p style="margin-top:8px;"><strong>🐳 GitHub Actions 自动构建 Docker 镜像 + cloady.io 一键粘贴名称部署流程：</strong><br>
+        1. Fork 或推送本仓库到你的 GitHub；进入仓库顶部 <strong>Actions</strong> → 左侧选择 <strong>「Build and Publish Docker Image」</strong> → 点击右上角 <strong>Run workflow</strong>（仓库已内置多架构 <code>linux/amd64</code> + <code>linux/arm64</code> 构建，每次推送代码或手动点击都会自动发版到 GHCR，且已修复无 lockfile 时 <code>npm ci</code> 失败的问题）。<br>
+        2. <strong>最关键一步（解决 cloady.io / ClawCloud 拉取镜像失败）：</strong>打开 GitHub 主页右侧 <strong>Packages</strong> → 点进生成的包 → <strong>Package settings → Change visibility → 设为 Public（公开）</strong>！私有镜像会导致 <code>cloady.io</code> 报拉取权限错误/超时。<br>
+        3. 复制镜像名：<code>ghcr.io/你的github用户名/仓库名:latest</code>（务必全部小写），直接粘贴到 <code>cloady.io</code> / <code>ClawCloud</code> / <code>Zeabur</code> / <code>1Panel</code> 的 Docker 镜像输入框，端口填 <code>8787</code>，环境变量填入 <code>UUID</code>、<code>PASSWORD</code>（建议加 <code>PREFERRED_IPS=direct</code>，如需用平台自带 HTTPS 域名可保持 <code>TLS_MODE=auto</code> 或 <code>tls</code>）。</p>
+        <p style="margin-top:8px;"><strong>🕰️ 全局时区、SSL/TLS 匹配与独角鲸平台 4 步部署：</strong><br>
+        • <strong>协议时间戳：</strong>VLESS 与 Shadowsocks AEAD 不依赖时间戳校验，全球任意时区均可直接真连接；在「🇨🇳 大陆优选」或「⚙️ 设置」中切换时区可同步校准时间。<br>
+        • <strong>独角鲸平台部署：</strong>① 选 Node.js 20/22 环境并上传/拉取代码；② 设环境变量 <code>UUID</code>、<code>PASSWORD</code>、<code>PREFERRED_IPS=direct</code>、<code>DATA_DIR=./data</code>、<code>DEPLOY_PLATFORM=docker</code>；③ 构建命令 <code>npm install --omit=dev</code>，启动命令 <code>npm start</code>；④ 有 HTTPS 域名设 <code>TLS_MODE=tls</code>，仅平台 HTTP 端口设 <code>TLS_MODE=auto</code> 或 <code>none</code>，登录后进「真连接诊断」核验。</p>
       </div>
     </div>
 
@@ -931,17 +1033,17 @@ body.theme-light .refresh-alert{background:#fffbeb;color:#92400e;border-color:#f
           <tbody>
             <tr style="border-bottom:1px solid var(--border);">
               <td style="padding:8px 10px;font-weight:600;">传输与抗阻断</td>
-              <td style="padding:8px 10px;">原生 UDP 2408 极易被限速阻断，大陆推荐导出 <strong>sing-box / Karing / NekoBox / v2rayNG JSON</strong> 走 TCP 443 WSS</td>
-              <td style="padding:8px 10px;"><strong>极强</strong>：Cloudflare / 腾讯云 / 阿里云 CDN HTTPS 伪装 + ECH 隐藏 SNI + 随机优选</td>
+              <td style="padding:8px 10px;">原生 UDP 2408 极易被限速阻断；CF/不适配平台指定落地仅为实验性选项；<strong>VPS 上配合 WSS/UDP Relay 真正有效</strong></td>
+              <td style="padding:8px 10px;"><strong>极强</strong>：Cloudflare / 腾讯云 / 阿里云 CDN HTTPS 伪装 + ECH 隐藏 SNI + 随机优选 + 全球任意时区真连接</td>
             </tr>
             <tr style="border-bottom:1px solid var(--border);">
               <td style="padding:8px 10px;font-weight:600;">多国纯净落地 IP</td>
-              <td style="padding:8px 10px;">需选中「🌍 WARP 节点落地国家/地区选择」后导出对应 JSON 直连该国 VLESS WSS 出口</td>
+              <td style="padding:8px 10px;">VPS 部署时有效；CF 下选中「🌍 WARP 节点落地国家/地区选择」导出的 JSON 会切换至 VLESS WSS 出口</td>
               <td style="padding:8px 10px;"><strong>原生支持 12 国</strong>独立住宅 SOCKS5/HTTP/PROXYIP 精确出站</td>
             </tr>
             <tr>
               <td style="padding:8px 10px;font-weight:600;">选型建议</td>
-              <td style="padding:8px 10px;">海外低延迟/省电续航；大陆请配合面板 JSON 客户端导入</td>
+              <td style="padding:8px 10px;">海外低延迟/省电续航；VPS 上可搭配 WSS 隐藏源站并切区</td>
               <td style="padding:8px 10px;"><strong>中国大陆主力穿墙、ChatGPT/TikTok 解锁、固定国家 IP 首选</strong></td>
             </tr>
           </tbody>
@@ -953,11 +1055,21 @@ body.theme-light .refresh-alert{background:#fffbeb;color:#92400e;border-color:#f
   <!-- TAB 6: SETTINGS -->
   <div id="tab-settings" class="tab-content" style="display:none;">
     <div class="card">
-      <div class="card-title">⚙️ 面板设置</div>
+      <div class="card-title">⚙️ 面板设置与时区校准</div>
       <div class="uuid-hint" style="margin:0 0 20px;padding:0;border:0;">
         <div>当前节点 UUID：<code>${escapeHtml(uuid)}</code>。如需更换，请生成后在托管平台更新加密变量 <code>UUID</code> 并重新部署。</div>
         <div class="uuid-tools"><input id="newUuid" type="text" readonly aria-label="新生成的 UUID"><button class="btn-sm" type="button" onclick="generatePanelUuid()">生成 UUID</button><button class="btn-sm" type="button" onclick="copyPanelUuid()">复制 UUID</button></div>
         <div class="help-note">此处生成不会立即轮换服务端 UUID，避免当前节点和订阅突然失效。</div>
+      </div>
+      <div style="max-width:480px;margin-bottom:22px;">
+        <div class="meta-label">全局时区快速设定（跨设备持久化同步）</div>
+        <div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:6px;">
+          <select id="settingsTimezone" class="btn-sm" style="flex:1;min-width:210px;" onchange="syncTimezoneFromSettings(this.value)">
+            ${TIMEZONE_OPTIONS.map((tz) => `<option value="${escapeHtml(tz.value)}" ${activeTimezone === tz.value ? 'selected' : ''}>${escapeHtml(tz.label)}</option>`).join('')}
+          </select>
+          <button class="btn-sm btn-primary" type="button" onclick="saveTimezoneQuick()">💾 保存时区</button>
+        </div>
+        <div class="help-note">切换后即时更新历史时间显示、导出 ZIP 时间戳及地区出口真连接时区上下文。</div>
       </div>
       <div style="max-width:400px;">
         <div class="meta-label">在线修改面板密码</div>
@@ -982,10 +1094,15 @@ const RAW_WS_PATH=${JSON.stringify(wsPath || '/?ed=2560')};
 const TEST_WS_PATH=RAW_WS_PATH.startsWith('/')?RAW_WS_PATH:('/'+RAW_WS_PATH);
 const SUB_PREFIX=${JSON.stringify(subPrefix)};
 const WARP_REGIONS=${JSON.stringify(POPULAR_REGIONS)};
+const REGION_TIMEZONES=${JSON.stringify(REGION_TIMEZONES)};
+const SERVER_CLOCK_OFFSET_MS=${Number(serverEpochMs || Date.now())} - Date.now();
+const DEPLOY_PLATFORM=${JSON.stringify(String(platform || 'cloudflare'))};
+const TCP_SUPPORTED=${Boolean(tcpSupported)};
+const UDP_RELAY_SUPPORTED=${Boolean(udpRelaySupported)};
 const WARP_AVOID_PRESETS=['CN','HK','MO','TW','RU','US','JP','SG','KR','DE','GB'];
 const WARP_HISTORY_STORAGE_KEY='bjh-warp-history-v1';
-const VPS_WG_CAPS_INIT=${JSON.stringify(vpsCaps)};
 
+let activeTimezoneSetting=${JSON.stringify(runtimeSettings.timezone || '')};
 let selectedWarpRegion=${JSON.stringify(runtimeSettings.warpRegion || '')};
 let avoidWarpRegions=${JSON.stringify(runtimeSettings.warpAvoidRegions || [])};
 let lastWarpProfile = null;
@@ -1395,6 +1512,10 @@ function incNonceLE(n){for(let i=0;i<n.length;i++){n[i]=(n[i]+1)&0xff;if(n[i]!==
 async function ssDeriveKey(salt,usage){const ikm=await crypto.subtle.importKey('raw',hexToBytes(SS_KEY_HEX),'HKDF',false,['deriveKey']);return crypto.subtle.deriveKey({name:'HKDF',hash:'SHA-1',salt,info:new TextEncoder().encode('ss-subkey')},ikm,{name:'AES-GCM',length:128},false,[usage]);}
 
 async function runWsProbe({ nodePath, proto, onResult }){
+  if(!TCP_SUPPORTED){
+    onResult(false,'⚠️ 当前平台 (' + DEPLOY_PLATFORM + ') 不支持入站 WebSocket 隧道，请部署到 Workers / Docker / VPS 进行真连接测速');
+    return;
+  }
   const wsUrl=new URL(nodePath.startsWith('/')?nodePath:('/'+nodePath),location.href);
   wsUrl.protocol=location.protocol==='https:'?'wss:':'ws:';
   const startedAt=performance.now();
@@ -1495,13 +1616,91 @@ async function testTunnel(idx){
 }
 function testAllLatency(){document.querySelectorAll('#nodeList .node-card').forEach((el)=>{const idx=el.dataset.idx;if(idx!==undefined)testTunnel(Number(idx));});}
 
+function resolveActiveTimezone(){
+  if(activeTimezoneSetting) return activeTimezoneSetting;
+  const code = (selectedWarpRegion || (currentRegionFilter !== 'ALL' ? currentRegionFilter : '') || '').toUpperCase();
+  return REGION_TIMEZONES[code] || Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC';
+}
+
+function formatDateInActiveTz(isoOrDate){
+  const tz = resolveActiveTimezone();
+  const d = isoOrDate ? new Date(isoOrDate) : new Date();
+  if(Number.isNaN(d.getTime())) return '未知时间';
+  try{
+    return new Intl.DateTimeFormat('zh-CN', {
+      timeZone: tz,
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+      hour: '2-digit',
+      minute: '2-digit',
+      second: '2-digit',
+      hour12: false,
+    }).format(d) + ' (' + tz + ')';
+  }catch{
+    return d.toLocaleString('zh-CN', { hour12: false });
+  }
+}
+
+function updateTimezonePreview(){
+  const tz = resolveActiveTimezone();
+  const prev = document.getElementById('timezonePreview');
+  const skewSec = Math.round(Math.abs(SERVER_CLOCK_OFFSET_MS) / 1000);
+  if(prev){
+    prev.textContent = '生效时区 ' + tz + ' · 当前时间: ' + formatDateInActiveTz(Date.now() + SERVER_CLOCK_OFFSET_MS) + '（端云时差约 ' + skewSec + 's）';
+  }
+}
+
+function syncTimezoneSelectors(val){
+  activeTimezoneSetting = val || '';
+  const a = document.getElementById('cfgTimezone');
+  const b = document.getElementById('settingsTimezone');
+  if(a && a.value !== activeTimezoneSetting) a.value = activeTimezoneSetting;
+  if(b && b.value !== activeTimezoneSetting) b.value = activeTimezoneSetting;
+  updateTimezonePreview();
+  renderWarpHistory();
+}
+
+function onTimezoneChanged(val){ syncTimezoneSelectors(val); }
+function syncTimezoneFromSettings(val){ syncTimezoneSelectors(val); }
+
+function autoMatchRegionTimezone(){
+  const regionCode = (selectedWarpRegion || (currentRegionFilter !== 'ALL' ? currentRegionFilter : '') || '').toUpperCase();
+  const matched = REGION_TIMEZONES[regionCode] || '';
+  syncTimezoneSelectors(matched);
+  showToast(matched ? ('已匹配地区 ' + regionCode + ' 时区：' + matched + '（点击保存生效）') : '已切换为按节点地区/浏览器自动匹配');
+}
+
+async function saveTimezoneQuick(){
+  const tz = document.getElementById('settingsTimezone')?.value ?? activeTimezoneSetting;
+  syncTimezoneSelectors(tz);
+  try{
+    const res = await fetch('${base}/api/settings', {
+      method: 'POST',
+      headers: {'content-type': 'application/json'},
+      body: JSON.stringify({ timezone: tz }),
+    });
+    const d = await res.json();
+    if(d.ok){
+      showToast('已保存全局时区：' + (tz || '自动匹配') + '（存储于 ' + d.backend + '）');
+    }else{
+      showToast(d.error || '保存时区失败');
+    }
+  }catch(e){
+    showToast('保存时区异常: ' + e.message);
+  }
+}
+
 async function runTrueConnDiag(){
   const gEl = document.getElementById('diagGstatic');
   const cEl = document.getElementById('diagCfCdn');
+  const clkEl = document.getElementById('diagClockStatus');
+  const tlsEl = document.getElementById('diagTlsStatus');
+  const rtEl = document.getElementById('diagRouteStatus');
   if(gEl){ gEl.style.color='var(--muted)'; gEl.textContent='实测中…'; }
   if(cEl){ cEl.style.color='var(--muted)'; cEl.textContent='实测中…'; }
   try{
-    const res = await fetch('${base}/api/diag');
+    const res = await fetch('${base}/api/diag?region=' + encodeURIComponent(selectedWarpRegion || ''));
     const d = await res.json();
     const g = d.directGstatic || {};
     const c = d.cfCdnCheck || {};
@@ -1514,6 +1713,27 @@ async function runTrueConnDiag(){
       cEl.textContent = c.ok
         ? ('✅ 已穿透 CF CDN (HTTP ' + c.statusCode + ' via ' + c.via + ' ' + (c.viaTarget || '') + ', ' + c.latencyMs + 'ms)')
         : ('⚠️ 未穿透 CF CDN（需配置 PROXYIP 或开启 NAT64）: ' + (c.error || ''));
+    }
+    if(clkEl){
+      const skewMs = d.serverEpochMs ? Math.abs(Date.now() - Number(d.serverEpochMs)) : 0;
+      const tzLabel = d.effectiveTimezone || resolveActiveTimezone();
+      clkEl.style.color = skewMs > 60000 ? 'var(--yellow)' : 'var(--green)';
+      clkEl.textContent = (skewMs > 60000 ? '⚠️ 时差偏大 (' + Math.round(skewMs / 1000) + 's，建议校时) · ' : '✅ 时差正常 (' + Math.round(skewMs / 1000) + 's) · ') +
+        'VLESS/SS 全球时区通用 · 当前时区: ' + tzLabel;
+    }
+    if(tlsEl && d.tlsDiagnostics){
+      const td = d.tlsDiagnostics;
+      tlsEl.style.color = td.mismatchWarning ? 'var(--yellow)' : 'var(--green)';
+      tlsEl.textContent = td.mismatchWarning
+        ? ('⚠️ ' + td.mismatchWarning)
+        : ('✅ ' + (td.directTls === false ? ('明文 HTTP/WS 端口 ' + td.directPort) : ('TLS 1.3 端口 ' + td.directPort)) + ' · 模式: ' + td.tlsMode + ' · 探测协议: ' + String(td.detectedProto || 'https').toUpperCase());
+    }
+    if(rtEl && d.routeDiagnostics){
+      const rd = d.routeDiagnostics;
+      rtEl.style.color = rd.ok ? 'var(--green)' : 'var(--yellow)';
+      rtEl.textContent = rd.ok
+        ? ('✅ 路由精准匹配无冲突 (管理: ' + rd.adminBase + ' · WS: ' + rd.wsPrefix + ')')
+        : ('⚠️ ' + (rd.warnings || []).join('；'));
     }
   }catch(e){
     if(gEl){ gEl.style.color='var(--red)'; gEl.textContent='诊断异常: ' + e.message; }
@@ -1547,6 +1767,8 @@ async function saveChinaSettings(){
   const enableEch = Boolean(document.getElementById('cfgEnableEch')?.checked);
   const randomPreferred = Boolean(document.getElementById('cfgRandomPreferred')?.checked);
   const disableEarlyData = Boolean(document.getElementById('cfgDisableEarlyData')?.checked);
+  const timezone = (document.getElementById('cfgTimezone')?.value || '').trim();
+  const tlsMode = (document.getElementById('cfgTlsMode')?.value || 'auto').trim();
   const payload = {
     domain: (document.getElementById('cfgDomain')?.value || '').trim(),
     wsPath: (document.getElementById('cfgWsPath')?.value || '').trim(),
@@ -1563,6 +1785,8 @@ async function saveChinaSettings(){
     tencentPreferredIPs: (document.getElementById('cfgTencentPreferredIPs')?.value || '').trim(),
     aliyunDomain: (document.getElementById('cfgAliyunDomain')?.value || '').trim(),
     aliyunPreferredIPs: (document.getElementById('cfgAliyunPreferredIPs')?.value || '').trim(),
+    timezone,
+    tlsMode,
   };
   try{
     const res = await fetch('${base}/api/settings', {
@@ -1572,6 +1796,7 @@ async function saveChinaSettings(){
     });
     const d = await res.json();
     if(d.ok){
+      syncTimezoneSelectors(timezone);
       const subCdn = document.getElementById('subCdnSelect');
       if(subCdn) subCdn.value = cdnMode === 'cloudflare' ? '' : cdnMode;
       const qe = document.getElementById('quickEchToggle');
@@ -1774,11 +1999,46 @@ function zipCrc32(bytes){
   return (crc^0xffffffff)>>>0;
 }
 
-function buildClientZipArchive(entries){
+function getDosDatePartsInTz(date, tz){
+  try{
+    const parts = new Intl.DateTimeFormat('en-US', {
+      timeZone: tz || 'UTC',
+      year: 'numeric',
+      month: 'numeric',
+      day: 'numeric',
+      hour: 'numeric',
+      minute: 'numeric',
+      second: 'numeric',
+      hour12: false,
+    }).formatToParts(date);
+    const map = {};
+    for(const p of parts){ if(p.type !== 'literal') map[p.type] = Number(p.value); }
+    return {
+      year: map.year || date.getFullYear(),
+      month: map.month || (date.getMonth() + 1),
+      day: map.day || date.getDate(),
+      hours: (map.hour || 0) % 24,
+      minutes: map.minute || 0,
+      seconds: map.second || 0,
+    };
+  }catch{
+    return {
+      year: date.getFullYear(),
+      month: date.getMonth() + 1,
+      day: date.getDate(),
+      hours: date.getHours(),
+      minutes: date.getMinutes(),
+      seconds: date.getSeconds(),
+    };
+  }
+}
+
+function buildClientZipArchive(entries, options){
   const enc=new TextEncoder();
   const now=new Date();
-  const dosTime=((now.getHours()&0x1f)<<11)|((now.getMinutes()&0x3f)<<5)|((now.getSeconds()>>1)&0x1f);
-  const dosDate=(((Math.max(1980,now.getFullYear())-1980)&0x7f)<<9)|(((now.getMonth()+1)&0x0f)<<5)|(now.getDate()&0x1f);
+  const dp=getDosDatePartsInTz(now, (options && options.timezone) || resolveActiveTimezone());
+  const dosTime=((dp.hours&0x1f)<<11)|((dp.minutes&0x3f)<<5)|((dp.seconds>>1)&0x1f);
+  const dosDate=(((Math.max(1980,dp.year)-1980)&0x7f)<<9)|((dp.month&0x0f)<<5)|(dp.day&0x1f);
   const localParts=[];
   const centralParts=[];
   let offset=0;
@@ -2066,15 +2326,13 @@ function mergeClientHistoryArrays(primaryList, secondaryList){
 }
 
 function buildWarpHistoryPayload(data){
-  const isVps = data.kind === 'vps-wg';
-  const avoidList = isVps ? [] : parseAvoidCodeList(data.avoidRegions || avoidWarpRegions);
+  const avoidList = parseAvoidCodeList(data.avoidRegions || avoidWarpRegions);
   const now = new Date().toISOString();
   const v4Short = String(data.v4 || '').split('/')[0].replace(/[^0-9a-z]/gi, '').slice(-6) || 'node';
-  const regionSuffix = !isVps && data.region ? ('-' + data.region) : '';
+  const regionSuffix = data.region ? ('-' + data.region) : '';
   return {
-    id: data.historyId || ((isVps ? 'vps-' : 'warp-') + Date.now().toString(36) + '-' + v4Short + '-' + Math.random().toString(36).slice(2, 6)),
-    kind: isVps ? 'vps-wg' : 'warp',
-    label: data.name || (isVps ? '北极狐-VPS-WG' : ('北极狐-WARP' + (regionSuffix || '-Cloudflare'))),
+    id: data.historyId || ('warp-' + Date.now().toString(36) + '-' + v4Short + '-' + Math.random().toString(36).slice(2, 6)),
+    label: data.name || ('北极狐-WARP' + (regionSuffix || '-Cloudflare')),
     createdAt: now,
     updatedAt: now,
     profile: {
@@ -2082,13 +2340,12 @@ function buildWarpHistoryPayload(data){
       v4: data.v4,
       v6: data.v6,
       peerPublicKey: data.peerPublicKey,
-      ...(data.presharedKey ? { presharedKey: data.presharedKey } : {}),
-      reserved: data.reserved || [],
+      reserved: data.reserved,
       endpoint: data.endpoint,
     },
     options: {
-      region: isVps ? '' : (data.region || ''),
-      strictRegion: isVps ? false : Boolean(document.getElementById('warpStrictRegion')?.checked),
+      region: data.region || '',
+      strictRegion: Boolean(document.getElementById('warpStrictRegion')?.checked),
       wssTunnel: Boolean(data.wssTunnel),
       avoidRegions: avoidList,
       endpoint: data.endpoint || '',
@@ -2099,8 +2356,8 @@ function buildWarpHistoryPayload(data){
     nekobox: data.nekobox || '',
     v2rayng: data.v2rayng || '',
     wireguardLink: data.wireguardLink || data.link || '',
-    confFileName: data.confFileName || (isVps ? 'bjh-vps.conf' : 'bjh-warp.conf'),
-    zipFileName: data.zipFileName || (isVps ? 'bjh-vps.zip' : 'bjh-warp.zip'),
+    confFileName: data.confFileName || 'bjh-warp.conf',
+    zipFileName: data.zipFileName || 'bjh-warp.zip',
     singboxFileName: data.singboxFileName || 'beijihu-warp-singbox.json',
     karingFileName: data.karingFileName || 'beijihu-warp-karing.json',
     nekoboxFileName: data.nekoboxFileName || 'beijihu-warp-nekobox.json',
@@ -2112,23 +2369,22 @@ function renderWarpHistory(){
   const container = document.getElementById('warpHistoryList');
   if(!container) return;
   if(!warpHistoryItems.length){
-    container.innerHTML = '<div style="color:var(--muted);padding:14px;text-align:center;">暂无 WireGuard / sing-box 历史记录；点击上方「⚡ 一键注册 VPS WireGuard 节点」或「⚡ 注册 / 生成 WARP 节点」后会自动保存。</div>';
+    container.innerHTML = '<div style="color:var(--muted);padding:14px;text-align:center;">暂无 WireGuard / sing-box 历史记录；点击上方「⚡ 注册 / 生成 WARP 节点」后会自动保存。</div>';
     return;
   }
   container.innerHTML = warpHistoryItems.map((item, idx) => {
-    const isVps = item.kind === 'vps-wg';
     const opts = item.options || {};
-    const timeStr = item.createdAt ? new Date(item.createdAt).toLocaleString('zh-CN', { hour12: false }) : '未知时间';
-    const regionTag = isVps ? 'VPS 直建 WG' : (opts.region ? opts.region : 'WARP 智能');
-    const avoidTag = !isVps && Array.isArray(opts.avoidRegions) && opts.avoidRegions.length ? (' · 避开 ' + opts.avoidRegions.join(',')) : '';
+    const timeStr = item.createdAt ? formatDateInActiveTz(item.createdAt) : '未知时间';
+    const regionTag = opts.region ? opts.region : 'WARP 智能';
+    const avoidTag = Array.isArray(opts.avoidRegions) && opts.avoidRegions.length ? (' · 避开 ' + opts.avoidRegions.join(',')) : '';
     const v4Addr = (item.profile && item.profile.v4) ? item.profile.v4 : '';
     return \`
       <div class="node-card">
         <div class="node-info">
           <div class="node-name">
-            <span class="tag-badge tag-proto">\${isVps ? 'VPS WG + 4端JSON' : 'WARP + 4端JSON'}</span>
+            <span class="tag-badge tag-proto">WG + 4端JSON</span>
             <span class="tag-badge tag-best">\${escapeMarkup(regionTag)}\${escapeMarkup(avoidTag)}</span>
-            <span>\${escapeMarkup(item.label || (isVps ? '北极狐-VPS-WG' : '北极狐-WARP'))}</span>
+            <span>\${escapeMarkup(item.label || '北极狐-WARP')}</span>
           </div>
           <div class="node-detail">时间: \${escapeMarkup(timeStr)} · Endpoint: \${escapeMarkup(opts.endpoint || item.profile?.endpoint || '')} · IPv4: \${escapeMarkup(v4Addr)} · \${opts.wssTunnel !== false ? 'TCP 443 WSS' : '原生 UDP'}</div>
         </div>
@@ -2206,18 +2462,16 @@ async function persistWarpHistoryRecord(entry, silent = false){
 
 async function saveCurrentWarpToHistory(){
   if(!lastWarpProfile || !warpLinkCache){
-    showToast('请先注册/生成或载入一份 WireGuard / WARP 配置');
+    showToast('请先注册/生成或载入一份 WARP 配置');
     return;
   }
   const conf = document.getElementById('warpConf')?.value || '';
-  const isVps = lastWarpProfile.kind === 'vps-wg';
   const entry = buildWarpHistoryPayload({
     ...lastWarpProfile,
-    kind: isVps ? 'vps-wg' : 'warp',
-    name: isVps ? (lastWarpProfile.name || '北极狐-VPS-WG') : (selectedWarpRegion ? ('北极狐-WARP-' + selectedWarpRegion) : '北极狐-WARP-Cloudflare'),
-    region: isVps ? '' : selectedWarpRegion,
-    avoidRegions: isVps ? [] : avoidWarpRegions,
-    wssTunnel: isVps ? Boolean(document.getElementById('vpsWgWssTunnel')?.checked) : (document.getElementById('cfgWgWssTunnel')?.checked !== false),
+    name: selectedWarpRegion ? ('北极狐-WARP-' + selectedWarpRegion) : '北极狐-WARP-Cloudflare',
+    region: selectedWarpRegion,
+    avoidRegions: avoidWarpRegions,
+    wssTunnel: document.getElementById('cfgWgWssTunnel')?.checked !== false,
     wireguardConf: conf,
     singbox: lastWarpBundle?.singbox || '',
     karing: lastWarpBundle?.karing || '',
@@ -2235,41 +2489,7 @@ async function saveCurrentWarpToHistory(){
 async function loadWarpHistoryItem(idx){
   const item = warpHistoryItems[idx];
   if(!item || !item.profile) return;
-  const isVps = item.kind === 'vps-wg';
   const opts = item.options || {};
-  lastWarpProfile = {
-    ...item.profile,
-    kind: isVps ? 'vps-wg' : 'warp',
-    name: item.label || '',
-  };
-  lastWarpBundle = {
-    singbox: item.singbox || '',
-    karing: item.karing || '',
-    nekobox: item.nekobox || '',
-    v2rayng: item.v2rayng || '',
-  };
-  lastWarpFiles = {
-    conf: item.confFileName || (isVps ? 'bjh-vps.conf' : 'bjh-warp.conf'),
-    zip: item.zipFileName || (isVps ? 'bjh-vps.zip' : 'bjh-warp.zip'),
-    singbox: item.singboxFileName || 'beijihu-warp-singbox.json',
-    karing: item.karingFileName || 'beijihu-warp-karing.json',
-    nekobox: item.nekoboxFileName || 'beijihu-warp-nekobox.json',
-    v2rayng: item.v2rayngFileName || 'beijihu-warp-v2rayng.json',
-  };
-  warpLinkCache = item.wireguardLink || '';
-  const confArea = document.getElementById('warpConf');
-  if(confArea) confArea.value = item.wireguardConf || '';
-  renderActiveWarpClientViewer();
-
-  if(isVps){
-    const epIn = document.getElementById('vpsWgEndpoint');
-    if(epIn && (opts.endpoint || item.profile.endpoint)) epIn.value = opts.endpoint || item.profile.endpoint;
-    const pkIn = document.getElementById('vpsWgPublicKey');
-    if(pkIn && item.profile.peerPublicKey) pkIn.value = item.profile.peerPublicKey;
-    showToast('已载入 VPS WireGuard 历史节点：' + (item.label || item.id));
-    return;
-  }
-
   selectedWarpRegion = opts.region || '';
   avoidWarpRegions = parseAvoidCodeList(opts.avoidRegions || []);
   const avoidInput = document.getElementById('warpAvoidRegionsInput');
@@ -2281,6 +2501,25 @@ async function loadWarpHistoryItem(idx){
   const epSel = document.getElementById('warpEndpointSelect');
   if(epSel && (opts.endpoint || item.profile.endpoint)) epSel.value = opts.endpoint || item.profile.endpoint;
 
+  lastWarpProfile = { ...item.profile };
+  lastWarpBundle = {
+    singbox: item.singbox || '',
+    karing: item.karing || '',
+    nekobox: item.nekobox || '',
+    v2rayng: item.v2rayng || '',
+  };
+  lastWarpFiles = {
+    conf: item.confFileName || 'bjh-warp.conf',
+    zip: item.zipFileName || 'bjh-warp.zip',
+    singbox: item.singboxFileName || 'beijihu-warp-singbox.json',
+    karing: item.karingFileName || 'beijihu-warp-karing.json',
+    nekobox: item.nekoboxFileName || 'beijihu-warp-nekobox.json',
+    v2rayng: item.v2rayngFileName || 'beijihu-warp-v2rayng.json',
+  };
+  warpLinkCache = item.wireguardLink || '';
+  const confArea = document.getElementById('warpConf');
+  if(confArea) confArea.value = item.wireguardConf || '';
+  renderActiveWarpClientViewer();
   renderWarpAvoidPills();
   renderWarpRegionQuickPills();
   try{
@@ -2360,15 +2599,12 @@ async function clearWarpHistoryAll(){
 
 function applyWarpBundle(data){
   lastWarpProfile = {
-    kind: data.kind || 'warp',
-    name: data.name || '',
     endpoint: data.endpoint,
     v4: data.v4,
     v6: data.v6,
     peerPublicKey: data.peerPublicKey,
     privateKey: data.privateKey,
-    ...(data.presharedKey ? { presharedKey: data.presharedKey } : {}),
-    reserved: data.reserved || [],
+    reserved: data.reserved,
   };
   lastWarpBundle = {
     singbox: data.singbox || '',
@@ -2377,8 +2613,8 @@ function applyWarpBundle(data){
     v2rayng: data.v2rayng || '',
   };
   lastWarpFiles = {
-    conf: data.confFileName || (data.kind === 'vps-wg' ? 'bjh-vps.conf' : 'bjh-warp.conf'),
-    zip: data.zipFileName || (data.kind === 'vps-wg' ? 'bjh-vps.zip' : 'bjh-warp.zip'),
+    conf: data.confFileName || 'bjh-warp.conf',
+    zip: data.zipFileName || 'bjh-warp.zip',
     singbox: data.singboxFileName || 'beijihu-warp-singbox.json',
     karing: data.karingFileName || 'beijihu-warp-karing.json',
     nekobox: data.nekoboxFileName || 'beijihu-warp-nekobox.json',
@@ -2394,9 +2630,7 @@ function applyWarpBundle(data){
   if(data.qrSvg && qr){
     qr.src = 'data:image/svg+xml;charset=utf-8,' + encodeURIComponent(data.qrSvg);
     qr.style.display = 'block';
-    if(note) note.innerText = data.kind === 'vps-wg'
-      ? '二维码编码 VPS WireGuard 标准 .conf；如需 TCP 443 WSS 抗封锁隧道，请下载下方安卓 JSON。'
-      : '二维码编码标准 .conf，不含 WARP reserved 字节；如需抗封锁与多国落地切换请使用下方安卓 JSON 选区。';
+    if(note) note.innerText = '二维码编码标准 .conf，不含 WARP reserved 字节；如需抗封锁与多国落地切换请使用下方安卓 JSON 选区。';
   }else if(qr){
     qr.removeAttribute('src');
     qr.style.display = 'none';
@@ -2405,141 +2639,12 @@ function applyWarpBundle(data){
   updateWarpStatusBanner();
 }
 
-function applyVpsWgCapabilities(caps){
-  if(!caps || typeof caps !== 'object') return;
-  const banner = document.getElementById('vpsWgStatusBanner');
-  if(banner){
-    banner.style.color = caps.supported ? 'var(--green)' : 'var(--yellow)';
-    banner.textContent = caps.statusText || '';
-  }
-  const cfg = caps.config || {};
-  const ep = document.getElementById('vpsWgEndpoint');
-  if(ep && !ep.value && (cfg.endpoint || caps.suggestedEndpoint)) ep.value = cfg.endpoint || caps.suggestedEndpoint;
-  const pk = document.getElementById('vpsWgPublicKey');
-  if(pk && (cfg.publicKey || caps.effectivePublicKey)) pk.value = cfg.publicKey || caps.effectivePublicKey;
-  const portEl = document.getElementById('vpsWgPort');
-  if(portEl && cfg.port) portEl.value = String(cfg.port);
-  const subEl = document.getElementById('vpsWgSubnet');
-  if(subEl && cfg.subnetPrefix) subEl.value = cfg.subnetPrefix;
-}
-
-async function saveVpsWgConfig(){
-  const msg = document.getElementById('vpsWgOpMsg');
-  const payload = {
-    action: 'save-config',
-    endpoint: (document.getElementById('vpsWgEndpoint')?.value || '').trim(),
-    publicKey: (document.getElementById('vpsWgPublicKey')?.value || '').trim(),
-    port: Number(document.getElementById('vpsWgPort')?.value || 51820),
-    subnetPrefix: (document.getElementById('vpsWgSubnet')?.value || '10.66.66').trim(),
-  };
-  try{
-    const res = await fetch('${base}/api/vps-wg', {
-      method: 'POST',
-      headers: {'content-type': 'application/json'},
-      body: JSON.stringify(payload),
-    });
-    const d = await res.json();
-    if(d.ok){
-      applyVpsWgCapabilities(d.capabilities);
-      if(msg){ msg.style.color='var(--green)'; msg.textContent='✅ VPS WireGuard 参数已保存（存储于 ' + d.backend + '）'; }
-      showToast('VPS WireGuard 参数已保存');
-    }else if(msg){
-      msg.style.color='var(--red)'; msg.textContent = '❌ ' + (d.error || '保存失败');
-    }
-  }catch(e){
-    if(msg){ msg.style.color='var(--red)'; msg.textContent='❌ 请求失败: ' + e.message; }
-  }
-}
-
-async function initVpsWgServer(){
-  const msg = document.getElementById('vpsWgOpMsg');
-  const box = document.getElementById('vpsWgServerBox');
-  const out = document.getElementById('vpsWgServerOutput');
-  if(msg){ msg.style.color='var(--muted)'; msg.textContent='正在生成服务端 X25519 密钥对与 wg0.conf…'; }
-  try{
-    const res = await fetch('${base}/api/vps-wg', {
-      method: 'POST',
-      headers: {'content-type': 'application/json'},
-      body: JSON.stringify({
-        action: 'init-server',
-        endpoint: (document.getElementById('vpsWgEndpoint')?.value || '').trim(),
-        port: Number(document.getElementById('vpsWgPort')?.value || 51820),
-        subnetPrefix: (document.getElementById('vpsWgSubnet')?.value || '10.66.66').trim(),
-      }),
-    });
-    const d = await res.json();
-    if(d.ok){
-      applyVpsWgCapabilities(d.capabilities);
-      if(out) out.value = d.oneLineInstallCmd || d.serverConf || '';
-      if(box) box.style.display = 'block';
-      if(msg){ msg.style.color='var(--green)'; msg.textContent='✅ 服务端密钥已初始化（存储于 ' + d.backend + '），已同步填入上方公钥；点击「一键注册 VPS WireGuard 节点」即可下发客户端！'; }
-      showToast('已生成服务端 X25519 公私钥与 wg0.conf');
-    }else if(msg){
-      msg.style.color='var(--red)'; msg.textContent='❌ ' + (d.error || '初始化失败');
-    }
-  }catch(e){
-    if(msg){ msg.style.color='var(--red)'; msg.textContent='❌ 初始化异常: ' + e.message; }
-  }
-}
-
-async function registerVpsWg(){
-  const msg = document.getElementById('vpsWgOpMsg');
-  const box = document.getElementById('vpsWgServerBox');
-  const out = document.getElementById('vpsWgServerOutput');
-  const confArea = document.getElementById('warpConf');
-  const clientTa = document.getElementById('warpClientViewer');
-  if(confArea) confArea.value = '正在注册 VPS WireGuard 客户端节点与多端 JSON…';
-  if(clientTa) clientTa.value = '正在生成四款安卓客户端专属配置…';
-  if(msg){ msg.style.color='var(--muted)'; msg.textContent='正在分配子网 IP 并签发客户端密钥对…'; }
-  try{
-    const res = await fetch('${base}/api/vps-wg', {
-      method: 'POST',
-      headers: {'content-type': 'application/json'},
-      body: JSON.stringify({
-        action: 'register',
-        endpoint: (document.getElementById('vpsWgEndpoint')?.value || '').trim(),
-        publicKey: (document.getElementById('vpsWgPublicKey')?.value || '').trim(),
-        port: Number(document.getElementById('vpsWgPort')?.value || 51820),
-        subnetPrefix: (document.getElementById('vpsWgSubnet')?.value || '10.66.66').trim(),
-        peerName: (document.getElementById('vpsWgPeerName')?.value || '').trim(),
-        wssTunnel: Boolean(document.getElementById('vpsWgWssTunnel')?.checked),
-        usePsk: Boolean(document.getElementById('vpsWgUsePsk')?.checked),
-      }),
-    });
-    const d = await res.json();
-    if(d.ok){
-      applyWarpBundle(d);
-      if(out){
-        out.value = d.autoInitedServerConf
-          ? (d.autoInitedServerConf + '\\n' + (d.serverPeerSnippet || ''))
-          : (d.serverPeerSnippet || '');
-      }
-      if(box && (d.serverPeerSnippet || d.autoInitedServerConf)) box.style.display = 'block';
-      const entry = buildWarpHistoryPayload(d);
-      await persistWarpHistoryRecord(entry, true);
-      if(msg){
-        msg.style.color='var(--green)';
-        msg.textContent = d.kernelApplied
-          ? ('✅ 已注册并实时写入宿主机内核 (' + d.v4 + ')，已保存到历史记录！')
-          : ('✅ 已生成 VPS 客户端 ' + d.v4 + ' 与 4 端 JSON 并保存到历史记录！' + (d.autoInitedServerConf ? '（已自动初始化服务端 wg0.conf）' : '（如宿主机未自动运行 wg0，请复制下方 [Peer] 到 /etc/wireguard/wg0.conf）'));
-      }
-      showToast('已注册 VPS WireGuard 节点：' + d.v4);
-    }else{
-      if(confArea) confArea.value = '注册失败: ' + (d.error || '未知错误');
-      if(msg){ msg.style.color='var(--red)'; msg.textContent='❌ ' + (d.error || '注册失败'); }
-    }
-  }catch(e){
-    if(confArea) confArea.value = '请求出错: ' + e.message;
-    if(msg){ msg.style.color='var(--red)'; msg.textContent='❌ 请求异常: ' + e.message; }
-  }
-}
-
 async function rebuildWarpProfile(){
   const wssTunnel = document.getElementById('cfgWgWssTunnel')?.checked !== false;
   const strictRegion = Boolean(document.getElementById('warpStrictRegion')?.checked);
   const endpoint = document.getElementById('warpEndpointSelect')?.value || '';
   const avoidList = parseAvoidCodeList(document.getElementById('warpAvoidRegionsInput')?.value || avoidWarpRegions);
-  if(!lastWarpProfile || lastWarpProfile.kind === 'vps-wg'){
+  if(!lastWarpProfile){
     try{
       await fetch('${base}/api/settings', {
         method: 'POST',
@@ -2647,7 +2752,7 @@ function downloadWarpZip(){
   }
   const confName = lastWarpFiles.conf || 'bjh-warp.conf';
   const zipName = lastWarpFiles.zip || 'bjh-warp.zip';
-  const zipBytes = buildClientZipArchive([{ name: confName, data: text }]);
+  const zipBytes = buildClientZipArchive([{ name: confName, data: text }], { timezone: resolveActiveTimezone() });
   downloadBlob(new Blob([zipBytes], { type: 'application/zip' }), zipName);
   showToast('已开始下载 ' + zipName + '（内含 ' + confName + '）');
 }
@@ -2660,7 +2765,7 @@ function copyWarpLink(){
   }
 }
 
-applyVpsWgCapabilities(VPS_WG_CAPS_INIT);
+updateTimezonePreview();
 renderWarpAvoidPills();
 renderWarpRegionQuickPills();
 renderActiveWarpClientViewer();
@@ -2691,6 +2796,207 @@ async function updatePassword(){
   }
 }
 
+let activeVpsWgClientFormat = 'singbox';
+let lastVpsWgBundle = null;
+let vpsWgPeersList = [];
+
+function renderActiveVpsWgClientViewer(){
+  const ta = document.getElementById('vpsWgClientViewer');
+  if(!ta) return;
+  const text = lastVpsWgBundle ? (lastVpsWgBundle[activeVpsWgClientFormat] || '') : '';
+  ta.value = text || '一键注册 VPS WireGuard 节点后在此生成四款安卓客户端专属配置。';
+}
+
+function selectVpsWgClientFormat(fmt, button){
+  activeVpsWgClientFormat = fmt;
+  document.querySelectorAll('#vpsWgClientSelectorBar .tab-btn').forEach(b => b.classList.remove('active'));
+  if(button) button.classList.add('active');
+  renderActiveVpsWgClientViewer();
+}
+
+function downloadActiveVpsWgClientJson(){
+  const text = document.getElementById('vpsWgClientViewer')?.value || '';
+  if(!text || !text.trim().startsWith('{')){
+    showToast('请先注册一个 VPS WireGuard 节点');
+    return;
+  }
+  const fname = (lastVpsWgBundle && lastVpsWgBundle[activeVpsWgClientFormat + 'FileName']) || ('beijihu-vpswg-' + activeVpsWgClientFormat + '.json');
+  downloadBlob(new Blob([text], { type: 'application/json;charset=utf-8' }), fname);
+  showToast('已开始下载 ' + fname);
+}
+
+function renderVpsWgPeers(){
+  const box = document.getElementById('vpsWgPeerList');
+  if(!box) return;
+  if(!vpsWgPeersList.length){
+    box.innerHTML = '<div style="color:var(--muted);padding:12px;text-align:center;">暂无已注册 VPS WireGuard 设备；在支持的 VPS / Docker 平台点击上方「⚡ 一键注册 VPS WireGuard 节点」即可分配。</div>';
+    return;
+  }
+  box.innerHTML = vpsWgPeersList.map((p) => \`
+    <div class="node-card">
+      <div class="node-info">
+        <div class="node-name">
+          <span class="tag-badge tag-best">VPS WG</span>
+          <span>\${escapeMarkup(p.name || p.id)}</span>
+        </div>
+        <div class="node-detail">内网 IP: \${escapeMarkup(p.v4 || '')} · IPv6: \${escapeMarkup(p.v6 || '')} · 公钥: \${escapeMarkup((p.publicKey || '').slice(0, 16))}… · 时间: \${escapeMarkup(p.createdAt ? formatDateInActiveTz(p.createdAt) : '')}</div>
+      </div>
+      <div class="node-actions">
+        <button class="btn-sm" type="button" onclick="deleteVpsWgPeer('\${escapeMarkup(p.id)}')">🗑️ 删除设备</button>
+      </div>
+    </div>
+  \`).join('');
+}
+
+async function loadVpsWgState(showFeedback){
+  try{
+    const res = await fetch('${base}/api/vps-wg?setup=1');
+    const d = await res.json();
+    if(d && d.ok){
+      vpsWgPeersList = Array.isArray(d.peers) ? d.peers : [];
+      renderVpsWgPeers();
+      const epInput = document.getElementById('vpsWgEndpointHost');
+      if(epInput && d.endpointHost && !epInput.value) epInput.value = d.endpointHost;
+      const portInput = document.getElementById('vpsWgListenPort');
+      if(portInput && d.listenPort) portInput.value = String(d.listenPort);
+      if(d.serverSetup && d.serverSetup.wg0Conf){
+        const sc = document.getElementById('vpsWgServerConf');
+        if(sc && !sc.value) sc.value = d.serverSetup.wg0Conf;
+      }
+      if(showFeedback) showToast('已刷新 VPS WireGuard 状态（共 ' + vpsWgPeersList.length + ' 台设备）');
+    }
+  }catch(e){
+    if(showFeedback) showToast('刷新 VPS WireGuard 状态失败: ' + e.message);
+  }
+}
+
+async function registerVpsWgNode(){
+  const confArea = document.getElementById('vpsWgConf');
+  const qr = document.getElementById('vpsWgQr');
+  const note = document.getElementById('vpsWgQrNote');
+  if(!UDP_RELAY_SUPPORTED){
+    showToast('当前平台不支持出站 UDP，请在 Docker / VPS 平台运行一键注册');
+    return;
+  }
+  const peerName = (document.getElementById('vpsWgPeerName')?.value || '').trim();
+  const endpointHost = (document.getElementById('vpsWgEndpointHost')?.value || '').trim();
+  const listenPort = Number(document.getElementById('vpsWgListenPort')?.value || 51820) || 51820;
+  const serverPublicKey = (document.getElementById('vpsWgCustomPub')?.value || '').trim();
+  const wssTunnel = Boolean(document.getElementById('vpsWgWssTunnel')?.checked);
+  if(confArea) confArea.value = '正在生成 X25519 密钥对与分配 WireGuard Peer…';
+  try{
+    const res = await fetch('${base}/api/vps-wg', {
+      method: 'POST',
+      headers: {'content-type': 'application/json'},
+      body: JSON.stringify({
+        action: 'register',
+        peerName,
+        endpointHost,
+        listenPort,
+        serverPublicKey,
+        wssTunnel,
+        region: selectedWarpRegion || '',
+        strictRegion: Boolean(document.getElementById('warpStrictRegion')?.checked),
+      }),
+    });
+    const d = await res.json();
+    if(!d.ok){
+      if(confArea) confArea.value = '注册失败: ' + (d.error || '未知错误');
+      showToast(d.error || '注册失败');
+      return;
+    }
+    lastVpsWgBundle = d;
+    if(confArea) confArea.value = d.conf || d.wireguardConf || '';
+    if(qr && d.qrSvg){
+      qr.src = 'data:image/svg+xml;charset=utf-8,' + encodeURIComponent(d.qrSvg);
+      qr.style.display = 'block';
+    }
+    if(note) note.textContent = '已生成 ' + (d.v4 || '') + ' 专属配置，可扫码或导出四端 JSON（含 PSK 与 WSS UDP Relay 支持）。';
+    renderActiveVpsWgClientViewer();
+    if(d.serverSetup){
+      const addCmd = document.getElementById('vpsWgAddCmd');
+      const srvConf = document.getElementById('vpsWgServerConf');
+      if(addCmd) addCmd.value = d.serverSetup.wgAddPeerCmd || '';
+      if(srvConf) srvConf.value = d.serverSetup.wg0Conf || '';
+    }
+    vpsWgPeersList = Array.isArray(d.peers) ? d.peers : vpsWgPeersList;
+    renderVpsWgPeers();
+    showToast('已一键注册 VPS WireGuard 节点：' + (d.v4 || ''));
+  }catch(e){
+    if(confArea) confArea.value = '请求异常: ' + e.message;
+    showToast('注册异常: ' + e.message);
+  }
+}
+
+async function deleteVpsWgPeer(id){
+  try{
+    const res = await fetch('${base}/api/vps-wg', {
+      method: 'POST',
+      headers: {'content-type': 'application/json'},
+      body: JSON.stringify({ action: 'delete', id }),
+    });
+    const d = await res.json();
+    if(d.ok){
+      vpsWgPeersList = Array.isArray(d.peers) ? d.peers : [];
+      renderVpsWgPeers();
+      showToast('已删除 WireGuard Peer 设备');
+    }
+  }catch(e){
+    showToast('删除失败: ' + e.message);
+  }
+}
+
+async function resetVpsWgAll(){
+  try{
+    const res = await fetch('${base}/api/vps-wg', {
+      method: 'POST',
+      headers: {'content-type': 'application/json'},
+      body: JSON.stringify({ action: 'reset' }),
+    });
+    const d = await res.json();
+    if(d.ok){
+      lastVpsWgBundle = null;
+      vpsWgPeersList = [];
+      renderVpsWgPeers();
+      renderActiveVpsWgClientViewer();
+      const confArea = document.getElementById('vpsWgConf');
+      if(confArea) confArea.value = '';
+      const addCmd = document.getElementById('vpsWgAddCmd');
+      if(addCmd) addCmd.value = '';
+      const srvConf = document.getElementById('vpsWgServerConf');
+      if(srvConf) srvConf.value = '';
+      showToast('已重置 VPS WireGuard 服务端密钥与设备列表');
+    }
+  }catch(e){
+    showToast('重置失败: ' + e.message);
+  }
+}
+
+function downloadVpsWgConf(){
+  const text = document.getElementById('vpsWgConf')?.value || '';
+  if(!text || !text.includes('[Interface]')){ showToast('请先注册 VPS WireGuard 节点'); return; }
+  const fname = (lastVpsWgBundle && lastVpsWgBundle.confFileName) || 'bjh-vps.conf';
+  downloadBlob(new Blob([text], { type: 'text/plain;charset=utf-8' }), fname);
+  showToast('已开始下载 ' + fname);
+}
+
+function downloadVpsWgZip(){
+  const text = document.getElementById('vpsWgConf')?.value || '';
+  if(!text || !text.includes('[Interface]')){ showToast('请先注册 VPS WireGuard 节点'); return; }
+  const cname = (lastVpsWgBundle && lastVpsWgBundle.confFileName) || 'bjh-vps.conf';
+  const zname = (lastVpsWgBundle && lastVpsWgBundle.zipFileName) || 'bjh-vps.zip';
+  const zipBytes = buildClientZipArchive([{ name: cname, data: text }], { timezone: resolveActiveTimezone() });
+  downloadBlob(new Blob([zipBytes], { type: 'application/zip' }), zname);
+  showToast('已开始下载 ' + zname);
+}
+
+function copyVpsWgLink(){
+  const link = (lastVpsWgBundle && (lastVpsWgBundle.wireguardLink || lastVpsWgBundle.link)) || '';
+  if(!link){ showToast('请先注册 VPS WireGuard 节点'); return; }
+  copyRawText(link, 'VPS WireGuard 分享链接已复制！');
+}
+
+loadVpsWgState(false);
 loadNodes();
 </script>
 </body>

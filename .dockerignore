@@ -3,7 +3,9 @@ node_modules
 .git
 .github
 .dev.vars
+.env
 *.log
+*.zip
 dist
+data
 tests
-beijihu-pages.zip

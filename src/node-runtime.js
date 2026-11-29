@@ -8,15 +8,17 @@ import dgram from 'node:dgram';
 import dns from 'node:dns';
 import crypto from 'node:crypto';
 import fs from 'node:fs/promises';
-import os from 'node:os';
 import path from 'node:path';
-import { execFile } from 'node:child_process';
-import { promisify } from 'node:util';
-
-const execFileAsync = promisify(execFile);
 
 export function nodeConnect({ hostname, port }) {
-  const socket = net.createConnection({ host: hostname, port: Number(port) });
+  const cleanHost = String(hostname || '').replace(/^\[|\]$/g, '').trim();
+  const socket = net.createConnection({
+    host: cleanHost,
+    port: Number(port),
+    noDelay: true,
+    autoSelectFamily: true,
+    autoSelectFamilyAttemptTimeout: 300,
+  });
   let isOpened = false;
   let settleOpened;
   let rejectOpened;
@@ -27,13 +29,13 @@ export function nodeConnect({ hostname, port }) {
   });
 
   socket.once('connect', () => {
-    isOpened = true;
     try {
       socket.setNoDelay(true);
       socket.setKeepAlive(true, 15000);
     } catch {
       // ignore socket option errors on virtual descriptors
     }
+    isOpened = true;
     settleOpened();
   });
 
@@ -223,9 +225,11 @@ export function nodeUdpConnect({ hostname, port }) {
       let targetIp = String(hostname || '').replace(/^\[|\]$/g, '');
       let family = net.isIP(targetIp);
       if (!family) {
-        const res = await dns.promises.lookup(targetIp);
-        targetIp = res.address;
-        family = res.family;
+        const records = await dns.promises.lookup(targetIp, { all: true });
+        const chosen = records.find((r) => r.family === 4) || records[0];
+        if (!chosen) throw new Error(`DNS lookup failed for ${targetIp}`);
+        targetIp = chosen.address;
+        family = chosen.family;
       }
       if (closed) return;
 
@@ -315,16 +319,6 @@ export function createNodeWebSocketBridge(req, rawSocket, head = Buffer.alloc(0)
   let fragChunks = [];
   let fragOpcode = 0;
 
-  try {
-    rawSocket.setNoDelay(true);
-  } catch {
-    // ignore
-  }
-  const earlyErrorHandler = (err) => {
-    if (listeners.error.size > 0) emit('error', err);
-  };
-  rawSocket.on('error', earlyErrorHandler);
-
   const emit = (type, evt) => {
     for (const fn of listeners[type]) {
       try {
@@ -349,7 +343,7 @@ export function createNodeWebSocketBridge(req, rawSocket, head = Buffer.alloc(0)
       if (listeners[type]) listeners[type].delete(fn);
     },
     send(data) {
-      if (readyState !== 1 || rawSocket.destroyed) return;
+      if (readyState !== 1 || rawSocket.destroyed || !rawSocket.writable) return;
       if (typeof data === 'string') {
         rawSocket.write(buildWsFrame(0x1, Buffer.from(data, 'utf8')));
       } else if (data instanceof ArrayBuffer) {
@@ -362,11 +356,13 @@ export function createNodeWebSocketBridge(req, rawSocket, head = Buffer.alloc(0)
       if (readyState === 3) return;
       readyState = 3;
       try {
-        if (!rawSocket.destroyed) {
+        if (!rawSocket.destroyed && rawSocket.writable) {
           const closePayload = Buffer.alloc(2);
           closePayload.writeUInt16BE(code, 0);
           rawSocket.write(buildWsFrame(0x8, closePayload));
           rawSocket.end();
+        } else if (!rawSocket.destroyed) {
+          rawSocket.destroy();
         }
       } catch {
         // ignore
@@ -419,7 +415,7 @@ export function createNodeWebSocketBridge(req, rawSocket, head = Buffer.alloc(0)
         return;
       }
       if (opcode === 0x9) {
-        if (readyState === 1 && !rawSocket.destroyed) {
+        if (readyState === 1 && !rawSocket.destroyed && rawSocket.writable) {
           rawSocket.write(buildWsFrame(0xA, payload));
         }
         continue;
@@ -481,6 +477,9 @@ export function createNodeWebSocketBridge(req, rawSocket, head = Buffer.alloc(0)
         emit('close', { code: 1006 });
       }
     });
+    rawSocket.on('error', (err) => {
+      emit('error', err);
+    });
     if (rxBuf.length) parseFrames();
   }
 
@@ -526,9 +525,32 @@ export function createDiskKv(filePath) {
   };
 }
 
+export function resolveRequestProto(req) {
+  const xfp = req?.headers?.['x-forwarded-proto'];
+  if (xfp) {
+    const val = String(Array.isArray(xfp) ? xfp[0] : xfp).split(',')[0].trim().toLowerCase();
+    if (val === 'https' || val === 'http') return val;
+  }
+  const cfVisitor = req?.headers?.['cf-visitor'];
+  if (cfVisitor) {
+    try {
+      const parsed = JSON.parse(String(cfVisitor));
+      if (parsed?.scheme === 'https' || parsed?.scheme === 'http') return parsed.scheme;
+    } catch {
+      if (/https/i.test(String(cfVisitor))) return 'https';
+    }
+  }
+  const forwarded = req?.headers?.forwarded;
+  if (forwarded) {
+    const m = String(forwarded).match(/(?:^|[;,\s])proto=(https?)/i);
+    if (m) return m[1].toLowerCase();
+  }
+  return req?.socket?.encrypted ? 'https' : 'http';
+}
+
 export async function nodeRequestToWeb(req) {
-  const host = String(req.headers['x-forwarded-host'] || req.headers.host || 'localhost').split(',')[0].trim();
-  const proto = String(req.headers['x-forwarded-proto'] || (req.socket?.encrypted ? 'https' : 'http')).split(',')[0].trim();
+  const host = req.headers['x-forwarded-host'] || req.headers.host || 'localhost';
+  const proto = resolveRequestProto(req);
   const fullUrl = `${proto}://${host}${req.url || '/'}`;
 
   const headers = new Headers();
@@ -582,116 +604,3 @@ export async function sendWebResponseToNode(res, webRes) {
   const buf = Buffer.from(await webRes.arrayBuffer());
   res.end(buf);
 }
-
-const VALID_WG_IFACE_RE = /^wg[0-9a-z_-]{0,12}$/i;
-const VALID_WG_KEY_RE = /^[A-Za-z0-9+/]{42,44}=$/;
-const VALID_ALLOWED_IPS_RE = /^[0-9a-fA-F.:/,\s]{5,120}$/;
-
-export function createNodeVpsWgHost() {
-  let cachedIp = '';
-  let cachedIpAt = 0;
-
-  async function detectPublicIp() {
-    if (cachedIp && Date.now() - cachedIpAt < 5 * 60 * 1000) {
-      return cachedIp;
-    }
-    for (const probeUrl of ['https://api.ipify.org', 'https://ipv4.icanhazip.com']) {
-      try {
-        const res = await fetch(probeUrl, { signal: AbortSignal.timeout(2500) });
-        if (!res.ok) continue;
-        const candidate = (await res.text()).trim();
-        if (net.isIPv4(candidate)) {
-          cachedIp = candidate;
-          cachedIpAt = Date.now();
-          return candidate;
-        }
-      } catch {
-        // try next endpoint
-      }
-    }
-    return cachedIp || '';
-  }
-
-  async function probeKernelInterface(iface = 'wg0') {
-    const cleanIface = VALID_WG_IFACE_RE.test(String(iface || '')) ? String(iface) : 'wg0';
-    let wgCliAvailable = false;
-    try {
-      await execFileAsync('wg', ['--version'], { timeout: 2000 });
-      wgCliAvailable = true;
-    } catch {
-      wgCliAvailable = false;
-    }
-
-    if (!wgCliAvailable) {
-      return {
-        runtime: 'node',
-        wgCliAvailable: false,
-        wgInterfaceUp: false,
-        iface: cleanIface,
-        listenPort: null,
-        publicKey: '',
-      };
-    }
-
-    try {
-      const [{ stdout: pubOut }, { stdout: portOut }] = await Promise.all([
-        execFileAsync('wg', ['show', cleanIface, 'public-key'], { timeout: 2000 }),
-        execFileAsync('wg', ['show', cleanIface, 'listen-port'], { timeout: 2000 }),
-      ]);
-      const publicKey = String(pubOut || '').trim();
-      const listenPort = Number(String(portOut || '').trim()) || null;
-      return {
-        runtime: 'node',
-        wgCliAvailable: true,
-        wgInterfaceUp: VALID_WG_KEY_RE.test(publicKey),
-        iface: cleanIface,
-        listenPort,
-        publicKey: VALID_WG_KEY_RE.test(publicKey) ? publicKey : '',
-      };
-    } catch {
-      return {
-        runtime: 'node',
-        wgCliAvailable: true,
-        wgInterfaceUp: false,
-        iface: cleanIface,
-        listenPort: null,
-        publicKey: '',
-      };
-    }
-  }
-
-  async function authorizePeer({ iface = 'wg0', publicKey, presharedKey = '', allowedIps }) {
-    const cleanIface = VALID_WG_IFACE_RE.test(String(iface || '')) ? String(iface) : 'wg0';
-    if (!VALID_WG_KEY_RE.test(String(publicKey || ''))) {
-      return { kernelApplied: false, detail: 'invalid peer public key' };
-    }
-    if (!VALID_ALLOWED_IPS_RE.test(String(allowedIps || ''))) {
-      return { kernelApplied: false, detail: 'invalid allowed-ips' };
-    }
-
-    let pskFile = '';
-    try {
-      const args = ['set', cleanIface, 'peer', String(publicKey), 'allowed-ips', String(allowedIps).replace(/\s+/g, '')];
-      if (presharedKey && VALID_WG_KEY_RE.test(String(presharedKey))) {
-        pskFile = path.join(os.tmpdir(), `bjh-psk-${crypto.randomBytes(8).toString('hex')}`);
-        await fs.writeFile(pskFile, `${String(presharedKey)}\n`, { mode: 0o600 });
-        args.push('preshared-key', pskFile);
-      }
-      await execFileAsync('wg', args, { timeout: 3000 });
-      return { kernelApplied: true, iface: cleanIface };
-    } catch (err) {
-      return { kernelApplied: false, detail: String(err?.message || err) };
-    } finally {
-      if (pskFile) {
-        await fs.unlink(pskFile).catch(() => {});
-      }
-    }
-  }
-
-  return {
-    detectPublicIp,
-    probeKernelInterface,
-    authorizePeer,
-  };
-}
-

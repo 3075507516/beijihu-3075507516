@@ -40,6 +40,8 @@ import {
   summarizeRegions,
   normalizeRegionCode,
   normalizeCdnMode,
+  normalizeTlsMode,
+  resolveEffectiveTimezone,
   parseAvoidRegions,
   loadRuntimeSettings,
   saveRuntimeSettings,
@@ -49,16 +51,126 @@ import {
   deleteWarpHistoryItem,
   clearWarpHistory,
   syncWarpHistory,
+  loadVpsWgState,
+  saveVpsWgState,
+  resetVpsWgState,
+  sanitizeDomainInput,
 } from './regions.js';
 import { loginPage, panelPage } from './html.js';
-import { generateWarpNode, buildWarpProfileBundle, WARP_ENDPOINTS } from './warp.js';
 import {
-  detectVpsWgCapabilities,
-  initVpsWgServer,
-  registerVpsWgPeer,
-  saveVpsWgConfig,
-} from './vps-wg.js';
+  generateWarpNode,
+  buildWarpProfileBundle,
+  registerVpsWireGuardPeer,
+  buildVpsWireGuardServerSetup,
+  WARP_ENDPOINTS,
+} from './warp.js';
 import { camouflage } from './camouflage.js';
+
+export function detectRouteConflicts({ adminBase = '', wsPath = '', hideSub = false } = {}) {
+  const warnings = [];
+  const normAdmin = String(adminBase || '').replace(/\/+$/, '');
+  const wsPrefix = String(wsPath || '').split('?')[0].replace(/\/+$/, '');
+  const reserved = ['/api', '/login', '/logout'];
+  if (normAdmin) {
+    if (normAdmin === '/sub' || normAdmin.startsWith('/sub/')) {
+      warnings.push(`ADMIN_PATH (${normAdmin}) 与默认订阅路径 /sub 冲突，建议改为独立前缀（如 /admin-panel）。`);
+    }
+    if (reserved.some((r) => normAdmin === r || normAdmin.startsWith(`${r}/`))) {
+      warnings.push(`ADMIN_PATH (${normAdmin}) 使用了系统保留路由前缀，可能导致登录或接口拦截冲突。`);
+    }
+  }
+  if (wsPrefix && wsPrefix !== '/') {
+    if (wsPrefix === '/sub' || wsPrefix.startsWith('/sub/') || reserved.some((r) => wsPrefix === r || wsPrefix.startsWith(`${r}/`))) {
+      warnings.push(`WS_PATH (${wsPrefix}) 与面板路由重叠；虽会按 Upgrade 请求头区分，仍建议改为独立路径（如 /vless）。`);
+    }
+    if (normAdmin && (wsPrefix === normAdmin || wsPrefix.startsWith(`${normAdmin}/`))) {
+      warnings.push(`WS_PATH (${wsPrefix}) 落在 ADMIN_PATH (${normAdmin}) 下，建议将 WebSocket 路径与管理入口分离。`);
+    }
+  }
+  if (hideSub && !normAdmin) {
+    warnings.push('已开启 HIDE_SUB=true 但未设置 ADMIN_PATH，订阅路径仍位于 /sub/，请同时配置 ADMIN_PATH。');
+  }
+  return {
+    ok: warnings.length === 0,
+    adminBase: normAdmin || '/',
+    wsPrefix: wsPrefix || '/',
+    warnings,
+  };
+}
+
+export function resolveEffectiveTlsContext({ request, url, runtimeSettings = {}, activePlatform = 'cloudflare' } = {}) {
+  const tlsMode = normalizeTlsMode(runtimeSettings.tlsMode || 'auto');
+  const xfProto = (request?.headers?.get('x-forwarded-proto') || '').split(',')[0].trim().toLowerCase();
+  let cfVisitorScheme = '';
+  const cfVisitorRaw = request?.headers?.get('cf-visitor') || '';
+  if (cfVisitorRaw) {
+    try {
+      cfVisitorScheme = String(JSON.parse(cfVisitorRaw)?.scheme || '').toLowerCase();
+    } catch {
+      // ignore invalid cf-visitor header
+    }
+  }
+  const forwarded = request?.headers?.get('forwarded') || '';
+  const fwdMatch = forwarded.match(/\bproto=(https?)\b/i);
+  const forwardedProto = fwdMatch ? fwdMatch[1].toLowerCase() : '';
+  const detectedProto = xfProto || cfVisitorScheme || forwardedProto || url.protocol.replace(':', '').toLowerCase();
+
+  const explicitDomain = Boolean(runtimeSettings.domain);
+  const xfHostRaw = (request?.headers?.get('x-forwarded-host') || '').split(',')[0].trim();
+  const xfPortRaw = (request?.headers?.get('x-forwarded-port') || '').split(',')[0].trim();
+  const xfHostPortMatch = xfHostRaw.match(/:(\d{1,5})$/);
+  const parsedXfPort = Number(xfPortRaw || (xfHostPortMatch ? xfHostPortMatch[1] : ''));
+  const validXfPort = Number.isInteger(parsedXfPort) && parsedXfPort >= 1 && parsedXfPort <= 65535 ? parsedXfPort : 0;
+  const urlPort = validXfPort || Number(url.port) || (detectedProto === 'http' ? 80 : 443);
+  const isCfFlexibleHint =
+    (cfVisitorScheme === 'https' && url.protocol === 'http:') ||
+    (xfProto === 'https' && url.protocol === 'http:' && activePlatform !== 'cloudflare');
+
+  let directTls = true;
+  let directPort = 443;
+  let forceNoTls = false;
+  let mismatchWarning = '';
+
+  if (tlsMode === 'none') {
+    directTls = false;
+    directPort = urlPort;
+    forceNoTls = true;
+  } else if (tlsMode === 'tls' || tlsMode === 'flexible') {
+    directTls = true;
+    directPort = detectedProto === 'https' && validXfPort && validXfPort !== 443 ? validXfPort : 443;
+  } else if (detectedProto === 'http' && !explicitDomain && activePlatform !== 'cloudflare') {
+    directTls = false;
+    directPort = urlPort;
+  } else if (detectedProto === 'https' && !explicitDomain && activePlatform !== 'cloudflare') {
+    const httpsCustomPort = validXfPort || (url.port ? Number(url.port) : 443);
+    directTls = true;
+    directPort = httpsCustomPort || 443;
+  }
+
+  if (tlsMode === 'flexible' || (isCfFlexibleHint && activePlatform !== 'cloudflare')) {
+    mismatchWarning =
+      '检测到处于 Cloudflare Flexible（灵活）SSL 模式（边缘 HTTPS、回源 HTTP）：若源站开启 HTTPS 强制跳转会触发重定向循环；若出现 525/526 请切换 Cloudflare SSL 为 Full / Full (Strict)。';
+  } else if (
+    !directTls &&
+    !/^(?:direct|host)$/i.test(String(runtimeSettings.preferredIPs || '').trim()) &&
+    activePlatform !== 'cloudflare'
+  ) {
+    mismatchWarning = `当前以 HTTP (端口 ${directPort}) 访问直连服务器，建议点击「设为直连原域名 (direct)」或配置 HTTPS 反向代理后切回 TLS 模式。`;
+  } else if (directTls && detectedProto === 'http' && !explicitDomain && tlsMode !== 'flexible' && tlsMode !== 'tls') {
+    mismatchWarning =
+      '当前请求协议为 HTTP，若源站尚未启用 443 TLS 证书，客户端将无法完成 TLS 握手；请配置 HTTPS 或将 SSL/TLS 模式改为「明文 WS (无 TLS)」。';
+  }
+
+  return {
+    tlsMode,
+    detectedProto,
+    cfVisitorScheme: cfVisitorScheme || undefined,
+    directTls,
+    directPort,
+    forceNoTls,
+    mismatchWarning,
+  };
+}
 
 function json(data, init = {}) {
   return new Response(JSON.stringify(data), {
@@ -102,45 +214,11 @@ function hasValidOrigin(request) {
   }
 }
 
-function resolveOriginRouting({ request, url, host, runtimeSettings, activePlatform }) {
-  const isCloudflareEdge =
-    activePlatform === 'cloudflare' ||
-    Boolean(request.headers.get('cf-ray')) ||
-    /\.(?:workers\.dev|pages\.dev)$/i.test(host);
-  const reqProto = String(request.headers.get('x-forwarded-proto') || url.protocol.replace(':', ''))
-    .split(',')[0]
-    .trim()
-    .toLowerCase();
-  const isPlainHttpOrigin = !isCloudflareEdge && !runtimeSettings.domain && reqProto === 'http';
-  const directPort = url.port ? Number(url.port) : (isPlainHttpOrigin ? 80 : 443);
-  return {
-    isCloudflareEdge,
-    isPlainHttpOrigin,
-    directPort,
-    autoDirect: !isCloudflareEdge,
-  };
-}
-
-export function createApp({ connect, udpConnect = null, platform = 'cloudflare', vpsWgHost = null } = {}) {
+export function createApp({ connect, udpConnect = null, platform = 'cloudflare' } = {}) {
   const runtime = createProxyRuntime(connect, udpConnect);
 
   async function handleFetch(request, env = {}, wsExtras = null) {
-    const url = new URL(request.url);
-    const path = url.pathname;
-    const activePlatform = String(env.DEPLOY_PLATFORM || platform || 'cloudflare').toLowerCase();
     const userID = env.UUID && isValidUUID(env.UUID) ? env.UUID.toLowerCase() : '';
-
-    // Container / PaaS readiness probe (cloady.io, Docker HEALTHCHECK, Render, Railway, Fly.io).
-    if (path === '/healthz') {
-      return json({
-        ok: true,
-        status: 'ok',
-        platform: activePlatform,
-        configured: Boolean(userID && (env.PASSWORD || env.DB || env.KV)),
-        udpRelaySupported: Boolean(udpConnect),
-      });
-    }
-
     if (!userID) {
       return new Response('配置错误：请在部署平台设置 UUID（标准 UUIDv4）和 PASSWORD。', { status: 503 });
     }
@@ -160,6 +238,7 @@ export function createApp({ connect, udpConnect = null, platform = 'cloudflare',
     const wsPath = rawWsPath ? (rawWsPath.startsWith('/') ? rawWsPath : `/${rawWsPath}`) : '';
     const adminBase = (env.ADMIN_PATH || '').replace(/\/+$/, '');
 
+    const url = new URL(request.url);
     const forwardedHost = request.headers.get('x-forwarded-host');
     let reqHost = url.hostname;
     if (forwardedHost) {
@@ -170,14 +249,21 @@ export function createApp({ connect, udpConnect = null, platform = 'cloudflare',
       }
     }
     const host = runtimeSettings.domain || reqHost;
+    const path = url.pathname;
 
     const trojanPasswords = [...new Set([env.TROJAN_PASSWORD, env.TUIC_PASSWORD, userID].filter(Boolean))];
     const ssPassword = env.SS_PASSWORD || env.TROJAN_PASSWORD || env.TUIC_PASSWORD || userID;
     const ssPasswords = [...new Set([env.SS_PASSWORD, env.TROJAN_PASSWORD, env.TUIC_PASSWORD, userID].filter(Boolean))];
 
+    const activePlatform = env.DEPLOY_PLATFORM || platform;
+    const hideSub = env.HIDE_SUB === 'true' || env.HIDE_SUB === '1';
+    const wsPrefix = wsPath ? wsPath.split('?')[0].replace(/\/+$/, '') : '';
+    const routeDiagnostics = detectRouteConflicts({ adminBase, wsPath, hideSub });
+    const tlsCtx = resolveEffectiveTlsContext({ request, url, runtimeSettings, activePlatform });
+
     // 1) WebSocket upgrade — VLESS + Shadowsocks proxy core.
     if ((request.headers.get('Upgrade') || '').toLowerCase() === 'websocket') {
-      if (wsPath && !path.startsWith(wsPath.split('?')[0])) {
+      if (wsPrefix && wsPrefix !== '/' && path !== wsPrefix && !path.startsWith(`${wsPrefix}/`)) {
         return camouflage(request, env, url);
       }
       const regionExits = await loadRegionExits(env);
@@ -189,7 +275,7 @@ export function createApp({ connect, udpConnect = null, platform = 'cloudflare',
         socks5Relay,
         landingFirst,
         strictRegion,
-        preferProxyOverCfIp: (env.DEPLOY_PLATFORM || platform) === 'cloudflare',
+        preferProxyOverCfIp: activePlatform === 'cloudflare',
         nat64,
         dohUrl,
         regionExits,
@@ -199,7 +285,6 @@ export function createApp({ connect, udpConnect = null, platform = 'cloudflare',
     }
 
     // 2) Public multi-region subscription: /sub/{uuid}?type=all&count=12&region=US,JP&cdn=all
-    const hideSub = env.HIDE_SUB === 'true' || env.HIDE_SUB === '1';
     const subPath = hideSub && adminBase ? `${adminBase}/sub/` : '/sub/';
     if (path.startsWith(subPath)) {
       const subUuid = path.slice(subPath.length).split('/')[0];
@@ -218,17 +303,24 @@ export function createApp({ connect, udpConnect = null, platform = 'cloudflare',
       const randParam = url.searchParams.get('rand');
       const randomPreferred = randParam === null ? Boolean(runtimeSettings.randomPreferred) : randParam === '1' || randParam === 'true';
       const networkInfo = detectClientNetwork(request);
-      const originRouting = resolveOriginRouting({ request, url, host, runtimeSettings, activePlatform });
       const resolvedWsPath = wsPath
         ? (runtimeSettings.disableEarlyData ? wsPath : normalizeWsPath(wsPath))
         : '';
+      const viaCloudflare = Boolean(request.headers.get('cf-ray') || request.headers.get('cf-visitor'));
+      const effectivePreferred =
+        !runtimeSettings.preferredIPs &&
+        !randomPreferred &&
+        activePlatform !== 'cloudflare' &&
+        !viaCloudflare &&
+        cdn === 'cloudflare'
+          ? 'direct'
+          : runtimeSettings.preferredIPs;
       const body = buildSubscription(
         {
           uuid: subUuid,
           host,
           ssPassword: ssPassword || subUuid,
-          preferred: runtimeSettings.preferredIPs,
-          autoDirect: originRouting.autoDirect,
+          preferred: effectivePreferred,
           randomPreferred,
           networkKey: networkInfo.key,
           cdn,
@@ -246,9 +338,9 @@ export function createApp({ connect, udpConnect = null, platform = 'cloudflare',
           enableEch,
           includeNoTls: runtimeSettings.includeNoTls,
           upstreamProxy,
-          ...(originRouting.autoDirect
-            ? { directPort: originRouting.directPort, directTls: !originRouting.isPlainHttpOrigin }
-            : {}),
+          directPort: tlsCtx.directPort,
+          directTls: tlsCtx.directTls,
+          forceNoTls: tlsCtx.forceNoTls,
         },
         type,
       );
@@ -279,14 +371,17 @@ export function createApp({ connect, udpConnect = null, platform = 'cloudflare',
       hideSub,
       adminBase,
       runtimeSettings,
-      platform: env.DEPLOY_PLATFORM || platform,
+      tlsCtx,
+      routeDiagnostics,
+      platform: activePlatform,
     };
 
     // 3) Admin area (login page, panel, APIs).
-    if (adminBase && path.startsWith(adminBase)) {
-      return handleAdmin(request, env, url, path.slice(adminBase.length) || '/', adminBase, ctx);
-    }
-    if (!adminBase) {
+    if (adminBase) {
+      if (path === adminBase || path.startsWith(`${adminBase}/`)) {
+        return handleAdmin(request, env, url, path.slice(adminBase.length) || '/', adminBase, ctx);
+      }
+    } else {
       const adminResp = await handleAdmin(request, env, url, path, '', ctx);
       if (adminResp) return adminResp;
     }
@@ -311,6 +406,8 @@ export function createApp({ connect, udpConnect = null, platform = 'cloudflare',
       dohUrl,
       hideSub,
       runtimeSettings,
+      tlsCtx,
+      routeDiagnostics,
       platform: activePlatform,
     } = ctx;
 
@@ -360,16 +457,22 @@ export function createApp({ connect, udpConnect = null, platform = 'cloudflare',
         const cdnParam = url.searchParams.get('cdn');
         const cdn = cdnParam ? normalizeCdnMode(cdnParam) : runtimeSettings.cdnMode || 'cloudflare';
         const networkInfo = detectClientNetwork(request);
-        const originRouting = resolveOriginRouting({ request, url, host, runtimeSettings, activePlatform });
         const resolvedWsPath = wsPath
           ? (runtimeSettings.disableEarlyData ? wsPath : normalizeWsPath(wsPath))
           : '';
+        const viaCloudflare = Boolean(request.headers.get('cf-ray') || request.headers.get('cf-visitor'));
+        const autoDirectApplied = Boolean(
+          !runtimeSettings.preferredIPs &&
+            !runtimeSettings.randomPreferred &&
+            activePlatform !== 'cloudflare' &&
+            !viaCloudflare &&
+            cdn === 'cloudflare',
+        );
         const cfg = {
           uuid,
           host,
           ssPassword: ssPassword || uuid,
-          preferred: runtimeSettings.preferredIPs,
-          autoDirect: originRouting.autoDirect,
+          preferred: autoDirectApplied ? 'direct' : runtimeSettings.preferredIPs,
           randomPreferred: Boolean(runtimeSettings.randomPreferred),
           networkKey: networkInfo.key,
           cdn,
@@ -387,20 +490,27 @@ export function createApp({ connect, udpConnect = null, platform = 'cloudflare',
           enableEch: Boolean(runtimeSettings.enableEch),
           includeNoTls: runtimeSettings.includeNoTls,
           upstreamProxy,
-          ...(originRouting.autoDirect
-            ? { directPort: originRouting.directPort, directTls: !originRouting.isPlainHttpOrigin }
-            : {}),
+          directPort: tlsCtx.directPort,
+          directTls: tlsCtx.directTls,
+          forceNoTls: tlsCtx.forceNoTls,
         };
         const nodesData = buildNodes(cfg);
         return json({
           ...nodesData,
           platform: activePlatform,
-          isCloudflareEdge: originRouting.isCloudflareEdge,
+          tcpSupported: activePlatform !== 'vercel',
           udpRelaySupported: Boolean(udpConnect),
+          viaCloudflare,
+          autoDirectApplied,
           host,
           cdn,
           detectedNetwork: networkInfo,
           runtimeSettings,
+          serverTimeUtc: new Date().toISOString(),
+          serverEpochMs: Date.now(),
+          effectiveTimezone: resolveEffectiveTimezone(runtimeSettings.timezone, regionFilter),
+          tlsDiagnostics: tlsCtx,
+          routeDiagnostics,
           storageHealth,
           builtinProxyIPs: BUILTIN_PROXYIPS,
           defaultPreferredIPs: DEFAULT_PREFERRED.map((p) => `${p.addr}:${p.port}#${p.note}`),
@@ -445,7 +555,22 @@ export function createApp({ connect, udpConnect = null, platform = 'cloudflare',
           dohUrl,
           testProxyIP,
         });
-        return json(diag);
+        const now = new Date();
+        const regionHint = url.searchParams.get('region') || runtimeSettings.warpRegion || '';
+        return json({
+          ...diag,
+          serverTimeUtc: now.toISOString(),
+          serverEpochMs: now.getTime(),
+          timezone: runtimeSettings.timezone || '',
+          effectiveTimezone: resolveEffectiveTimezone(runtimeSettings.timezone, regionHint),
+          protocolTimestampInfo: {
+            vless: '无时间戳窗口校验（全球任意时区直接真连接）',
+            shadowsocks: 'AEAD 随机盐值加密，无时间戳窗口限制（全球任意时区直接真连接）',
+            wireguardWss: '受控于系统时钟用于 TLS 1.3 证书与 WARP API 注册（建议偏差 < 60s）',
+          },
+          tlsDiagnostics: tlsCtx,
+          routeDiagnostics,
+        });
       }
 
       if (route === '/api/regions') {
@@ -488,14 +613,13 @@ export function createApp({ connect, udpConnect = null, platform = 'cloudflare',
         try {
           const regionExits = await loadRegionExits(env);
           const udpRelaySupported = Boolean(udpConnect);
-          const originRouting = resolveOriginRouting({ request, url, host, runtimeSettings, activePlatform });
           const rawPref = String(runtimeSettings.preferredIPs || '').trim();
           const parsedPref = parsePreferred(rawPref);
           const tunnelServer = /^(?:direct|host)$/i.test(rawPref)
             ? host
             : parsedPref.length > 0
               ? parsedPref[0].addr
-              : originRouting.isCloudflareEdge
+              : activePlatform === 'cloudflare'
                 ? DEFAULT_PREFERRED[0].addr
                 : host;
           const tunnelWsPath = wsPath
@@ -505,8 +629,8 @@ export function createApp({ connect, udpConnect = null, platform = 'cloudflare',
             uuid: userID,
             host,
             server: tunnelServer,
-            port: originRouting.isPlainHttpOrigin ? originRouting.directPort : (url.port ? Number(url.port) : 443),
-            tls: !originRouting.isPlainHttpOrigin,
+            port: tlsCtx.directPort || (tlsCtx.directTls ? 443 : 80),
+            tls: tlsCtx.directTls,
             wsPath: tunnelWsPath,
             disableEarlyData: Boolean(runtimeSettings.disableEarlyData),
             enableEch: Boolean(runtimeSettings.enableEch),
@@ -627,101 +751,192 @@ export function createApp({ connect, udpConnect = null, platform = 'cloudflare',
 
       if (route === '/api/vps-wg') {
         const udpRelaySupported = Boolean(udpConnect);
+        const loaded = await loadVpsWgState(env);
+        const sanitizePeerSummary = (p) => ({
+          id: p.id,
+          name: p.name,
+          publicKey: p.publicKey,
+          v4: p.v4,
+          v6: p.v6,
+          createdAt: p.createdAt,
+        });
+
         if (request.method === 'GET') {
-          const caps = await detectVpsWgCapabilities({
-            env,
+          const includeSetup = url.searchParams.get('setup') === '1';
+          return json({
+            ok: true,
             platform: activePlatform,
             udpRelaySupported,
-            reqHost,
-            vpsWgHost,
+            backend: loaded.backend,
+            persistent: loaded.persistent,
+            initialized: Boolean(loaded.state.serverPublicKey),
+            serverPublicKey: loaded.state.serverPublicKey,
+            hasServerPrivateKey: Boolean(loaded.state.serverPrivateKey),
+            listenPort: loaded.state.listenPort,
+            endpointHost: loaded.state.endpointHost || host,
+            peers: loaded.state.peers.map(sanitizePeerSummary),
+            ...(includeSetup && loaded.state.serverPublicKey
+              ? { serverSetup: buildVpsWireGuardServerSetup(loaded.state) }
+              : {}),
           });
-          return json({ ok: true, ...caps });
         }
+
+        if (request.method === 'DELETE') {
+          const targetId = String(url.searchParams.get('id') || '').trim();
+          if (!targetId) return json({ ok: false, error: '缺少 Peer ID' }, { status: 400 });
+          const nextPeers = loaded.state.peers.filter((p) => p.id !== targetId);
+          const saved = await saveVpsWgState(env, { ...loaded.state, peers: nextPeers });
+          return json({
+            ok: true,
+            platform: activePlatform,
+            udpRelaySupported,
+            backend: saved.backend,
+            persistent: saved.persistent,
+            serverPublicKey: saved.state.serverPublicKey,
+            listenPort: saved.state.listenPort,
+            endpointHost: saved.state.endpointHost || host,
+            peers: saved.state.peers.map(sanitizePeerSummary),
+          });
+        }
+
         if (request.method === 'POST') {
           const body = await request.json().catch(() => ({}));
           const action = String(body?.action || 'register').toLowerCase();
-          try {
-            if (action === 'save-config') {
-              const src = body?.config && typeof body.config === 'object' ? body.config : body;
-              const saved = await saveVpsWgConfig(env, {
-                ...(src.endpoint !== undefined ? { endpoint: src.endpoint } : {}),
-                ...(src.publicKey !== undefined ? { publicKey: src.publicKey } : {}),
-                ...(src.port !== undefined ? { port: src.port } : {}),
-                ...(src.subnetPrefix !== undefined || src.subnet !== undefined
-                  ? { subnetPrefix: src.subnetPrefix ?? src.subnet }
-                  : {}),
-                ...(src.dns !== undefined ? { dns: src.dns } : {}),
-                ...(src.mtu !== undefined ? { mtu: src.mtu } : {}),
-                ...(src.iface !== undefined ? { iface: src.iface } : {}),
-              });
-              const caps = await detectVpsWgCapabilities({
-                env,
+
+          if (action === 'reset') {
+            const resetRes = await resetVpsWgState(env);
+            return json({
+              ok: true,
+              platform: activePlatform,
+              udpRelaySupported,
+              backend: resetRes.backend,
+              persistent: resetRes.persistent,
+              initialized: false,
+              serverPublicKey: '',
+              listenPort: resetRes.state.listenPort,
+              endpointHost: host,
+              peers: [],
+            });
+          }
+
+          if (action === 'delete') {
+            const targetId = String(body?.id || '').trim();
+            if (!targetId) return json({ ok: false, error: '缺少要删除的 Peer ID' }, { status: 400 });
+            const nextPeers = loaded.state.peers.filter((p) => p.id !== targetId);
+            const saved = await saveVpsWgState(env, { ...loaded.state, peers: nextPeers });
+            return json({
+              ok: true,
+              platform: activePlatform,
+              udpRelaySupported,
+              backend: saved.backend,
+              persistent: saved.persistent,
+              serverPublicKey: saved.state.serverPublicKey,
+              listenPort: saved.state.listenPort,
+              endpointHost: saved.state.endpointHost || host,
+              peers: saved.state.peers.map(sanitizePeerSummary),
+            });
+          }
+
+          if (!udpRelaySupported) {
+            return json(
+              {
+                ok: false,
                 platform: activePlatform,
-                udpRelaySupported,
-                reqHost,
-                vpsWgHost,
-              });
-              return json({ ok: true, backend: saved.backend, persistent: saved.persistent, capabilities: caps });
+                udpRelaySupported: false,
+                error:
+                  '当前运行平台不支持出站 UDP（如 Cloudflare Workers/Pages 或 Vercel Serverless），无法在此一键注册 VPS WireGuard 节点；请部署在独立 VPS、Docker 或支持原生 UDP 的容器平台。',
+              },
+              { status: 400 },
+            );
+          }
+
+          const rawPort = body?.listenPort !== undefined ? Number(body.listenPort) : loaded.state.listenPort;
+          const listenPort =
+            Number.isInteger(rawPort) && rawPort >= 1 && rawPort <= 65535 ? rawPort : loaded.state.listenPort;
+          const endpointHost = body?.endpointHost !== undefined
+            ? sanitizeDomainInput(body.endpointHost)
+            : (loaded.state.endpointHost || host);
+          const customServerPub = String(body?.serverPublicKey || '').trim();
+          const stateInput = {
+            ...loaded.state,
+            listenPort,
+            endpointHost,
+          };
+          if (customServerPub) {
+            if (!/^[A-Za-z0-9+/]{43}=$/.test(customServerPub)) {
+              return json({ ok: false, error: '自定义服务端 WireGuard 公钥格式无效（需为 44 位 Base64）' }, { status: 400 });
             }
-            if (action === 'init-server') {
-              if (!udpRelaySupported || activePlatform === 'cloudflare' || activePlatform === 'vercel') {
-                return json(
-                  {
-                    ok: false,
-                    error: '当前运行平台不支持内置 WireGuard 服务端初始化，请部署到 Docker / cloady.io / VPS 后再使用一键初始化。',
-                  },
-                  { status: 400 },
-                );
-              }
-              const initRes = await initVpsWgServer({
-                env,
-                platform: activePlatform,
-                udpRelaySupported,
-                reqHost,
-                vpsWgHost,
-                overrides: body || {},
-              });
-              return json(initRes);
-            }
-            const originRouting = resolveOriginRouting({ request, url, host, runtimeSettings, activePlatform });
-            const rawPref = String(runtimeSettings.preferredIPs || '').trim();
-            const parsedPref = parsePreferred(rawPref);
-            const tunnelServer = /^(?:direct|host)$/i.test(rawPref)
+            stateInput.serverPublicKey = customServerPub;
+            stateInput.serverPrivateKey = '';
+          }
+
+          if (action === 'setserver') {
+            const saved = await saveVpsWgState(env, stateInput);
+            return json({
+              ok: true,
+              platform: activePlatform,
+              udpRelaySupported,
+              backend: saved.backend,
+              persistent: saved.persistent,
+              initialized: Boolean(saved.state.serverPublicKey),
+              serverPublicKey: saved.state.serverPublicKey,
+              listenPort: saved.state.listenPort,
+              endpointHost: saved.state.endpointHost || host,
+              peers: saved.state.peers.map(sanitizePeerSummary),
+            });
+          }
+
+          const regionExits = await loadRegionExits(env);
+          const rawPref = String(runtimeSettings.preferredIPs || '').trim();
+          const parsedPref = parsePreferred(rawPref);
+          const tunnelServer =
+            /^(?:direct|host)$/i.test(rawPref) || (!rawPref && !runtimeSettings.randomPreferred)
               ? host
               : parsedPref.length > 0
                 ? parsedPref[0].addr
-                : originRouting.isCloudflareEdge
-                  ? DEFAULT_PREFERRED[0].addr
-                  : host;
-            const tunnelWsPath = wsPath
-              ? (runtimeSettings.disableEarlyData ? wsPath : normalizeWsPath(wsPath))
-              : (runtimeSettings.disableEarlyData ? '/' : '/?ed=2560');
-            const tunnel = {
-              uuid: userID,
-              host,
-              server: tunnelServer,
-              port: originRouting.isPlainHttpOrigin ? originRouting.directPort : (url.port ? Number(url.port) : 443),
-              tls: !originRouting.isPlainHttpOrigin,
-              wsPath: tunnelWsPath,
-              disableEarlyData: Boolean(runtimeSettings.disableEarlyData),
-              enableEch: Boolean(runtimeSettings.enableEch),
-            };
-            const peerRes = await registerVpsWgPeer({
-              env,
-              platform: activePlatform,
-              udpRelaySupported,
-              reqHost,
-              vpsWgHost,
-              tunnel,
-              wssTunnel: body?.wssTunnel !== false,
-              usePsk: body?.usePsk !== false,
-              peerName: body?.peerName || '',
-              serverOverride: body?.serverOverride || body || {},
-            });
-            return json({ ok: true, ...peerRes });
-          } catch (err) {
-            return json({ ok: false, error: String(err?.message || err) }, { status: 400 });
-          }
+                : host;
+          const tunnelWsPath = wsPath
+            ? (runtimeSettings.disableEarlyData ? wsPath : normalizeWsPath(wsPath))
+            : (runtimeSettings.disableEarlyData ? '/' : '/?ed=2560');
+          const wssTunnel = body?.wssTunnel !== undefined ? Boolean(body.wssTunnel) : true;
+          const tunnel = {
+            uuid: userID,
+            host,
+            server: tunnelServer,
+            port: tlsCtx.directPort || (tlsCtx.directTls ? 443 : 80),
+            tls: tlsCtx.directTls,
+            wsPath: tunnelWsPath,
+            disableEarlyData: Boolean(runtimeSettings.disableEarlyData),
+            enableEch: Boolean(runtimeSettings.enableEch),
+          };
+
+          const { nextState, peer, bundle } = await registerVpsWireGuardPeer(stateInput, {
+            peerName: body?.peerName || '',
+            listenPort,
+            endpointHost,
+            defaultHost: host,
+            wssTunnel,
+            udpRelaySupported,
+            tunnel,
+            region: normalizeRegionCode(body?.region || ''),
+            strictRegion: Boolean(body?.strictRegion),
+            avoidRegions: runtimeSettings.warpAvoidRegions || [],
+            regionExits,
+          });
+          const saved = await saveVpsWgState(env, nextState);
+          return json({
+            ok: true,
+            platform: activePlatform,
+            udpRelaySupported,
+            backend: saved.backend,
+            persistent: saved.persistent,
+            serverPublicKey: saved.state.serverPublicKey,
+            listenPort: saved.state.listenPort,
+            endpointHost: saved.state.endpointHost || host,
+            peer: sanitizePeerSummary(peer),
+            peers: saved.state.peers.map(sanitizePeerSummary),
+            ...bundle,
+          });
         }
       }
 
@@ -740,16 +955,9 @@ export function createApp({ connect, udpConnect = null, platform = 'cloudflare',
 
     if (route === '/' || route === '') {
       if (await isAuthed(request, env)) {
-        const [regionExits, storageHealth, vpsWgCapabilities] = await Promise.all([
+        const [regionExits, storageHealth] = await Promise.all([
           loadRegionExits(env),
           checkStorageHealth(env, activePlatform),
-          detectVpsWgCapabilities({
-            env,
-            platform: activePlatform,
-            udpRelaySupported: Boolean(udpConnect),
-            reqHost,
-            vpsWgHost,
-          }),
         ]);
         return html(
           panelPage({
@@ -763,8 +971,11 @@ export function createApp({ connect, udpConnect = null, platform = 'cloudflare',
             subPrefix: hideSub && base ? base : '',
             runtimeSettings,
             storageHealth,
-            vpsWgCapabilities,
+            tlsDiagnostics: tlsCtx,
+            routeDiagnostics,
+            serverEpochMs: Date.now(),
             platform: activePlatform,
+            tcpSupported: activePlatform !== 'vercel',
             udpRelaySupported: Boolean(udpConnect),
             antiDetection: {
               adminPathSet: Boolean(base),

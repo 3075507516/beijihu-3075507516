@@ -31,12 +31,18 @@ function fromB64(value) {
   return Uint8Array.from(binary, (character) => character.charCodeAt(0));
 }
 
-async function generateKeyPair() {
+export async function generateX25519KeyPair() {
   const pair = await crypto.subtle.generateKey({ name: 'X25519' }, true, ['deriveBits']);
   const pkcs8 = new Uint8Array(await crypto.subtle.exportKey('pkcs8', pair.privateKey));
   const privateKey = toB64(pkcs8.slice(-32));
   const publicKey = toB64(new Uint8Array(await crypto.subtle.exportKey('raw', pair.publicKey)));
   return { privateKey, publicKey };
+}
+
+export function generatePresharedKey() {
+  const bytes = new Uint8Array(32);
+  crypto.getRandomValues(bytes);
+  return toB64(bytes);
 }
 
 async function registerWarp(publicKey) {
@@ -199,6 +205,7 @@ function prepareWarpRoutingPlan({
   v4,
   v6,
   peerPublicKey,
+  presharedKey = '',
   endpoint,
   reserved,
   name,
@@ -256,7 +263,8 @@ function prepareWarpRoutingPlan({
     v4,
     v6,
     peerPublicKey,
-    reserved,
+    presharedKey: String(presharedKey || '').trim(),
+    reserved: Array.isArray(reserved) && reserved.length === 3 ? reserved : null,
     name,
     useDetour,
     attachEndpointDetour,
@@ -292,9 +300,10 @@ function buildModernProfile({
         address: plan.server,
         port: plan.serverPort,
         public_key: plan.peerPublicKey,
+        ...(plan.presharedKey ? { pre_shared_key: plan.presharedKey } : {}),
         allowed_ips: ['0.0.0.0/0', '::/0'],
         persistent_keepalive_interval: 25,
-        reserved: plan.reserved,
+        ...(plan.reserved ? { reserved: plan.reserved } : {}),
       },
     ],
     ...(!isIpAddress(plan.server) ? { domain_resolver: 'direct-dns' } : {}),
@@ -478,7 +487,8 @@ function buildWarpNekoboxConfig(renderProfile) {
     local_address: [plan.v4, plan.v6].filter(Boolean),
     private_key: plan.privateKey,
     peer_public_key: plan.peerPublicKey,
-    reserved: plan.reserved,
+    ...(plan.presharedKey ? { pre_shared_key: plan.presharedKey } : {}),
+    ...(plan.reserved ? { reserved: plan.reserved } : {}),
     mtu: 1280,
     ...(plan.wgDetourTag ? { detour: plan.wgDetourTag } : {}),
   };
@@ -624,12 +634,13 @@ function buildWarpV2rayngConfig(renderProfile) {
       peers: [
         {
           publicKey: plan.peerPublicKey,
+          ...(plan.presharedKey ? { preSharedKey: plan.presharedKey } : {}),
           allowedIPs: ['0.0.0.0/0', '::/0'],
           endpoint: `${plan.server}:${plan.serverPort}`,
           keepAlive: 25,
         },
       ],
-      reserved: plan.reserved,
+      ...(plan.reserved ? { reserved: plan.reserved } : {}),
       mtu: 1280,
     },
   };
@@ -729,13 +740,14 @@ function buildWarpV2rayngConfig(renderProfile) {
   );
 }
 
-function buildShareLink({ privateKey, v4, v6, peerPublicKey, endpoint, reserved, name }) {
+function buildShareLink({ privateKey, v4, v6, peerPublicKey, presharedKey = '', endpoint, reserved, name }) {
   const { server, port } = splitEndpointHostPort(endpoint, 2408);
   const uriHost = server.includes(':') && !server.startsWith('[') ? `[${server}]` : server;
   const params = new URLSearchParams({
     address: [v4, v6].filter(Boolean).join(','),
     publickey: peerPublicKey,
-    reserved: reserved.join(','),
+    ...(presharedKey ? { presharedkey: presharedKey } : {}),
+    ...(Array.isArray(reserved) && reserved.length === 3 ? { reserved: reserved.join(',') } : {}),
     mtu: '1280',
   });
   return `wireguard://${encodeURIComponent(privateKey)}@${uriHost}:${port}/?${params.toString()}#${encodeURIComponent(name)}`;
@@ -871,7 +883,7 @@ export function buildWarpProfileBundle(profile, options = {}) {
 
 /** Register a new WARP device and return complete, importable client profiles. */
 export async function generateWarpNode(options = {}) {
-  const { privateKey, publicKey } = await generateKeyPair();
+  const { privateKey, publicKey } = await generateX25519KeyPair();
   const registration = await registerWarp(publicKey);
   const config = registration?.config;
   const iface = config?.interface;
@@ -893,3 +905,174 @@ export async function generateWarpNode(options = {}) {
     options,
   );
 }
+
+/** Build VPS host /etc/wireguard/wg0.conf and incremental wg set command from state. */
+export function buildVpsWireGuardServerSetup(state = {}, latestPeer = null) {
+  const listenPort = Number(state.listenPort) || 51820;
+  const privLine = state.serverPrivateKey || '<替换为你的_VPS_WireGuard_PrivateKey>';
+  const peers = Array.isArray(state.peers) ? state.peers : [];
+  const wg0Lines = [
+    '[Interface]',
+    `PrivateKey = ${privLine}`,
+    `Address = ${state.subnetV4 || '10.66.66.1/24'}, ${state.subnetV6 || 'fd66:66:66::1/64'}`,
+    `ListenPort = ${listenPort}`,
+    'PostUp = sysctl -w net.ipv4.ip_forward=1 net.ipv6.conf.all.forwarding=1; iptables -A FORWARD -i %i -j ACCEPT; iptables -t nat -A POSTROUTING -o eth0 -j MASQUERADE',
+    'PostDown = iptables -D FORWARD -i %i -j ACCEPT; iptables -t nat -D POSTROUTING -o eth0 -j MASQUERADE',
+    '',
+  ];
+  for (const p of peers) {
+    wg0Lines.push(`# Peer: ${p.name || p.id}`);
+    wg0Lines.push('[Peer]');
+    wg0Lines.push(`PublicKey = ${p.publicKey}`);
+    if (p.presharedKey) wg0Lines.push(`PresharedKey = ${p.presharedKey}`);
+    wg0Lines.push(`AllowedIPs = ${[p.v4, p.v6].filter(Boolean).join(', ')}`);
+    wg0Lines.push('');
+  }
+
+  let wgAddPeerCmd = '';
+  if (latestPeer && latestPeer.publicKey) {
+    const allowed = [latestPeer.v4, latestPeer.v6].filter(Boolean).join(',');
+    wgAddPeerCmd = latestPeer.presharedKey
+      ? `wg set wg0 peer ${latestPeer.publicKey} preshared-key <(echo '${latestPeer.presharedKey}') allowed-ips ${allowed}`
+      : `wg set wg0 peer ${latestPeer.publicKey} allowed-ips ${allowed}`;
+  }
+
+  return {
+    wg0Conf: wg0Lines.join('\n'),
+    wgAddPeerCmd,
+    listenPort,
+    serverPublicKey: state.serverPublicKey || '',
+  };
+}
+
+/**
+ * Register a brand-new client peer on the self-hosted VPS/Docker WireGuard interface
+ * and emit full `.conf` / `wireguard://` / SVG QR / 4-client JSONs (with optional WSS 443 UDP Relay detour).
+ */
+export async function registerVpsWireGuardPeer(state = {}, options = {}) {
+  let serverPrivateKey = String(state.serverPrivateKey || '').trim();
+  let serverPublicKey = String(state.serverPublicKey || '').trim();
+  if (!serverPublicKey) {
+    const serverKeys = await generateX25519KeyPair();
+    serverPrivateKey = serverKeys.privateKey;
+    serverPublicKey = serverKeys.publicKey;
+  }
+
+  const existingPeers = Array.isArray(state.peers) ? state.peers : [];
+  const usedOctets = new Set(
+    existingPeers.map((p) => {
+      if (Number(p.hostOctet) >= 2 && Number(p.hostOctet) <= 254) return Number(p.hostOctet);
+      const m = String(p.v4 || '').match(/10\.66\.66\.(\d+)/);
+      return m ? Number(m[1]) : 0;
+    }),
+  );
+
+  let nextOctet = 0;
+  for (let o = 2; o <= 254; o++) {
+    if (!usedOctets.has(o)) {
+      nextOctet = o;
+      break;
+    }
+  }
+  if (!nextOctet) {
+    throw new Error('WireGuard 子网 (10.66.66.2–254) 已满，请先删除闲置 Peer');
+  }
+
+  const clientKeys = await generateX25519KeyPair();
+  const presharedKey = generatePresharedKey();
+  const listenPort = Number(options.listenPort || state.listenPort) || 51820;
+  const endpointHost = String(options.endpointHost || state.endpointHost || options.defaultHost || '127.0.0.1').trim();
+  const uriHost = endpointHost.includes(':') && !endpointHost.startsWith('[') ? `[${endpointHost}]` : endpointHost;
+  const endpoint = `${uriHost}:${listenPort}`;
+
+  const peerNum = existingPeers.length + 1;
+  const cleanName = String(options.peerName || `bjh-vps-${peerNum}`)
+    .trim()
+    .replace(/[^A-Za-z0-9._\u4e00-\u9fa5-]/g, '-')
+    .slice(0, 32) || `bjh-vps-${peerNum}`;
+  const peerId = `vpswg-${Date.now().toString(36)}-${nextOctet}`;
+  const v4 = `10.66.66.${nextOctet}/32`;
+  const v6 = `fd66:66:66::${nextOctet}/128`;
+  const createdAt = new Date().toISOString();
+
+  const storedPeer = {
+    id: peerId,
+    name: cleanName,
+    publicKey: clientKeys.publicKey,
+    presharedKey,
+    v4,
+    v6,
+    hostOctet: nextOctet,
+    createdAt,
+  };
+  const nextState = {
+    serverPublicKey,
+    serverPrivateKey,
+    listenPort,
+    endpointHost,
+    subnetV4: state.subnetV4 || '10.66.66.1/24',
+    subnetV6: state.subnetV6 || 'fd66:66:66::1/64',
+    peers: [storedPeer, ...existingPeers].slice(0, 50),
+  };
+
+  const wssTunnel = Boolean(options.wssTunnel);
+  const udpRelaySupported = options.udpRelaySupported !== false;
+  const tunnel = options.tunnel || null;
+  const region = normalizeRegionCode(options.region || '');
+  const renderProfile = {
+    privateKey: clientKeys.privateKey,
+    v4,
+    v6,
+    peerPublicKey: serverPublicKey,
+    presharedKey,
+    endpoint,
+    reserved: null,
+    name: `北极狐-VPS-WG-${cleanName}`,
+    wssTunnel,
+    udpRelaySupported,
+    tunnel,
+    region,
+    strictRegion: Boolean(options.strictRegion),
+    avoidRegions: parseAvoidRegions(options.avoidRegions || []),
+    regionExits: options.regionExits || {},
+  };
+
+  const conf = buildConf(renderProfile);
+  const link = buildShareLink(renderProfile);
+  const serverSetup = buildVpsWireGuardServerSetup(nextState, storedPeer);
+
+  return {
+    nextState,
+    peer: storedPeer,
+    bundle: {
+      id: peerId,
+      name: renderProfile.name,
+      endpoint,
+      v4,
+      v6,
+      peerPublicKey: serverPublicKey,
+      clientPublicKey: clientKeys.publicKey,
+      privateKey: clientKeys.privateKey,
+      presharedKey,
+      wssTunnel,
+      udpRelaySupported,
+      confFileName: `bjh-vps-${nextOctet}.conf`,
+      zipFileName: `bjh-vps-${nextOctet}.zip`,
+      singboxFileName: `beijihu-vpswg-singbox-${nextOctet}.json`,
+      karingFileName: `beijihu-vpswg-karing-${nextOctet}.json`,
+      nekoboxFileName: `beijihu-vpswg-nekobox-${nextOctet}.json`,
+      v2rayngFileName: `beijihu-vpswg-v2rayng-${nextOctet}.json`,
+      conf,
+      wireguardConf: conf,
+      singbox: buildSingbox(renderProfile),
+      karing: buildWarpKaringConfig(renderProfile),
+      nekobox: buildWarpNekoboxConfig(renderProfile),
+      v2rayng: buildWarpV2rayngConfig(renderProfile),
+      link,
+      wireguardLink: link,
+      qrSvg: buildQrSvg(conf),
+      serverSetup,
+    },
+  };
+}
+

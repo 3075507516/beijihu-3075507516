@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { generateWarpNode, buildWarpProfileBundle } from '../src/warp.js';
+import { generateWarpNode, buildWarpProfileBundle, registerVpsWireGuardPeer } from '../src/warp.js';
 import { crc32, buildZipArchive } from '../src/zip.js';
 import {
   parseAvoidRegions,
@@ -541,3 +541,149 @@ test('/api/warp-history auth/origin checks and panel HTML structure match Turn 1
   assert.ok(warpConfIdx > 0 && genBtnIdx > warpConfIdx);
   assert.ok(!/<div id="warpResult"[^>]*display:none/.test(html));
 });
+
+test('registerVpsWireGuardPeer generates unique X25519 keys, presharedKey, wg0.conf, and 4-client JSONs without WARP reserved bytes', async () => {
+  const first = await registerVpsWireGuardPeer(
+    {},
+    {
+      peerName: 'iphone-15',
+      endpointHost: 'vps.example.com',
+      listenPort: 51820,
+      wssTunnel: true,
+      udpRelaySupported: true,
+      tunnel: {
+        uuid: 'a34b12f8-13c4-4a6b-9d32-8b7f34767c10',
+        host: 'vps.example.com',
+        port: 443,
+        tls: true,
+        wsPath: '/vless',
+      },
+    },
+  );
+  assert.equal(first.peer.v4, '10.66.66.2/32');
+  assert.equal(first.peer.v6, 'fd66:66:66::2/128');
+  assert.match(first.bundle.serverSetup.wg0Conf, /ListenPort = 51820/);
+  assert.match(first.bundle.serverSetup.wgAddPeerCmd, /^wg set wg0 peer /);
+  assert.match(first.bundle.conf, /PresharedKey = /);
+  assert.match(first.bundle.conf, /Endpoint = vps\.example\.com:51820/);
+
+  const sb = JSON.parse(first.bundle.singbox);
+  assert.equal(sb.endpoints[0].type, 'wireguard');
+  assert.equal(sb.endpoints[0].peers[0].reserved, undefined);
+  assert.equal(sb.endpoints[0].detour, '北极狐-WSS-TLS13-443');
+
+  const second = await registerVpsWireGuardPeer(first.nextState, {
+    peerName: 'macbook',
+    endpointHost: 'vps.example.com',
+    listenPort: 51820,
+    wssTunnel: false,
+    udpRelaySupported: true,
+  });
+  assert.equal(second.peer.v4, '10.66.66.3/32');
+  assert.equal(second.nextState.peers.length, 2);
+});
+
+test('/api/vps-wg enforces auth/origin/non-UDP gating and supports register, delete, and reset on UDP platforms', async () => {
+  const env = {
+    UUID: 'a34b12f8-13c4-4a6b-9d32-8b7f34767c10',
+    PASSWORD: 'TestStrongPassword!99',
+    KV: createMockKV(),
+  };
+
+  // Non-UDP platform (Cloudflare) must reject registration with HTTP 400
+  const cfApp = createApp({ connect: () => { throw new Error('unused'); }, platform: 'cloudflare' });
+  const cfForm = new FormData();
+  cfForm.set('password', env.PASSWORD);
+  const cfLogin = await cfApp.handleFetch(new Request('https://cf.example.com/login', { method: 'POST', body: cfForm }), env);
+  const cfCookie = (cfLogin.headers.get('set-cookie') || '').split(';')[0];
+
+  const cfReject = await cfApp.handleFetch(
+    new Request('https://cf.example.com/api/vps-wg', {
+      method: 'POST',
+      headers: { Cookie: cfCookie, Origin: 'https://cf.example.com', 'Content-Type': 'application/json' },
+      body: JSON.stringify({ action: 'register', peerName: 'phone' }),
+    }),
+    env,
+  );
+  assert.equal(cfReject.status, 400);
+  const cfRejectData = await cfReject.json();
+  assert.equal(cfRejectData.udpRelaySupported, false);
+
+  // UDP-capable platform (Docker / VPS)
+  const dockerApp = createApp({
+    connect: () => { throw new Error('unused'); },
+    udpConnect: () => { throw new Error('unused'); },
+    platform: 'docker',
+  });
+  const unauth = await dockerApp.handleFetch(new Request('https://vps.example.com/api/vps-wg'), env);
+  assert.equal(unauth.status, 401);
+
+  const form = new FormData();
+  form.set('password', env.PASSWORD);
+  const loginRes = await dockerApp.handleFetch(
+    new Request('https://vps.example.com/login', { method: 'POST', body: form }),
+    env,
+  );
+  const cookie = (loginRes.headers.get('set-cookie') || '').split(';')[0];
+
+  const badOrigin = await dockerApp.handleFetch(
+    new Request('https://vps.example.com/api/vps-wg', {
+      method: 'POST',
+      headers: { Cookie: cookie, Origin: 'https://evil.example.net', 'Content-Type': 'application/json' },
+      body: JSON.stringify({ action: 'register' }),
+    }),
+    env,
+  );
+  assert.equal(badOrigin.status, 403);
+
+  const badKey = await dockerApp.handleFetch(
+    new Request('https://vps.example.com/api/vps-wg', {
+      method: 'POST',
+      headers: { Cookie: cookie, Origin: 'https://vps.example.com', 'Content-Type': 'application/json' },
+      body: JSON.stringify({ action: 'register', serverPublicKey: 'not-a-valid-key' }),
+    }),
+    env,
+  );
+  assert.equal(badKey.status, 400);
+
+  const regRes = await dockerApp.handleFetch(
+    new Request('https://vps.example.com/api/vps-wg', {
+      method: 'POST',
+      headers: { Cookie: cookie, Origin: 'https://vps.example.com', 'Content-Type': 'application/json' },
+      body: JSON.stringify({ action: 'register', peerName: 'laptop', listenPort: 51821 }),
+    }),
+    env,
+  );
+  assert.equal(regRes.status, 200);
+  const regData = await regRes.json();
+  assert.equal(regData.ok, true);
+  assert.equal(regData.udpRelaySupported, true);
+  assert.equal(regData.peers.length, 1);
+  assert.equal(regData.peer.v4, '10.66.66.2/32');
+  assert.match(regData.serverSetup.wg0Conf, /ListenPort = 51821/);
+
+  const delRes = await dockerApp.handleFetch(
+    new Request(`https://vps.example.com/api/vps-wg?id=${encodeURIComponent(regData.peer.id)}`, {
+      method: 'DELETE',
+      headers: { Cookie: cookie, Origin: 'https://vps.example.com' },
+    }),
+    env,
+  );
+  assert.equal(delRes.status, 200);
+  const delData = await delRes.json();
+  assert.equal(delData.peers.length, 0);
+
+  const resetRes = await dockerApp.handleFetch(
+    new Request('https://vps.example.com/api/vps-wg', {
+      method: 'POST',
+      headers: { Cookie: cookie, Origin: 'https://vps.example.com', 'Content-Type': 'application/json' },
+      body: JSON.stringify({ action: 'reset' }),
+    }),
+    env,
+  );
+  assert.equal(resetRes.status, 200);
+  const resetData = await resetRes.json();
+  assert.equal(resetData.initialized, false);
+  assert.equal(resetData.peers.length, 0);
+});
+

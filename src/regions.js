@@ -885,6 +885,136 @@ export async function syncWarpHistory(env = {}, clientItems = []) {
   return persistWarpHistory(env, merged);
 }
 
+const MAX_VPS_WG_PEERS = 50;
+let memoryVpsWgState = null;
+
+function sanitizeWgKeyString(val) {
+  const s = String(val || '').trim();
+  return /^[A-Za-z0-9+/=_-]{32,128}$/.test(s) ? s : '';
+}
+
+function sanitizeVpsWgPeer(raw) {
+  if (!raw || typeof raw !== 'object') return null;
+  const id = String(raw.id || '').trim();
+  const publicKey = sanitizeWgKeyString(raw.publicKey);
+  const v4 = String(raw.v4 || '').trim();
+  const v6 = String(raw.v6 || '').trim();
+  if (!/^[A-Za-z0-9_-]{4,64}$/.test(id) || !publicKey || !v4) return null;
+  const hostOctet = Number(raw.hostOctet);
+  return {
+    id,
+    name: String(raw.name || `peer-${id}`).trim().replace(/[\r\n]/g, '').slice(0, 40),
+    publicKey,
+    presharedKey: sanitizeWgKeyString(raw.presharedKey),
+    v4: v4.slice(0, 32),
+    v6: v6.slice(0, 64),
+    hostOctet: Number.isInteger(hostOctet) && hostOctet >= 2 && hostOctet <= 254 ? hostOctet : 0,
+    createdAt:
+      raw.createdAt && !Number.isNaN(Date.parse(raw.createdAt))
+        ? new Date(raw.createdAt).toISOString()
+        : new Date().toISOString(),
+  };
+}
+
+function normalizeVpsWgState(raw = {}, env = {}) {
+  const portCandidate = Number(raw?.listenPort || env.VPS_WG_PORT || 51820);
+  const listenPort =
+    Number.isInteger(portCandidate) && portCandidate >= 1 && portCandidate <= 65535 ? portCandidate : 51820;
+  const envPub = sanitizeWgKeyString(env.VPS_WG_PUBLIC_KEY || '');
+  const envPriv = sanitizeWgKeyString(env.VPS_WG_PRIVATE_KEY || '');
+  const serverPublicKey = envPub || sanitizeWgKeyString(raw?.serverPublicKey);
+  const serverPrivateKey = envPriv || sanitizeWgKeyString(raw?.serverPrivateKey);
+  const endpointHost = sanitizeDomainInput(raw?.endpointHost || env.VPS_WG_ENDPOINT || '');
+  const peers = Array.isArray(raw?.peers)
+    ? raw.peers.map(sanitizeVpsWgPeer).filter(Boolean).slice(0, MAX_VPS_WG_PEERS)
+    : [];
+  return {
+    serverPublicKey,
+    serverPrivateKey,
+    listenPort,
+    endpointHost,
+    subnetV4: '10.66.66.1/24',
+    subnetV6: 'fd66:66:66::1/64',
+    peers,
+  };
+}
+
+export async function loadVpsWgState(env = {}) {
+  let rawState = null;
+  let backend = '内存会话 (未绑定 KV/D1)';
+  let persistent = false;
+
+  if (env.DB && typeof env.DB.prepare === 'function') {
+    try {
+      const row = await env.DB.prepare('SELECT value FROM settings WHERE key = ?')
+        .bind('vps_wg_state')
+        .first();
+      backend = 'D1';
+      persistent = true;
+      if (row && row.value) rawState = JSON.parse(String(row.value));
+    } catch {
+      // ignore if settings table not initialized yet
+    }
+  }
+  if (!rawState && env.KV && typeof env.KV.get === 'function') {
+    try {
+      const raw = await env.KV.get('vps_wg_state');
+      if (!persistent) {
+        backend = 'KV';
+        persistent = true;
+      }
+      if (raw) rawState = JSON.parse(raw);
+    } catch {
+      // ignore
+    }
+  }
+  if (!persistent && !rawState && memoryVpsWgState) {
+    rawState = memoryVpsWgState;
+  }
+
+  return {
+    backend,
+    persistent,
+    state: normalizeVpsWgState(rawState || {}, env),
+  };
+}
+
+export async function saveVpsWgState(env = {}, nextState = {}) {
+  const clean = normalizeVpsWgState(nextState, env);
+  memoryVpsWgState = clean;
+  const serialized = JSON.stringify(clean);
+
+  if (env.DB && typeof env.DB.prepare === 'function') {
+    try {
+      await env.DB.prepare('CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT)').run();
+      await env.DB.prepare(
+        'INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value',
+      )
+        .bind('vps_wg_state', serialized)
+        .run();
+      return { backend: 'D1', persistent: true, state: clean };
+    } catch {
+      // fall through
+    }
+  }
+
+  if (env.KV && typeof env.KV.put === 'function') {
+    try {
+      await env.KV.put('vps_wg_state', serialized);
+      return { backend: 'KV', persistent: true, state: clean };
+    } catch {
+      // fall through
+    }
+  }
+
+  return { backend: '内存会话 (绑定 KV/Docker /data 卷可永久保存)', persistent: false, state: clean };
+}
+
+export async function resetVpsWgState(env = {}) {
+  memoryVpsWgState = null;
+  return saveVpsWgState(env, { serverPublicKey: '', serverPrivateKey: '', peers: [] });
+}
+
 /**
  * Perform real, live connection probes against KV and D1 database bindings.
  */

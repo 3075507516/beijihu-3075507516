@@ -334,11 +334,13 @@ export function buildNodes(cfg) {
       const exitRaw = regionExits[region.code] || '';
       const exitSpec = parseRegionExitSpec(exitRaw);
       const port = Number(p.port) || 443;
+      const isDirectPortMatch = prov.provider === 'cloudflare' && Number(cfg.directPort) > 0 && port === Number(cfg.directPort);
       const tls =
-        prov.provider === 'cloudflare' &&
-        (cfg.forceNoTls === true || (cfg.directTls === false && port === Number(cfg.directPort)))
+        prov.provider === 'cloudflare' && cfg.forceNoTls === true
           ? false
-          : !HTTP_PORTS.includes(port);
+          : isDirectPortMatch && typeof cfg.directTls === 'boolean'
+            ? cfg.directTls
+            : !HTTP_PORTS.includes(port);
       const indexStr = String(i + 1).padStart(2, '0');
       const landingTag = exitRaw ? `独立落地:${exitSpec.kind.toUpperCase()}` : p.note;
       const nodeWsPath = makeWsPath(region.code, exitRaw);

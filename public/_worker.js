@@ -1484,10 +1484,10 @@ async function createResilientTcpBridge({
       if (candidate.kind === "proxyip") {
         await maybeExpandProxyHost(candidate);
       }
-      const isNonCfDirect = !preferProxyOverCfIp && candidate.kind === "direct";
       const hasMore = candidateIndex < plan.length;
-      const stepDialTimeoutMs = hasMore ? isNonCfDirect ? Math.min(dialTimeoutMs, 4500) : Math.min(dialTimeoutMs, 3e3) : dialTimeoutMs;
-      const stepFirstByteTimeoutMs = hasMore && firstByteTimeoutMs > 0 ? isNonCfDirect ? Math.min(firstByteTimeoutMs, 4500) : Math.min(firstByteTimeoutMs, 2800) : firstByteTimeoutMs;
+      const isRegionalOrUpstream = candidate.scope === "region" || candidate.kind === "upstream";
+      const stepDialTimeoutMs = hasMore ? isRegionalOrUpstream ? Math.max(dialTimeoutMs, 4e3) : Math.min(dialTimeoutMs, 2500) : dialTimeoutMs;
+      const stepFirstByteTimeoutMs = hasMore && firstByteTimeoutMs > 0 ? isRegionalOrUpstream && firstByteTimeoutMs >= 1e3 ? Math.min(Math.max(firstByteTimeoutMs, 3500), 4500) : Math.min(firstByteTimeoutMs, 1800) : firstByteTimeoutMs;
       let dialed;
       try {
         dialed = await dialCandidate(candidate, stepDialTimeoutMs);
@@ -1551,6 +1551,10 @@ async function createResilientTcpBridge({
                 console.warn(`First-byte stall timeout (${candidate.kind} -> ${candidate.host || candidate.proxy?.host || ""}), failing over`);
                 reader.cancel().catch(() => {
                 });
+                try {
+                  reader.releaseLock();
+                } catch {
+                }
                 break;
               }
             } else {
@@ -2514,6 +2518,63 @@ var POPULAR_REGIONS = [
 var REGION_ALIASES = {
   UK: "GB"
 };
+var REGION_TIMEZONES = {
+  US: "America/New_York",
+  JP: "Asia/Tokyo",
+  SG: "Asia/Singapore",
+  HK: "Asia/Hong_Kong",
+  GB: "Europe/London",
+  EG: "Africa/Cairo",
+  DE: "Europe/Berlin",
+  KR: "Asia/Seoul",
+  TW: "Asia/Taipei",
+  NL: "Europe/Amsterdam",
+  CA: "America/Toronto",
+  AU: "Australia/Sydney",
+  GLOBAL: "UTC"
+};
+var TIMEZONE_OPTIONS = [
+  { value: "", label: "\u{1F310} \u81EA\u52A8\u5339\u914D\uFF08\u6309\u8282\u70B9\u843D\u5730\u5730\u533A / UTC\uFF09" },
+  { value: "Asia/Shanghai", label: "\u{1F1E8}\u{1F1F3} UTC+8 \xB7 Asia/Shanghai (\u5317\u4EAC/\u4E0A\u6D77)" },
+  { value: "Asia/Hong_Kong", label: "\u{1F1ED}\u{1F1F0} UTC+8 \xB7 Asia/Hong_Kong (\u9999\u6E2F)" },
+  { value: "Asia/Taipei", label: "\u{1F1F9}\u{1F1FC} UTC+8 \xB7 Asia/Taipei (\u53F0\u5317)" },
+  { value: "Asia/Singapore", label: "\u{1F1F8}\u{1F1EC} UTC+8 \xB7 Asia/Singapore (\u65B0\u52A0\u5761)" },
+  { value: "Asia/Tokyo", label: "\u{1F1EF}\u{1F1F5} UTC+9 \xB7 Asia/Tokyo (\u4E1C\u4EAC)" },
+  { value: "Asia/Seoul", label: "\u{1F1F0}\u{1F1F7} UTC+9 \xB7 Asia/Seoul (\u9996\u5C14)" },
+  { value: "America/New_York", label: "\u{1F1FA}\u{1F1F8} UTC-5/-4 \xB7 America/New_York (\u7F8E\u4E1C)" },
+  { value: "America/Los_Angeles", label: "\u{1F1FA}\u{1F1F8} UTC-8/-7 \xB7 America/Los_Angeles (\u7F8E\u897F)" },
+  { value: "America/Toronto", label: "\u{1F1E8}\u{1F1E6} UTC-5/-4 \xB7 America/Toronto (\u591A\u4F26\u591A)" },
+  { value: "Europe/London", label: "\u{1F1EC}\u{1F1E7} UTC+0/+1 \xB7 Europe/London (\u4F26\u6566)" },
+  { value: "Europe/Berlin", label: "\u{1F1E9}\u{1F1EA} UTC+1/+2 \xB7 Europe/Berlin (\u6CD5\u5170\u514B\u798F)" },
+  { value: "Europe/Amsterdam", label: "\u{1F1F3}\u{1F1F1} UTC+1/+2 \xB7 Europe/Amsterdam (\u963F\u59C6\u65AF\u7279\u4E39)" },
+  { value: "Africa/Cairo", label: "\u{1F1EA}\u{1F1EC} UTC+2/+3 \xB7 Africa/Cairo (\u5F00\u7F57)" },
+  { value: "Australia/Sydney", label: "\u{1F1E6}\u{1F1FA} UTC+10/+11 \xB7 Australia/Sydney (\u6089\u5C3C)" },
+  { value: "UTC", label: "\u{1F570}\uFE0F UTC+0 \xB7 \u534F\u8C03\u4E16\u754C\u65F6 (UTC)" }
+];
+function sanitizeTimezoneInput(raw) {
+  const s = String(raw || "").trim();
+  if (!s || /^auto$/i.test(s)) return "";
+  try {
+    const fmt = new Intl.DateTimeFormat("en-US", { timeZone: s });
+    return fmt.resolvedOptions().timeZone || s;
+  } catch {
+    return "";
+  }
+}
+function resolveEffectiveTimezone(timezoneSetting = "", regionCode = "") {
+  const clean = sanitizeTimezoneInput(timezoneSetting);
+  if (clean) return clean;
+  const cc = normalizeRegionCode(regionCode);
+  if (cc && REGION_TIMEZONES[cc]) return REGION_TIMEZONES[cc];
+  return "UTC";
+}
+function normalizeTlsMode(mode) {
+  const m = String(mode || "").trim().toLowerCase();
+  if (m === "tls" || m === "full" || m === "strict") return "tls";
+  if (m === "flexible") return "flexible";
+  if (m === "none" || m === "off" || m === "http") return "none";
+  return "auto";
+}
 var OFFICIAL_CF_PREFERRED_POOLS = {
   CT: {
     label: "\u4E2D\u56FD\u7535\u4FE1\u4F18\u9009",
@@ -2894,7 +2955,9 @@ var RUNTIME_SETTING_KEYS = [
   "tencentDomain",
   "tencentPreferredIPs",
   "aliyunDomain",
-  "aliyunPreferredIPs"
+  "aliyunPreferredIPs",
+  "timezone",
+  "tlsMode"
 ];
 function sanitizeDomainInput(raw) {
   const s = String(raw || "").trim();
@@ -2928,7 +2991,9 @@ async function loadRuntimeSettings(env = {}) {
     tencentDomain: sanitizeDomainInput(env.TENCENT_CDN_DOMAIN || ""),
     tencentPreferredIPs: String(env.TENCENT_CDN_IPS || "").trim(),
     aliyunDomain: sanitizeDomainInput(env.ALIYUN_CDN_DOMAIN || ""),
-    aliyunPreferredIPs: String(env.ALIYUN_CDN_IPS || "").trim()
+    aliyunPreferredIPs: String(env.ALIYUN_CDN_IPS || "").trim(),
+    timezone: sanitizeTimezoneInput(env.TIMEZONE || env.TZ || ""),
+    tlsMode: normalizeTlsMode(env.TLS_MODE || env.SSL_MODE || "auto")
   };
   let persisted = null;
   if (env.DB && typeof env.DB.prepare === "function") {
@@ -2963,6 +3028,10 @@ async function loadRuntimeSettings(env = {}) {
           base[k] = parseAvoidRegions(persisted[k]);
         } else if (k === "cdnMode") {
           base[k] = normalizeCdnMode(persisted[k]);
+        } else if (k === "timezone") {
+          base[k] = sanitizeTimezoneInput(persisted[k]);
+        } else if (k === "tlsMode") {
+          base[k] = normalizeTlsMode(persisted[k]);
         } else {
           base[k] = String(persisted[k]).trim();
         }
@@ -2988,6 +3057,10 @@ async function saveRuntimeSettings(env = {}, updates = {}) {
       next[k] = parseAvoidRegions(updates[k]);
     } else if (k === "cdnMode") {
       next[k] = normalizeCdnMode(updates[k]);
+    } else if (k === "timezone") {
+      next[k] = sanitizeTimezoneInput(updates[k]);
+    } else if (k === "tlsMode") {
+      next[k] = normalizeTlsMode(updates[k]);
     } else {
       next[k] = String(updates[k] ?? "").trim();
     }
@@ -3041,14 +3114,11 @@ function sanitizeWarpHistoryEntry(raw) {
   const endpoint = String(profile.endpoint || raw.endpoint || "engage.cloudflareclient.com:2408").trim().slice(0, 128);
   const createdAt = raw.createdAt && !Number.isNaN(Date.parse(raw.createdAt)) ? new Date(raw.createdAt).toISOString() : (/* @__PURE__ */ new Date()).toISOString();
   const updatedAt = raw.updatedAt && !Number.isNaN(Date.parse(raw.updatedAt)) ? new Date(raw.updatedAt).toISOString() : createdAt;
-  const kind = raw.kind === "vps-wg" ? "vps-wg" : "warp";
-  const presharedKey = String(profile.presharedKey || raw.presharedKey || "").trim().slice(0, 128);
   const rawId = String(raw.id || "").trim();
-  const id = /^[A-Za-z0-9_-]{4,64}$/.test(rawId) ? rawId : `${kind === "vps-wg" ? "vpswg" : "warp"}-${Date.parse(createdAt).toString(36)}-${v4.split("/")[0].replace(/[^0-9a-z]/gi, "").slice(-6) || "node"}`;
-  const label = String(raw.label || raw.name || (kind === "vps-wg" ? "\u5317\u6781\u72D0-VPS-WG" : region ? `\u5317\u6781\u72D0-WARP-${region}` : "\u5317\u6781\u72D0-WARP-Cloudflare")).trim().slice(0, 80);
+  const id = /^[A-Za-z0-9_-]{4,64}$/.test(rawId) ? rawId : `warp-${Date.parse(createdAt).toString(36)}-${v4.split("/")[0].replace(/[^0-9a-z]/gi, "").slice(-6) || "node"}`;
+  const label = String(raw.label || raw.name || (region ? `\u5317\u6781\u72D0-WARP-${region}` : "\u5317\u6781\u72D0-WARP-Cloudflare")).trim().slice(0, 80);
   return {
     id,
-    kind,
     label,
     createdAt,
     updatedAt,
@@ -3057,7 +3127,6 @@ function sanitizeWarpHistoryEntry(raw) {
       v4,
       v6,
       peerPublicKey,
-      ...presharedKey ? { presharedKey } : {},
       reserved,
       endpoint
     },
@@ -3172,6 +3241,110 @@ async function syncWarpHistory(env = {}, clientItems = []) {
   const current = await loadWarpHistory(env);
   const merged = mergeWarpHistoryLists(current.items, Array.isArray(clientItems) ? clientItems : []);
   return persistWarpHistory(env, merged);
+}
+var MAX_VPS_WG_PEERS = 50;
+var memoryVpsWgState = null;
+function sanitizeWgKeyString(val) {
+  const s = String(val || "").trim();
+  return /^[A-Za-z0-9+/=_-]{32,128}$/.test(s) ? s : "";
+}
+function sanitizeVpsWgPeer(raw) {
+  if (!raw || typeof raw !== "object") return null;
+  const id = String(raw.id || "").trim();
+  const publicKey = sanitizeWgKeyString(raw.publicKey);
+  const v4 = String(raw.v4 || "").trim();
+  const v6 = String(raw.v6 || "").trim();
+  if (!/^[A-Za-z0-9_-]{4,64}$/.test(id) || !publicKey || !v4) return null;
+  const hostOctet = Number(raw.hostOctet);
+  return {
+    id,
+    name: String(raw.name || `peer-${id}`).trim().replace(/[\r\n]/g, "").slice(0, 40),
+    publicKey,
+    presharedKey: sanitizeWgKeyString(raw.presharedKey),
+    v4: v4.slice(0, 32),
+    v6: v6.slice(0, 64),
+    hostOctet: Number.isInteger(hostOctet) && hostOctet >= 2 && hostOctet <= 254 ? hostOctet : 0,
+    createdAt: raw.createdAt && !Number.isNaN(Date.parse(raw.createdAt)) ? new Date(raw.createdAt).toISOString() : (/* @__PURE__ */ new Date()).toISOString()
+  };
+}
+function normalizeVpsWgState(raw = {}, env = {}) {
+  const portCandidate = Number(raw?.listenPort || env.VPS_WG_PORT || 51820);
+  const listenPort = Number.isInteger(portCandidate) && portCandidate >= 1 && portCandidate <= 65535 ? portCandidate : 51820;
+  const envPub = sanitizeWgKeyString(env.VPS_WG_PUBLIC_KEY || "");
+  const envPriv = sanitizeWgKeyString(env.VPS_WG_PRIVATE_KEY || "");
+  const serverPublicKey = envPub || sanitizeWgKeyString(raw?.serverPublicKey);
+  const serverPrivateKey = envPriv || sanitizeWgKeyString(raw?.serverPrivateKey);
+  const endpointHost = sanitizeDomainInput(raw?.endpointHost || env.VPS_WG_ENDPOINT || "");
+  const peers = Array.isArray(raw?.peers) ? raw.peers.map(sanitizeVpsWgPeer).filter(Boolean).slice(0, MAX_VPS_WG_PEERS) : [];
+  return {
+    serverPublicKey,
+    serverPrivateKey,
+    listenPort,
+    endpointHost,
+    subnetV4: "10.66.66.1/24",
+    subnetV6: "fd66:66:66::1/64",
+    peers
+  };
+}
+async function loadVpsWgState(env = {}) {
+  let rawState = null;
+  let backend = "\u5185\u5B58\u4F1A\u8BDD (\u672A\u7ED1\u5B9A KV/D1)";
+  let persistent = false;
+  if (env.DB && typeof env.DB.prepare === "function") {
+    try {
+      const row = await env.DB.prepare("SELECT value FROM settings WHERE key = ?").bind("vps_wg_state").first();
+      backend = "D1";
+      persistent = true;
+      if (row && row.value) rawState = JSON.parse(String(row.value));
+    } catch {
+    }
+  }
+  if (!rawState && env.KV && typeof env.KV.get === "function") {
+    try {
+      const raw = await env.KV.get("vps_wg_state");
+      if (!persistent) {
+        backend = "KV";
+        persistent = true;
+      }
+      if (raw) rawState = JSON.parse(raw);
+    } catch {
+    }
+  }
+  if (!persistent && !rawState && memoryVpsWgState) {
+    rawState = memoryVpsWgState;
+  }
+  return {
+    backend,
+    persistent,
+    state: normalizeVpsWgState(rawState || {}, env)
+  };
+}
+async function saveVpsWgState(env = {}, nextState = {}) {
+  const clean = normalizeVpsWgState(nextState, env);
+  memoryVpsWgState = clean;
+  const serialized = JSON.stringify(clean);
+  if (env.DB && typeof env.DB.prepare === "function") {
+    try {
+      await env.DB.prepare("CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT)").run();
+      await env.DB.prepare(
+        "INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value"
+      ).bind("vps_wg_state", serialized).run();
+      return { backend: "D1", persistent: true, state: clean };
+    } catch {
+    }
+  }
+  if (env.KV && typeof env.KV.put === "function") {
+    try {
+      await env.KV.put("vps_wg_state", serialized);
+      return { backend: "KV", persistent: true, state: clean };
+    } catch {
+    }
+  }
+  return { backend: "\u5185\u5B58\u4F1A\u8BDD (\u7ED1\u5B9A KV/Docker /data \u5377\u53EF\u6C38\u4E45\u4FDD\u5B58)", persistent: false, state: clean };
+}
+async function resetVpsWgState(env = {}) {
+  memoryVpsWgState = null;
+  return saveVpsWgState(env, { serverPublicKey: "", serverPrivateKey: "", peers: [] });
 }
 async function checkStorageHealth(env = {}, platform = "cloudflare") {
   const isDiskKv = Boolean(env.KV_FILE || env.DATA_DIR || platform === "docker");
@@ -3623,6 +3796,7 @@ function buildRegionWsPath(baseWsPath, regionCode, strictRegion = false, extraOp
   if (strictRegion) {
     path += "/strict=1";
   }
+  if (!path) path = "/";
   if (!path.startsWith("/")) path = `/${path}`;
   const finalQuery = omitEarlyData ? stripEarlyDataQuery(rawQuery) : rawQuery;
   return finalQuery ? `${path}?${finalQuery}` : path;
@@ -3738,7 +3912,7 @@ function escapeYaml(str) {
 function resolveEndpoints(cfg) {
   const rawPref = String(cfg.preferred || "").trim();
   if (/^(?:direct|host)$/i.test(rawPref)) {
-    const directPort = Number(cfg.directPort) || (cfg.directTls === false ? 80 : 443);
+    const directPort = Number(cfg.directPort) || 443;
     return [{ addr: cfg.host, port: directPort, note: "\u76F4\u8FDE\u5165\u53E3", tag: "stable" }];
   }
   if (cfg.randomPreferred) {
@@ -3750,10 +3924,6 @@ function resolveEndpoints(cfg) {
   }
   const preferred = parsePreferred(cfg.preferred);
   if (preferred.length) return preferred;
-  if (cfg.autoDirect) {
-    const directPort = Number(cfg.directPort) || (cfg.directTls === false ? 80 : 443);
-    return [{ addr: cfg.host, port: directPort, note: "\u76F4\u8FDE\u5F53\u524D\u5B9E\u4F8B", tag: "best" }];
-  }
   return DEFAULT_PREFERRED;
 }
 function resolveCdnProviderConfigs(cfg) {
@@ -3837,7 +4007,8 @@ function buildNodes(cfg) {
       const exitRaw = regionExits[region.code] || "";
       const exitSpec = parseRegionExitSpec(exitRaw);
       const port = Number(p.port) || 443;
-      const tls = prov.provider === "cloudflare" && cfg.directTls === false && port === Number(cfg.directPort) ? false : !HTTP_PORTS.includes(port);
+      const isDirectPortMatch = prov.provider === "cloudflare" && Number(cfg.directPort) > 0 && port === Number(cfg.directPort);
+      const tls = prov.provider === "cloudflare" && cfg.forceNoTls === true ? false : isDirectPortMatch && typeof cfg.directTls === "boolean" ? cfg.directTls : !HTTP_PORTS.includes(port);
       const indexStr = String(i + 1).padStart(2, "0");
       const landingTag = exitRaw ? `\u72EC\u7ACB\u843D\u5730:${exitSpec.kind.toUpperCase()}` : p.note;
       const nodeWsPath = makeWsPath(region.code, exitRaw);
@@ -4728,6 +4899,20 @@ function isHttpsRequest(request) {
   if (!request) return true;
   const proto = request.headers?.get("x-forwarded-proto");
   if (proto) return proto.split(",")[0].trim().toLowerCase() === "https";
+  const cfVisitor = request.headers?.get("cf-visitor");
+  if (cfVisitor) {
+    try {
+      const parsed = JSON.parse(cfVisitor);
+      if (parsed && parsed.scheme) return String(parsed.scheme).toLowerCase() === "https";
+    } catch {
+      if (/https/i.test(cfVisitor)) return true;
+    }
+  }
+  const forwarded = request.headers?.get("forwarded");
+  if (forwarded) {
+    const match = forwarded.match(/(?:^|[;,\s])proto=([a-z]+)/i);
+    if (match) return match[1].toLowerCase() === "https";
+  }
   try {
     return new URL(request.url).protocol === "https:";
   } catch {
@@ -6404,12 +6589,17 @@ function fromB64(value) {
   const binary = atob(padded);
   return Uint8Array.from(binary, (character) => character.charCodeAt(0));
 }
-async function generateKeyPair() {
+async function generateX25519KeyPair() {
   const pair = await crypto.subtle.generateKey({ name: "X25519" }, true, ["deriveBits"]);
   const pkcs8 = new Uint8Array(await crypto.subtle.exportKey("pkcs8", pair.privateKey));
   const privateKey = toB64(pkcs8.slice(-32));
   const publicKey = toB64(new Uint8Array(await crypto.subtle.exportKey("raw", pair.publicKey)));
   return { privateKey, publicKey };
+}
+function generatePresharedKey() {
+  const bytes = new Uint8Array(32);
+  crypto.getRandomValues(bytes);
+  return toB64(bytes);
 }
 async function registerWarp(publicKey) {
   const response = await fetch("https://api.cloudflareclient.com/v0a2158/reg", {
@@ -6508,13 +6698,24 @@ function buildVlessWssTls13Outbound({
   const cleanHost = String(host || "").trim() || "your-domain.example.com";
   const targetServer = String(server || "").trim() || cleanHost;
   const path = wsPath.startsWith("/") ? wsPath : `/${wsPath}`;
-  const out = {
+  const useTls = tls !== false;
+  return {
     type: "vless",
     tag,
     server: targetServer,
-    server_port: Number(port) || (tls ? 443 : 80),
+    server_port: Number(port) || (useTls ? 443 : 80),
     uuid: uuid || "00000000-0000-4000-8000-000000000000",
     ...includeDomainResolver && !isIpAddress(targetServer) ? { domain_resolver: "direct-dns" } : {},
+    ...useTls ? {
+      tls: {
+        enabled: true,
+        server_name: cleanHost,
+        alpn: ["http/1.1"],
+        min_version: "1.3",
+        utls: { enabled: true, fingerprint: "chrome" },
+        ...enableEch ? { ech: { enabled: true } } : {}
+      }
+    } : {},
     transport: {
       type: "ws",
       path,
@@ -6525,17 +6726,6 @@ function buildVlessWssTls13Outbound({
       } : {}
     }
   };
-  if (tls !== false) {
-    out.tls = {
-      enabled: true,
-      server_name: cleanHost,
-      alpn: ["http/1.1"],
-      min_version: "1.3",
-      utls: { enabled: true, fingerprint: "chrome" },
-      ...enableEch ? { ech: { enabled: true } } : {}
-    };
-  }
-  return out;
 }
 function buildChainedCountryExitOutbound(regionCode, regionExits = {}, baseDetourTag = "") {
   const raw = regionExits && regionExits[regionCode] || "";
@@ -6561,6 +6751,7 @@ function prepareWarpRoutingPlan({
   v4,
   v6,
   peerPublicKey,
+  presharedKey = "",
   endpoint,
   reserved,
   name,
@@ -6601,7 +6792,8 @@ function prepareWarpRoutingPlan({
     v4,
     v6,
     peerPublicKey,
-    reserved,
+    presharedKey: String(presharedKey || "").trim(),
+    reserved: Array.isArray(reserved) && reserved.length === 3 ? reserved : null,
     name,
     useDetour,
     attachEndpointDetour,
@@ -6636,9 +6828,10 @@ function buildModernProfile({
         address: plan.server,
         port: plan.serverPort,
         public_key: plan.peerPublicKey,
+        ...plan.presharedKey ? { pre_shared_key: plan.presharedKey } : {},
         allowed_ips: ["0.0.0.0/0", "::/0"],
         persistent_keepalive_interval: 25,
-        reserved: plan.reserved
+        ...plan.reserved ? { reserved: plan.reserved } : {}
       }
     ],
     ...!isIpAddress(plan.server) ? { domain_resolver: "direct-dns" } : {},
@@ -6801,7 +6994,8 @@ function buildWarpNekoboxConfig(renderProfile) {
     local_address: [plan.v4, plan.v6].filter(Boolean),
     private_key: plan.privateKey,
     peer_public_key: plan.peerPublicKey,
-    reserved: plan.reserved,
+    ...plan.presharedKey ? { pre_shared_key: plan.presharedKey } : {},
+    ...plan.reserved ? { reserved: plan.reserved } : {},
     mtu: 1280,
     ...plan.wgDetourTag ? { detour: plan.wgDetourTag } : {}
   };
@@ -6939,12 +7133,13 @@ function buildWarpV2rayngConfig(renderProfile) {
       peers: [
         {
           publicKey: plan.peerPublicKey,
+          ...plan.presharedKey ? { preSharedKey: plan.presharedKey } : {},
           allowedIPs: ["0.0.0.0/0", "::/0"],
           endpoint: `${plan.server}:${plan.serverPort}`,
           keepAlive: 25
         }
       ],
-      reserved: plan.reserved,
+      ...plan.reserved ? { reserved: plan.reserved } : {},
       mtu: 1280
     }
   };
@@ -7037,13 +7232,14 @@ function buildWarpV2rayngConfig(renderProfile) {
     2
   );
 }
-function buildShareLink({ privateKey, v4, v6, peerPublicKey, endpoint, reserved, name }) {
+function buildShareLink({ privateKey, v4, v6, peerPublicKey, presharedKey = "", endpoint, reserved, name }) {
   const { server, port } = splitEndpointHostPort(endpoint, 2408);
   const uriHost = server.includes(":") && !server.startsWith("[") ? `[${server}]` : server;
   const params = new URLSearchParams({
     address: [v4, v6].filter(Boolean).join(","),
     publickey: peerPublicKey,
-    reserved: reserved.join(","),
+    ...presharedKey ? { presharedkey: presharedKey } : {},
+    ...Array.isArray(reserved) && reserved.length === 3 ? { reserved: reserved.join(",") } : {},
     mtu: "1280"
   });
   return `wireguard://${encodeURIComponent(privateKey)}@${uriHost}:${port}/?${params.toString()}#${encodeURIComponent(name)}`;
@@ -7163,7 +7359,7 @@ function buildWarpProfileBundle(profile, options = {}) {
   };
 }
 async function generateWarpNode(options = {}) {
-  const { privateKey, publicKey } = await generateKeyPair();
+  const { privateKey, publicKey } = await generateX25519KeyPair();
   const registration = await registerWarp(publicKey);
   const config = registration?.config;
   const iface = config?.interface;
@@ -7182,6 +7378,154 @@ async function generateWarpNode(options = {}) {
     { privateKey, v4, v6, peerPublicKey, reserved },
     options
   );
+}
+function buildVpsWireGuardServerSetup(state = {}, latestPeer = null) {
+  const listenPort = Number(state.listenPort) || 51820;
+  const privLine = state.serverPrivateKey || "<\u66FF\u6362\u4E3A\u4F60\u7684_VPS_WireGuard_PrivateKey>";
+  const peers = Array.isArray(state.peers) ? state.peers : [];
+  const wg0Lines = [
+    "[Interface]",
+    `PrivateKey = ${privLine}`,
+    `Address = ${state.subnetV4 || "10.66.66.1/24"}, ${state.subnetV6 || "fd66:66:66::1/64"}`,
+    `ListenPort = ${listenPort}`,
+    "PostUp = sysctl -w net.ipv4.ip_forward=1 net.ipv6.conf.all.forwarding=1; iptables -A FORWARD -i %i -j ACCEPT; iptables -t nat -A POSTROUTING -o eth0 -j MASQUERADE",
+    "PostDown = iptables -D FORWARD -i %i -j ACCEPT; iptables -t nat -D POSTROUTING -o eth0 -j MASQUERADE",
+    ""
+  ];
+  for (const p of peers) {
+    wg0Lines.push(`# Peer: ${p.name || p.id}`);
+    wg0Lines.push("[Peer]");
+    wg0Lines.push(`PublicKey = ${p.publicKey}`);
+    if (p.presharedKey) wg0Lines.push(`PresharedKey = ${p.presharedKey}`);
+    wg0Lines.push(`AllowedIPs = ${[p.v4, p.v6].filter(Boolean).join(", ")}`);
+    wg0Lines.push("");
+  }
+  let wgAddPeerCmd = "";
+  if (latestPeer && latestPeer.publicKey) {
+    const allowed = [latestPeer.v4, latestPeer.v6].filter(Boolean).join(",");
+    wgAddPeerCmd = latestPeer.presharedKey ? `wg set wg0 peer ${latestPeer.publicKey} preshared-key <(echo '${latestPeer.presharedKey}') allowed-ips ${allowed}` : `wg set wg0 peer ${latestPeer.publicKey} allowed-ips ${allowed}`;
+  }
+  return {
+    wg0Conf: wg0Lines.join("\n"),
+    wgAddPeerCmd,
+    listenPort,
+    serverPublicKey: state.serverPublicKey || ""
+  };
+}
+async function registerVpsWireGuardPeer(state = {}, options = {}) {
+  let serverPrivateKey = String(state.serverPrivateKey || "").trim();
+  let serverPublicKey = String(state.serverPublicKey || "").trim();
+  if (!serverPublicKey) {
+    const serverKeys = await generateX25519KeyPair();
+    serverPrivateKey = serverKeys.privateKey;
+    serverPublicKey = serverKeys.publicKey;
+  }
+  const existingPeers = Array.isArray(state.peers) ? state.peers : [];
+  const usedOctets = new Set(
+    existingPeers.map((p) => {
+      if (Number(p.hostOctet) >= 2 && Number(p.hostOctet) <= 254) return Number(p.hostOctet);
+      const m = String(p.v4 || "").match(/10\.66\.66\.(\d+)/);
+      return m ? Number(m[1]) : 0;
+    })
+  );
+  let nextOctet = 0;
+  for (let o = 2; o <= 254; o++) {
+    if (!usedOctets.has(o)) {
+      nextOctet = o;
+      break;
+    }
+  }
+  if (!nextOctet) {
+    throw new Error("WireGuard \u5B50\u7F51 (10.66.66.2\u2013254) \u5DF2\u6EE1\uFF0C\u8BF7\u5148\u5220\u9664\u95F2\u7F6E Peer");
+  }
+  const clientKeys = await generateX25519KeyPair();
+  const presharedKey = generatePresharedKey();
+  const listenPort = Number(options.listenPort || state.listenPort) || 51820;
+  const endpointHost = String(options.endpointHost || state.endpointHost || options.defaultHost || "127.0.0.1").trim();
+  const uriHost = endpointHost.includes(":") && !endpointHost.startsWith("[") ? `[${endpointHost}]` : endpointHost;
+  const endpoint = `${uriHost}:${listenPort}`;
+  const peerNum = existingPeers.length + 1;
+  const cleanName = String(options.peerName || `bjh-vps-${peerNum}`).trim().replace(/[^A-Za-z0-9._\u4e00-\u9fa5-]/g, "-").slice(0, 32) || `bjh-vps-${peerNum}`;
+  const peerId = `vpswg-${Date.now().toString(36)}-${nextOctet}`;
+  const v4 = `10.66.66.${nextOctet}/32`;
+  const v6 = `fd66:66:66::${nextOctet}/128`;
+  const createdAt = (/* @__PURE__ */ new Date()).toISOString();
+  const storedPeer = {
+    id: peerId,
+    name: cleanName,
+    publicKey: clientKeys.publicKey,
+    presharedKey,
+    v4,
+    v6,
+    hostOctet: nextOctet,
+    createdAt
+  };
+  const nextState = {
+    serverPublicKey,
+    serverPrivateKey,
+    listenPort,
+    endpointHost,
+    subnetV4: state.subnetV4 || "10.66.66.1/24",
+    subnetV6: state.subnetV6 || "fd66:66:66::1/64",
+    peers: [storedPeer, ...existingPeers].slice(0, 50)
+  };
+  const wssTunnel = Boolean(options.wssTunnel);
+  const udpRelaySupported = options.udpRelaySupported !== false;
+  const tunnel = options.tunnel || null;
+  const region = normalizeRegionCode(options.region || "");
+  const renderProfile = {
+    privateKey: clientKeys.privateKey,
+    v4,
+    v6,
+    peerPublicKey: serverPublicKey,
+    presharedKey,
+    endpoint,
+    reserved: null,
+    name: `\u5317\u6781\u72D0-VPS-WG-${cleanName}`,
+    wssTunnel,
+    udpRelaySupported,
+    tunnel,
+    region,
+    strictRegion: Boolean(options.strictRegion),
+    avoidRegions: parseAvoidRegions(options.avoidRegions || []),
+    regionExits: options.regionExits || {}
+  };
+  const conf = buildConf(renderProfile);
+  const link = buildShareLink(renderProfile);
+  const serverSetup = buildVpsWireGuardServerSetup(nextState, storedPeer);
+  return {
+    nextState,
+    peer: storedPeer,
+    bundle: {
+      id: peerId,
+      name: renderProfile.name,
+      endpoint,
+      v4,
+      v6,
+      peerPublicKey: serverPublicKey,
+      clientPublicKey: clientKeys.publicKey,
+      privateKey: clientKeys.privateKey,
+      presharedKey,
+      wssTunnel,
+      udpRelaySupported,
+      confFileName: `bjh-vps-${nextOctet}.conf`,
+      zipFileName: `bjh-vps-${nextOctet}.zip`,
+      singboxFileName: `beijihu-vpswg-singbox-${nextOctet}.json`,
+      karingFileName: `beijihu-vpswg-karing-${nextOctet}.json`,
+      nekoboxFileName: `beijihu-vpswg-nekobox-${nextOctet}.json`,
+      v2rayngFileName: `beijihu-vpswg-v2rayng-${nextOctet}.json`,
+      conf,
+      wireguardConf: conf,
+      singbox: buildSingbox(renderProfile),
+      karing: buildWarpKaringConfig(renderProfile),
+      nekobox: buildWarpNekoboxConfig(renderProfile),
+      v2rayng: buildWarpV2rayngConfig(renderProfile),
+      link,
+      wireguardLink: link,
+      qrSvg: buildQrSvg(conf),
+      serverSetup
+    }
+  };
 }
 
 // src/html.js
@@ -7273,9 +7617,12 @@ function panelPage({
   subPrefix = "",
   runtimeSettings = {},
   storageHealth = {},
-  vpsWgCapabilities = null,
+  tlsDiagnostics = {},
+  routeDiagnostics = { ok: true, warnings: [] },
+  serverEpochMs = Date.now(),
   antiDetection = {},
   platform = "cloudflare",
+  tcpSupported = platform !== "vercel",
   udpRelaySupported = false
 }) {
   const effectiveHost = String(host || reqHost || "");
@@ -7286,15 +7633,11 @@ function panelPage({
   const kvHealth = storageHealth?.kv || { bound: false, ok: false, state: "unbound", kind: "KV \u5B58\u50A8", label: "\u672A\u7ED1\u5B9A\uFF08\u4F7F\u7528\u73AF\u5883\u53D8\u91CF/\u5185\u5B58\uFF09" };
   const dbHealth = storageHealth?.db || { bound: false, ok: false, state: "unbound", kind: "D1 \u6570\u636E\u5E93", label: "\u672A\u7ED1\u5B9A\uFF08\u53EF\u9009\uFF09" };
   const healthDotClass = (h) => h?.state === "connected" ? "dot-ok" : h?.state === "error" ? "dot-err" : "dot-idle";
-  const vpsCaps = vpsWgCapabilities || {
-    supported: Boolean(udpRelaySupported) && platform !== "cloudflare" && platform !== "vercel",
-    mode: platform === "cloudflare" || platform === "vercel" ? "unsupported" : "container",
-    statusText: "\u6B63\u5728\u63A2\u6D4B\u5F53\u524D\u5E73\u53F0 WireGuard \u80FD\u529B\u2026",
-    suggestedEndpoint: "",
-    effectivePublicKey: "",
-    config: { port: 51820, subnetPrefix: "10.66.66", iface: "wg0", registeredCount: 0 }
-  };
-  const vpsCfg = vpsCaps.config || {};
+  const activeTimezone = runtimeSettings.timezone || "";
+  const resolvedTz = resolveEffectiveTimezone(activeTimezone, runtimeSettings.warpRegion || "");
+  const tlsModeVal = runtimeSettings.tlsMode || "auto";
+  const tlsStatusText = tlsDiagnostics?.mismatchWarning ? `\u26A0\uFE0F ${tlsDiagnostics.mismatchWarning}` : `\u2705 ${tlsDiagnostics?.directTls === false ? `\u660E\u6587 HTTP/WS (\u7AEF\u53E3 ${tlsDiagnostics?.directPort || 80})` : `TLS 1.3 (\u7AEF\u53E3 ${tlsDiagnostics?.directPort || 443})`} \xB7 \u63A2\u6D4B\u6E90\u534F\u8BAE: ${String(tlsDiagnostics?.detectedProto || "https").toUpperCase()}`;
+  const routeStatusText = routeDiagnostics?.ok !== false ? `\u2705 \u8DEF\u7531\u65E0\u51B2\u7A81 (\u7BA1\u7406\u524D\u7F00: ${routeDiagnostics?.adminBase || base || "/"} \xB7 WS\u524D\u7F00: ${routeDiagnostics?.wsPrefix || "/"})` : `\u26A0\uFE0F ${(routeDiagnostics.warnings || []).join("\uFF1B")}`;
   return `<!doctype html>
 <html lang="zh-CN">
 <head>
@@ -7567,7 +7910,15 @@ body.theme-light .refresh-alert{background:#fffbeb;color:#92400e;border-color:#f
         <span class="pill active" onclick="filterRegion('ALL',this)">\u5168\u90E8</span>
       </div>
       <div id="nodeList" class="node-list">\u52A0\u8F7D\u4E2D\u2026</div>
-      <p class="help-note">\u9ED8\u8BA4\u5DF2\u4E3A VLESS / Shadowsocks \u5185\u7F6E <strong>10 \u4E2A Cloudflare \u4F18\u9009 IP</strong>\uFF08\u5F00\u542F\u4E0A\u65B9\u300C\u968F\u673A\u4F18\u9009\u300D\u540E\uFF0C\u4F1A\u5728\u6BCF\u6B21\u8BA2\u9605\u62C9\u53D6\u65F6\u6839\u636E\u7535\u4FE1/\u8054\u901A/\u79FB\u52A8/\u5168\u7403\u7F51\u7EDC\u52A8\u6001\u5206\u914D\u5B98\u65B9\u4F18\u9009 IP\uFF09\u3002\u5982\u9700\u5207\u6362\u5355\u4E2A\u56FD\u5BB6\u7684\u771F\u5B9E\u51FA\u7AD9 IP\uFF0C\u8BF7\u524D\u5F80\u300C\u{1F30D} \u56FD\u5BB6\u843D\u5730 IP \u5207\u6362\u300D\u7ED1\u5B9A\u8BE5\u56FD\u51FA\u53E3\u3002</p>
+      <div class="meta-item" style="margin-top:12px;border-color:${tcpSupported ? "rgba(16,185,129,0.45)" : "rgba(245,158,11,0.5)"};">
+        <div class="meta-label" style="color:${tcpSupported ? "var(--green)" : "var(--yellow)"};">
+          ${tcpSupported ? `\u2705 \u5F53\u524D\u5E73\u53F0 (${escapeHtml(String(platform).toUpperCase())}) \u652F\u6301\u4EA7\u751F\u6709\u6548 TCP \u771F\u8FDE\u63A5\u8282\u70B9` : "\u26A0\uFE0F \u5F53\u524D\u4E3A Vercel Serverless\uFF1A\u4EC5\u6258\u7BA1\u9762\u677F\u4E0E\u8BA2\u9605\uFF0C\u4E0D\u652F\u6301\u5165\u7AD9 TCP/WS \u96A7\u9053"}
+        </div>
+        <div style="font-size:12px;color:var(--muted);line-height:1.65;">
+          \u2022 <strong>\u652F\u6301\u4EA7\u751F\u6709\u6548 TCP \u8282\u70B9\u7684\u5E73\u53F0\uFF1A</strong><strong>Cloudflare Workers / Pages</strong>\u3001<strong>Docker / \u72EC\u7ACB VPS</strong>\u3001<strong>cloady.io / ClawCloud / Zeabur / Koyeb</strong>\u3001<strong>Render / Railway / Fly.io</strong>\u3001<strong>\u72EC\u89D2\u9CB8\u7B49 Node.js \u5BB9\u5668\u5E73\u53F0</strong>\uFF08\u975E CF \u5E73\u53F0\u672A\u8BBE\u7F6E <code>PREFERRED_IPS</code> \u65F6\u4F1A\u81EA\u52A8\u5207\u4E3A <code>direct</code> \u76F4\u8FDE\u672C\u673A\u57DF\u540D/IP\uFF0C\u907F\u514D\u8BEF\u8FDE CF Anycast \u5BFC\u81F4\u65E0\u771F\u8FDE\u63A5\uFF09\u3002<br>
+          \u2022 \u9ED8\u8BA4\u5DF2\u4E3A VLESS / Shadowsocks \u5185\u7F6E <strong>10 \u4E2A Cloudflare \u4F18\u9009 IP</strong>\uFF08\u5F00\u542F\u4E0A\u65B9\u300C\u968F\u673A\u4F18\u9009\u300D\u540E\u6309\u8FD0\u8425\u5546\u52A8\u6001\u4E0B\u53D1\uFF09\u3002\u5982\u9700\u5207\u6362\u5355\u4E2A\u56FD\u5BB6\u7684\u771F\u5B9E\u51FA\u7AD9 IP\uFF0C\u8BF7\u524D\u5F80\u300C\u{1F30D} \u56FD\u5BB6\u843D\u5730 IP \u5207\u6362\u300D\u7ED1\u5B9A\u8BE5\u56FD\u51FA\u53E3\u3002
+        </div>
+      </div>
     </div>
   </div>
 
@@ -7593,33 +7944,25 @@ body.theme-light .refresh-alert{background:#fffbeb;color:#92400e;border-color:#f
           <div class="meta-label">\u9636\u6BB5 2\uFF1ACloudflare CDN \u7A7F\u900F (cp.cloudflare.com)</div>
           <div class="meta-value" id="diagCfCdn">\u70B9\u51FB\u53F3\u4E0A\u89D2\u6309\u94AE\u68C0\u6D4B PROXYIP/NAT64 \u662F\u5426\u751F\u6548\u2026</div>
         </div>
+        <div class="meta-item">
+          <div class="meta-label">\u9636\u6BB5 3\uFF1A\u5168\u7403\u65F6\u533A\u4E0E\u534F\u8BAE\u65F6\u95F4\u6233\u6821\u9A8C</div>
+          <div class="meta-value" id="diagClockStatus" style="font-family:inherit;line-height:1.55;">\u2705 VLESS / Shadowsocks AEAD \u65E0\u65F6\u95F4\u6233\u7A97\u53E3\u9650\u5236\uFF0C\u5168\u7403\u65F6\u533A\u901A\u7528\uFF1B\u5F53\u524D\u751F\u6548\u65F6\u533A: <strong>${escapeHtml(resolvedTz)}</strong></div>
+        </div>
+        <div class="meta-item">
+          <div class="meta-label">\u9636\u6BB5 4\uFF1ASSL/TLS \u52A0\u5BC6\u6A21\u5F0F\u5339\u914D\u68C0\u6D4B</div>
+          <div class="meta-value" id="diagTlsStatus" style="font-family:inherit;line-height:1.55;color:${tlsDiagnostics?.mismatchWarning ? "var(--yellow)" : "var(--green)"};">${escapeHtml(tlsStatusText)}</div>
+        </div>
+        <div class="meta-item">
+          <div class="meta-label">\u9636\u6BB5 5\uFF1AWorker \u8DEF\u7531\u9694\u79BB\u4E0E\u524D\u7F00\u51B2\u7A81\u68C0\u6D4B</div>
+          <div class="meta-value" id="diagRouteStatus" style="font-family:inherit;line-height:1.55;color:${routeDiagnostics?.ok === false ? "var(--yellow)" : "var(--green)"};">${escapeHtml(routeStatusText)}</div>
+        </div>
       </div>
-      <p class="help-note">\u8BF4\u660E\uFF1A\u5728 v2rayNG / Karing / NekoBox / Clash \u4E2D\u51FA\u73B0\u300CTCP \u901A\u4F46\u771F\u8FDE\u63A5\u5931\u8D25(-1)\u300D\u5E38\u89C1\u539F\u56E0\u6709\u4E8C\uFF1A\u2460 <strong>\u9ED8\u8BA4\u57DF\u540D/SNI \u88AB\u5899</strong>\uFF08\u8BF7\u7ED1\u5B9A\u81EA\u5B9A\u4E49\u57DF\u540D + \u914D\u7F6E\u4F18\u9009 IP \u6216\u5F00\u542F ECH\uFF09\uFF1B\u2461 <strong>\u8BBF\u95EE\u4E86\u5957\u7528 Cloudflare CDN \u7684\u7F51\u7AD9</strong>\uFF08\u5982 ChatGPT / 1.1.1.1\uFF09\uFF0CWorkers \u76F4\u8FDE\u88AB CF \u62E6\u622A\uFF0C\u5FC5\u987B\u914D\u7F6E\u53EF\u7528\u7684 <code>PROXYIP</code> \u6216\u5F00\u542F <code>NAT64</code> \u515C\u5E95\u7A7F\u900F\u3002</p>
+      <p class="help-note">\u8BF4\u660E\uFF1A\u2460 <strong>VLESS / Shadowsocks AEAD \u4E0D\u5BF9\u65F6\u95F4\u6233\u52A0\u7A97\u53E3\u6821\u9A8C</strong>\uFF0C\u8DE8\u65F6\u533A\u4E0D\u4F1A\u65AD\u5F00\uFF0C\u4F46\u7CFB\u7EDF\u65F6\u5DEE\u8FC7\u5927\uFF08&gt;60s\uFF09\u4F1A\u5F71\u54CD TLS 1.3 \u8BC1\u4E66\u4E0E\u5730\u533A\u9632\u98CE\u63A7\uFF1B\u2461 \u82E5 SSL/TLS \u6A21\u5F0F\u4E0E\u53CD\u4EE3\u4E0D\u5339\u914D\uFF08\u5982 Cloudflare \u9009 <code>Flexible</code> \u800C\u6E90\u7AD9\u5F3A\u5236 HTTPS\uFF09\uFF0C\u4F1A\u9020\u6210\u91CD\u5B9A\u5411\u5FAA\u73AF\u6216\u771F\u8FDE\u63A5\u5931\u8D25\uFF1B\u2462 <strong>\u8BBF\u95EE\u5957 CF \u7AD9</strong>\uFF08\u5982 ChatGPT / 1.1.1.1\uFF09\u9700\u914D\u5408 <code>PROXYIP</code> \u6216 <code>NAT64</code>\u3002</p>
     </div>
 
     <div class="card">
       <div class="card-title">
-        <span>\u{1F4E1} \u652F\u6301\u751F\u6210\u771F\u8FDE\u63A5 TCP \u8282\u70B9\u7684\u8FD0\u884C\u5E73\u53F0\u4E0E\u9002\u914D\u8BF4\u660E</span>
-      </div>
-      <div class="meta-grid">
-        <div class="meta-item" style="border-color:rgba(16,185,129,0.45);">
-          <div class="meta-label">\u2705 Cloudflare Workers / Pages</div>
-          <div class="meta-value" style="font-family:inherit;line-height:1.65;">\u5B8C\u6574\u652F\u6301 <strong>VLESS / Shadowsocks (WS+TLS)</strong>\u3002\u9ED8\u8BA4\u4E0B\u53D1 10 \u4E2A CF \u4F18\u9009 IP\uFF08\u652F\u6301\u968F\u673A\u4F18\u9009 + ECH\uFF09\uFF1B\u8BBF\u95EE\u5957 CF \u7F51\u7AD9\u81EA\u52A8\u7ECF\u7531\u5185\u7F6E <code>PROXYIP</code> \u7A7F\u900F\uFF0C\u7ED1\u5B9A\u81EA\u5B9A\u4E49\u57DF\u540D\u540E\u5373\u53EF\u5927\u9646\u7A33\u5B9A\u771F\u8FDE\u63A5\u3002</div>
-        </div>
-        <div class="meta-item" style="border-color:rgba(99,102,241,0.45);">
-          <div class="meta-label">\u2705 Docker / VPS / cloady.io / ClawCloud / Railway / Render / Fly.io</div>
-          <div class="meta-value" style="font-family:inherit;line-height:1.65;">\u539F\u751F Node.js TCP \u96A7\u9053\uFF0C<strong>\u65E0\u9700 PROXYIP \u5373\u53EF\u76F4\u8FDE ChatGPT \u4E0E\u5168\u90E8\u7F51\u7AD9</strong>\uFF1B\u975E Cloudflare \u57DF\u540D\u81EA\u52A8\u76F4\u8FDE\u5F53\u524D\u5BB9\u5668\u5165\u53E3\uFF08\u652F\u6301\u81EA\u5EFA HTTPS/WSS \u4E0E\u660E\u6587 HTTP \u7AEF\u53E3\u8C03\u8BD5\uFF09\uFF0C\u5E76\u539F\u751F\u652F\u6301 <strong>VPS WireGuard \u4E00\u952E\u6CE8\u518C</strong>\u3002</div>
-        </div>
-        <div class="meta-item" style="border-color:rgba(245,158,11,0.45);">
-          <div class="meta-label">\u26A0\uFE0F Vercel Serverless\uFF08\u4EC5\u9762\u677F\u4E0E\u8BA2\u9605\u4E2D\u5FC3\uFF09</div>
-          <div class="meta-value" style="font-family:inherit;line-height:1.65;">Vercel \u65E0\u670D\u52A1\u5668\u51FD\u6570\u4E0D\u652F\u6301\u5165\u7AD9 WebSocket \u957F\u8FDE\u63A5\u96A7\u9053\uFF1B\u8BF7\u5C06\u5176\u4F5C\u4E3A\u9762\u677F\u4E0E <code>/sub</code> \u8BA2\u9605\u7F51\u5173\uFF0C\u5E76\u5728\u4E0B\u65B9\u300C\u81EA\u5B9A\u4E49\u57DF\u540D DOMAIN\u300D\u586B\u5165\u4F60\u7684 Workers / Docker \u5B9E\u4F8B\u57DF\u540D\u3002</div>
-        </div>
-      </div>
-    </div>
-
-    <div class="card">
-      <div class="card-title">
-        <span>\u2699\uFE0F \u5927\u9646\u4F18\u5316\u3001ECH\u3001\u968F\u673A\u4F18\u9009\u4E0E WebSocket \u8DEF\u5F84\u8BBE\u7F6E</span>
+        <span>\u2699\uFE0F \u5927\u9646\u4F18\u5316\u3001\u5168\u5C40\u65F6\u533A\u3001SSL/TLS \u6A21\u5F0F\u4E0E WebSocket \u8DEF\u5F84\u8BBE\u7F6E</span>
         <button class="btn-sm btn-primary" type="button" onclick="saveChinaSettings()">\u{1F4BE} \u4FDD\u5B58\u5E76\u5237\u65B0\u8282\u70B9</button>
       </div>
       <div class="meta-grid" style="margin-bottom:12px;">
@@ -7645,6 +7988,28 @@ body.theme-light .refresh-alert{background:#fffbeb;color:#92400e;border-color:#f
         <div class="meta-item">
           <div class="meta-label">NAT64 IPv6 \u81EA\u52A8\u7A7F\u900F\u515C\u5E95\uFF08\u65E0 PROXYIP \u65F6\u63A8\u8350\u5F00\u542F\uFF09</div>
           <input class="region-input" style="margin:0;" id="cfgNat64" type="text" placeholder="\u586B true \u542F\u7528\u9ED8\u8BA4\u524D\u7F00\uFF0C\u6216\u81EA\u5B9A\u4E49 IPv6 \u524D\u7F00" value="${escapeHtml(runtimeSettings.nat64 || "")}">
+        </div>
+      </div>
+      <div class="meta-grid" style="margin-bottom:12px;">
+        <div class="meta-item">
+          <div class="meta-label">\u{1F570}\uFE0F \u5168\u5C40\u65F6\u533A\u5207\u6362 (TIMEZONE\uFF0C\u786E\u4FDD\u5730\u533A TCP \u771F\u8FDE\u63A5\u4E0E\u65F6\u95F4\u540C\u6B65)</div>
+          <div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center;">
+            <select id="cfgTimezone" class="btn-sm" style="flex:1;min-width:200px;" onchange="onTimezoneChanged(this.value)">
+              ${TIMEZONE_OPTIONS.map((tz) => `<option value="${escapeHtml(tz.value)}" ${activeTimezone === tz.value ? "selected" : ""}>${escapeHtml(tz.label)}</option>`).join("")}
+            </select>
+            <button class="btn-sm" type="button" onclick="autoMatchRegionTimezone()">\u{1F504} \u6309\u5730\u533A\u81EA\u52A8\u5339\u914D\u65F6\u533A</button>
+          </div>
+          <div id="timezonePreview" class="help-note">\u5F53\u524D\u65F6\u533A (${escapeHtml(resolvedTz)})\uFF1A\u52A0\u8F7D\u4E2D\u2026</div>
+        </div>
+        <div class="meta-item">
+          <div class="meta-label">\u{1F512} SSL/TLS \u52A0\u5BC6\u6A21\u5F0F (TLS_MODE\uFF0C\u9632\u6B62 525/526/\u91CD\u5B9A\u5411\u5FAA\u73AF)</div>
+          <select id="cfgTlsMode" class="btn-sm" style="width:100%;">
+            <option value="auto" ${tlsModeVal === "auto" ? "selected" : ""}>\u{1F916} \u81EA\u52A8\u5339\u914D\uFF08HTTPS \u8D70 443 TLS\uFF1B\u76F4\u8FDE HTTP \u7AEF\u53E3\u81EA\u52A8\u514D TLS\uFF09</option>
+            <option value="tls" ${tlsModeVal === "tls" ? "selected" : ""}>\u{1F512} \u5F3A\u5236 Full / Full (Strict) TLS 443\uFF08\u6709\u8BC1\u4E66\u53CD\u4EE3 / CF \u63A8\u8350\uFF09</option>
+            <option value="flexible" ${tlsModeVal === "flexible" ? "selected" : ""}>\u26A0\uFE0F Cloudflare Flexible \u7075\u6D3B\u6A21\u5F0F\uFF08\u8FB9\u7F18 HTTPS \xB7 \u56DE\u6E90 HTTP\uFF09</option>
+            <option value="none" ${tlsModeVal === "none" ? "selected" : ""}>\u{1F310} \u660E\u6587 WebSocket \u65E0 TLS\uFF08\u7EAF HTTP \u7AEF\u53E3 / \u72EC\u89D2\u9CB8\u514D\u8BC1\u4E66\uFF09</option>
+          </select>
+          <div class="help-note">\u82E5\u5728 CF \u63A7\u5236\u53F0\u4F7F\u7528 Flexible \u800C\u6E90\u7AD9\u5F3A\u5236 HTTPS \u4F1A\u5BFC\u81F4\u91CD\u5B9A\u5411\u5FAA\u73AF\uFF1B\u5C0F\u9E21/\u72EC\u89D2\u9CB8\u5E73\u53F0\u76F4\u63A5\u7528\u5206\u914D\u7684 HTTP \u7AEF\u53E3\u65F6\u9009\u300C\u81EA\u52A8\u5339\u914D\u300D\u6216\u300C\u660E\u6587 WS\u300D\u3002</div>
         </div>
       </div>
       <div class="meta-item" style="margin-bottom:12px;">
@@ -7838,6 +8203,16 @@ body.theme-light .refresh-alert{background:#fffbeb;color:#92400e;border-color:#f
         </div>
       </details>
 
+      <div class="meta-item" style="margin-bottom:14px;border-color:${udpRelaySupported ? "rgba(16,185,129,0.5)" : "rgba(245,158,11,0.55)"};">
+        <div class="meta-label" style="color:${udpRelaySupported ? "var(--green)" : "var(--yellow)"};">
+          ${udpRelaySupported ? "\u2705 \u5F53\u524D\u5904\u4E8E\u652F\u6301\u539F\u751F UDP \u8F6C\u53D1\u7684 VPS / Docker \u8FD0\u884C\u65F6\uFF1AWireGuard \u8282\u70B9\u6307\u5B9A\u56FD\u5BB6\u843D\u5730 IP \u771F\u5B9E\u6709\u6548" : "\u26A0\uFE0F \u5B9E\u9A8C\u6027\u9009\u9879\u63D0\u793A\uFF1ACloudflare Workers/Pages \u53CA\u65E0 UDP \u5E73\u53F0 (\u5982 Vercel) \u9650\u5236"}
+        </div>
+        <div style="font-size:12.5px;line-height:1.75;color:var(--text);">
+          \u2022 <strong>\u90E8\u7F72\u5728 Cloudflare (Workers / Pages) \u4E0E\u4E0D\u9002\u914D\u5E73\u53F0\uFF08\u5982 Vercel\uFF09\u65F6\uFF1A</strong>\u7531\u4E8E\u5E73\u53F0\u7981\u6B62\u975E DNS \u51FA\u7AD9 UDP \u5957\u63A5\u5B57\uFF08\u6216\u4E0D\u652F\u6301\u957F\u8FDE\u63A5 WS\uFF09\uFF0C<strong>WireGuard \u539F\u751F\u94FE\u8DEF\u6307\u5B9A\u843D\u5730 IP \u4EC5\u4E3A\u5B9E\u9A8C\u6027\u9009\u9879\uFF0C\u4E0D\u4E00\u5B9A\u6709\u6548</strong>\u2014\u2014\u5BFC\u51FA\u7684\u539F\u751F <code>.conf</code> \u4ECD\u7531 WARP \u5C31\u8FD1\u51FA\u7AD9\uFF0C\u5B89\u5353\u5BA2\u6237\u7AEF\u9009\u62E9\u6307\u5B9A\u56FD\u5BB6\u540E\u5B9E\u9645\u901A\u8FC7 <code>VLESS + WS + TLS 1.3</code> \u51FA\u7AD9\u3002<br>
+          \u2022 <strong>\u90E8\u7F72\u5728\u72EC\u7ACB VPS / Docker (<code>server.mjs</code>\uFF0C\u542B\u539F\u751F UDP \u8F6C\u53D1) \u65F6\uFF1A</strong>WireGuard \u8282\u70B9\u7684\u6307\u5B9A\u56FD\u5BB6\u843D\u5730 IP <strong>\u771F\u5B9E\u6709\u6548</strong>\uFF01\u5177\u4F53\u64CD\u4F5C\uFF1A\u2460 \u5728\u300C\u{1F30D} \u56FD\u5BB6\u843D\u5730 IP \u5207\u6362\u300D\u4E3A\u76EE\u6807\u56FD\u586B\u5165 <strong>\u652F\u6301 UDP \u8F6C\u53D1\u7684 SOCKS5 \u8282\u70B9</strong>\uFF08<code>socks5://user:pass@ip:port</code>\uFF0C\u6216\u7531 VPS \u76F4\u8FDE\u51FA\u7AD9\uFF09\uFF1B\u2461 \u5728\u4E0A\u65B9\u9009\u4E2D\u76EE\u6807\u56FD\u5BB6\u5E76\u5F00\u542F <code>TLS + WebSocket</code> \u5C01\u88C5\uFF08\u786E\u4FDD\u9632\u706B\u5899/Nginx/Caddy \u5DF2\u6B63\u786E\u653E\u884C\u7AEF\u53E3\u4E0E WS Upgrade\uFF09\uFF1B\u2462 \u5BFC\u51FA <code>sing-box</code> / <code>Karing</code> / <code>NekoBox</code> JSON\uFF08VPS \u7AEF <code>nodeUdpConnect</code> \u81EA\u52A8\u627F\u63A5\u975E 53 \u7AEF\u53E3 WireGuard UDP \u6570\u636E\u62A5\u5E76\u4F18\u5148\u901A\u8FC7 IPv4 \u51FA\u53E3\u5B8C\u6210\u63E1\u624B\uFF09\u3002
+        </div>
+      </div>
+
       <details class="meta-item collapsible-sub" style="margin-bottom:14px;">
         <summary class="sub-summary" style="color:var(--accent);">
           <span>\u{1F4D8} \u4F7F\u7528\u8BF4\u660E\uFF1A\u5982\u4F55\u8BA9 WireGuard / \u65B0\u7248 sing-box \u771F\u6B63\u4F7F\u7528\u9009\u5B9A\u56FD\u5BB6\u843D\u5730 IP\uFF1F</span>
@@ -7849,60 +8224,6 @@ body.theme-light .refresh-alert{background:#fffbeb;color:#92400e;border-color:#f
           \u2022 \u4FEE\u590D\u4E86\u65E7\u7248\u628A WARP UDP \u5957\u8FDB\u56FD\u5BB6 VLESS WSS\uFF08\u9020\u6210\u56DE\u73AF\u6216\u56DE\u9000 Cloudflare WARP \u672C\u673A IP\u3001\u4E14 Cloudflare Workers \u4E0D\u652F\u6301 UDP \u8F6C\u53D1\uFF09\u7684\u95EE\u9898\uFF1B\u9009\u62E9\u6307\u5B9A\u56FD\u5BB6\u65F6\uFF0C\u5BFC\u51FA\u7684\u914D\u7F6E\u4F1A\u9ED8\u8BA4\u76F4\u8FDE\u5BF9\u5E94\u7684 <strong><code>\u5317\u6781\u72D0-WSS-TLS13-443-&lt;\u56FD\u5BB6\u4EE3\u7801&gt;</code></strong>\uFF08\u6216\u76F4\u8FDE\u4E0B\u4E32\u8054 <code>\u843D\u5730-&lt;\u56FD\u5BB6&gt;-\u51FA\u53E3</code>\uFF09\uFF0C\u771F\u6B63\u5207\u6362\u5230\u4F60\u5728 <strong>\u300C\u{1F30D} \u56FD\u5BB6\u843D\u5730 IP \u5207\u6362\u300D</strong> \u7ED1\u5B9A\u597D\u7684\u8BE5\u56FD\u51FA\u53E3 IP\uFF01<br>
           \u2022 \u4FEE\u590D\u4E86 <code>wg-doh</code> \u6307\u5411 <code>1.1.1.1</code> \u5728\u65E0 PROXYIP \u65F6\u88AB CF \u62E6\u622A\u5BFC\u81F4\u65E0\u7F51\u7684\u95EE\u9898\uFF0C\u73B0\u7EDF\u4E00\u5347\u7EA7\u4E3A <strong><code>8.8.8.8/dns-query</code></strong>\u3002<br>
           <strong>3. \u5B89\u5353\u591A\u5BA2\u6237\u7AEF\u72EC\u7ACB JSON \u652F\u6301\uFF1A</strong>\u4E0B\u65B9\u63D0\u4F9B <strong>sing-box / Karing / NekoBox / v2rayNG</strong> \u72EC\u7ACB\u663E\u793A\u9009\u533A\u4E0E\u4E00\u952E\u4E0B\u8F7D\uFF0C\u56DB\u79CD\u5BA2\u6237\u7AEF\u7ED3\u6784\u4E92\u4E0D\u6DF7\u6DC6\u3002
-        </div>
-      </details>
-
-      <details id="vpsWgSection" class="meta-item collapsible-sub" style="margin-bottom:14px;border-color:rgba(16,185,129,0.5);" open>
-        <summary class="sub-summary">
-          <span>\u{1F5A5}\uFE0F VPS / Docker WireGuard \u8282\u70B9\u4E00\u952E\u6CE8\u518C\uFF08Docker / cloady.io / VPS \u4E13\u5C5E\u589E\u5F3A\uFF09</span>
-          <span class="chev-hint"><span class="chev-open">\u6536\u8D77 \u25B4</span><span class="chev-close">\u5C55\u5F00 \u25BE</span></span>
-        </summary>
-        <div id="vpsWgStatusBanner" class="help-note" style="margin-top:0;margin-bottom:10px;color:${vpsCaps.supported ? "var(--green)" : "var(--yellow)"};font-weight:600;">
-          ${escapeHtml(vpsCaps.statusText || "")}
-        </div>
-        <div class="meta-grid" style="margin-bottom:10px;">
-          <div class="meta-item">
-            <div class="meta-label">VPS \u5BF9\u7AEF\u63A5\u5165\u5730\u5740 (Endpoint IP:\u7AEF\u53E3)</div>
-            <input class="region-input" style="margin:0;" id="vpsWgEndpoint" type="text" placeholder="\u81EA\u52A8\u63A2\u6D4B\u6216\u586B IP:51820 / wg.domain.com:51820" value="${escapeHtml(vpsCfg.endpoint || vpsCaps.suggestedEndpoint || "")}">
-          </div>
-          <div class="meta-item">
-            <div class="meta-label">VPS WireGuard \u670D\u52A1\u7AEF\u516C\u94A5 (PublicKey)</div>
-            <input class="region-input" style="margin:0;" id="vpsWgPublicKey" type="text" placeholder="\u7559\u7A7A\u5219\u70B9\u53F3\u4FA7\u300C\u521D\u59CB\u5316\u670D\u52A1\u7AEF\u300D\u6216\u300C\u4E00\u952E\u6CE8\u518C\u300D\u81EA\u52A8\u751F\u6210" value="${escapeHtml(vpsCfg.publicKey || vpsCaps.effectivePublicKey || "")}">
-          </div>
-          <div class="meta-item">
-            <div class="meta-label">\u76D1\u542C\u7AEF\u53E3 &amp; \u5185\u7F51\u7F51\u6BB5</div>
-            <div style="display:flex;gap:6px;">
-              <input class="region-input" style="margin:0;width:96px;" id="vpsWgPort" type="number" min="1" max="65535" value="${escapeHtml(vpsCfg.port || 51820)}" aria-label="WireGuard \u76D1\u542C\u7AEF\u53E3">
-              <input class="region-input" style="margin:0;flex:1;" id="vpsWgSubnet" type="text" placeholder="10.66.66" value="${escapeHtml(vpsCfg.subnetPrefix || "10.66.66")}" aria-label="\u5185\u7F51\u7F51\u6BB5\u524D\u7F00">
-            </div>
-          </div>
-          <div class="meta-item">
-            <div class="meta-label">\u5BA2\u6237\u7AEF\u5907\u6CE8\u540D\u79F0\uFF08\u53EF\u9009\uFF09</div>
-            <input class="region-input" style="margin:0;" id="vpsWgPeerName" type="text" placeholder="\u7559\u7A7A\u81EA\u52A8\u7F16\u53F7\uFF0C\u5982 \u5317\u6781\u72D0-VPS-WG-2">
-          </div>
-        </div>
-        <div style="display:flex;gap:14px;flex-wrap:wrap;margin-bottom:10px;">
-          <label style="display:flex;align-items:center;gap:6px;font-size:12.5px;cursor:pointer;">
-            <input type="checkbox" id="vpsWgWssTunnel" checked style="width:auto;">
-            <span>\u542F\u7528 Docker/VPS UDP-over-WSS TLS 1.3 (TCP 443) \u7A7F\u900F\uFF08<code>detour: \u5317\u6781\u72D0-VPS-WSS-TLS13-443</code>\uFF09</span>
-          </label>
-          <label style="display:flex;align-items:center;gap:6px;font-size:12.5px;cursor:pointer;">
-            <input type="checkbox" id="vpsWgUsePsk" checked style="width:auto;">
-            <span>\u9644\u5E26 256-bit PresharedKey\uFF08\u6297\u91CF\u5B50\u6293\u5305\u52A0\u56FA\uFF09</span>
-          </label>
-        </div>
-        <div class="sub-bar" style="margin-top:0;margin-bottom:8px;">
-          <button class="btn-sm btn-primary" type="button" onclick="registerVpsWg()">\u26A1 \u4E00\u952E\u6CE8\u518C VPS WireGuard \u8282\u70B9</button>
-          <button class="btn-sm" type="button" onclick="initVpsWgServer()">\u{1F511} \u521D\u59CB\u5316/\u751F\u6210\u670D\u52A1\u7AEF wg0.conf</button>
-          <button class="btn-sm" type="button" onclick="saveVpsWgConfig()">\u{1F4BE} \u4FDD\u5B58\u670D\u52A1\u7AEF\u53C2\u6570</button>
-        </div>
-        <div id="vpsWgOpMsg" class="help-note" style="margin-top:0;"></div>
-        <div id="vpsWgServerBox" style="display:none;margin-top:10px;">
-          <div class="meta-label" style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">
-            <span>\u5BBF\u4E3B\u673A VPS \u914D\u7F6E\u7247\u6BB5 / \u4E00\u952E\u5199\u5165\u547D\u4EE4\uFF08\u8BF7\u5230 VPS SSH \u4E2D\u6267\u884C\u6216\u8FFD\u52A0\u5230 <code>/etc/wireguard/wg0.conf</code>\uFF09</span>
-            <button class="btn-sm" type="button" onclick="copyText('vpsWgServerOutput')">\u{1F4CB} \u590D\u5236\u670D\u52A1\u7AEF\u7247\u6BB5</button>
-          </div>
-          <textarea id="vpsWgServerOutput" rows="6" readonly></textarea>
         </div>
       </details>
 
@@ -7968,6 +8289,111 @@ body.theme-light .refresh-alert{background:#fffbeb;color:#92400e;border-color:#f
         </div>
         <p class="help-note" style="margin-top:0;margin-bottom:10px;">\u6BCF\u6B21\u6CE8\u518C\u751F\u6210\u65B0 WARP \u8282\u70B9\u65F6\u4F1A\u81EA\u52A8\u8FFD\u52A0\u4FDD\u5B58\uFF08\u6700\u591A\u4FDD\u7559 30 \u6761\uFF09\uFF0C\u518D\u4E5F\u4E0D\u4F1A\u6E05\u7A7A\u5386\u53F2\u8001\u8282\u70B9\uFF01\u7ED1\u5B9A Cloudflare <code>KV</code> / <code>D1 \u6570\u636E\u5E93</code>\uFF08\u6216 Docker <code>/data</code>\uFF09\u540E\u81EA\u52A8\u8DE8\u8BBE\u5907\u4E91\u7AEF\u53CC\u5411\u540C\u6B65\u3002</p>
         <div id="warpHistoryList" class="node-list">\u6B63\u5728\u52A0\u8F7D\u5386\u53F2\u8BB0\u5F55\u2026</div>
+      </details>
+    </div>
+
+    <div class="card" id="vpsWgSection" style="border-color:${udpRelaySupported ? "rgba(16,185,129,0.5)" : "rgba(245,158,11,0.55)"};">
+      <div class="card-title">
+        <span>\u{1F5A5}\uFE0F VPS / Docker \u4E00\u952E\u6CE8\u518C\u81EA\u5EFA WireGuard \u8282\u70B9\uFF08X25519 + PSK + UDP Relay\uFF09</span>
+        <div class="sub-controls">
+          <button class="btn-sm" type="button" onclick="loadVpsWgState(true)">\u{1F504} \u5237\u65B0\u72B6\u6001</button>
+          <button class="btn-sm" type="button" onclick="resetVpsWgAll()">\u{1F5D1}\uFE0F \u91CD\u7F6E\u670D\u52A1\u7AEF\u5BC6\u94A5</button>
+        </div>
+      </div>
+
+      <div class="meta-item" style="margin-bottom:12px;border-color:${udpRelaySupported ? "rgba(16,185,129,0.45)" : "rgba(245,158,11,0.5)"};">
+        <div class="meta-label" style="color:${udpRelaySupported ? "var(--green)" : "var(--yellow)"};">
+          ${udpRelaySupported ? `\u2705 \u5F53\u524D\u8FD0\u884C\u5728\u652F\u6301\u539F\u751F UDP \u7684\u5E73\u53F0 (${escapeHtml(String(platform).toUpperCase())})\uFF1A\u53EF\u4E00\u952E\u6CE8\u518C VPS WireGuard \u8282\u70B9\u5E76\u751F\u6210 wg0.conf` : `\u26A0\uFE0F \u5F53\u524D\u5E73\u53F0 (${escapeHtml(String(platform).toUpperCase())}) \u4E0D\u652F\u6301\u51FA\u7AD9 UDP\uFF1A\u65E0\u6CD5\u542F\u7528 VPS \u4E00\u952E WireGuard\uFF0C\u8BF7\u6539\u7528 Docker / \u72EC\u7ACB VPS \u6216\u652F\u6301 UDP \u7684\u5BB9\u5668\u5E73\u53F0`}
+        </div>
+        <div id="vpsWgStatusBanner" style="font-size:12px;color:var(--muted);line-height:1.65;">
+          ${udpRelaySupported ? "\u70B9\u51FB\u4E0B\u65B9\u300C\u26A1 \u4E00\u952E\u6CE8\u518C VPS WireGuard \u8282\u70B9\u300D\u4F1A\u81EA\u52A8\u4E3A\u4F60\u7684\u670D\u52A1\u5668\u5206\u914D X25519 \u5BC6\u94A5\u5BF9\u3001PresharedKey \u4E0E\u552F\u4E00\u96A7\u9053\u5185\u7F51 IP\uFF0810.66.66.x/32\uFF09\uFF0C\u540C\u65F6\u8F93\u51FA\u5BA2\u6237\u7AEF .conf / \u56DB\u7AEF JSON\uFF08\u652F\u6301 WSS 443 \u5C01\u88C5\u7A7F\u8FC7 VPS UDP Relay\uFF09\u548C\u670D\u52A1\u7AEF wg0.conf \u90E8\u7F72\u547D\u4EE4\u3002" : "\u5728 Cloudflare Workers / Pages \u6216 Vercel Serverless \u4E0A\u8FD0\u884C\u65F6\u7981\u6B62\u53D1\u8D77\u666E\u901A UDP \u8FDE\u63A5\uFF0C\u56E0\u6B64\u4EC5\u4FDD\u7559\u4E0A\u65B9 Cloudflare WARP \u6CE8\u518C\u4E0E VLESS WSS \u591A\u56FD\u51FA\u7AD9\uFF1B\u90E8\u7F72\u5230 Docker / VPS \u540E\u8BE5\u533A\u57DF\u81EA\u52A8\u89E3\u9501\u3002"}
+        </div>
+      </div>
+
+      <div class="meta-grid" style="margin-bottom:12px;">
+        <div class="meta-item">
+          <div class="meta-label">\u8BBE\u5907\u5907\u6CE8\u540D\u79F0 (Peer Name)</div>
+          <input class="region-input" style="margin:0;" id="vpsWgPeerName" type="text" placeholder="\u4F8B\u5982 iphone-15 \u6216 home-router" value="bjh-device-1">
+        </div>
+        <div class="meta-item">
+          <div class="meta-label">\u670D\u52A1\u5668\u8FDE\u63A5\u5730\u5740 (\u516C\u7F51 IP \u6216\u57DF\u540D Endpoint)</div>
+          <input class="region-input" style="margin:0;" id="vpsWgEndpointHost" type="text" placeholder="\u4F8B\u5982 ${escapeHtml(effectiveHost)}" value="${escapeHtml(effectiveHost)}">
+        </div>
+        <div class="meta-item">
+          <div class="meta-label">WireGuard \u76D1\u542C\u7AEF\u53E3 (UDP Port)</div>
+          <input class="region-input" style="margin:0;" id="vpsWgListenPort" type="number" min="1" max="65535" value="51820">
+        </div>
+        <div class="meta-item">
+          <div class="meta-label">\u5DF2\u6709 VPS wg0 \u516C\u94A5\uFF08\u53EF\u9009\uFF0C\u7559\u7A7A\u81EA\u52A8\u751F\u6210\u670D\u52A1\u7AEF\u5BC6\u94A5\u5BF9\uFF09</div>
+          <input class="region-input" style="margin:0;" id="vpsWgCustomPub" type="text" placeholder="\u5982\u5DF2\u6709 wg0 \u53EF\u586B wg show wg0 public-key \u8F93\u51FA">
+        </div>
+      </div>
+
+      <div class="sub-bar" style="margin-bottom:12px;">
+        <label style="display:flex;align-items:center;gap:8px;font-size:13px;cursor:pointer;margin:0;flex:1;min-width:220px;">
+          <input type="checkbox" id="vpsWgWssTunnel" checked style="width:auto;">
+          <span>\u{1F512} \u56DB\u7AEF JSON \u540C\u65F6\u5C01\u88C5\u8D70 <code>VLESS WSS 443</code> + VPS <code>UDP Relay</code>\uFF08\u514D\u66B4\u9732 UDP 51820 \u9632\u5899\uFF09</span>
+        </label>
+        <button class="btn-sm btn-primary" type="button" onclick="registerVpsWgNode()">\u26A1 \u4E00\u952E\u6CE8\u518C VPS WireGuard \u8282\u70B9</button>
+      </div>
+
+      <div class="warp-result-grid" style="margin-bottom:14px;">
+        <div>
+          <textarea id="vpsWgConf" rows="9" readonly placeholder="\u70B9\u51FB\u4E0A\u65B9\u300C\u26A1 \u4E00\u952E\u6CE8\u518C VPS WireGuard \u8282\u70B9\u300D\u540E\u5728\u6B64\u751F\u6210\u4E13\u5C5E .conf \u914D\u7F6E\u6587\u4EF6\u2026"></textarea>
+          <div class="sub-bar">
+            <button class="btn-sm" type="button" onclick="copyText('vpsWgConf')">\u590D\u5236 .conf</button>
+            <button class="btn-sm" type="button" onclick="downloadVpsWgConf()">\u2B07\uFE0F \u4E0B\u8F7D .conf</button>
+            <button class="btn-sm" type="button" onclick="downloadVpsWgZip()">\u{1F4E6} \u4E0B\u8F7D .zip</button>
+            <button class="btn-sm" type="button" onclick="copyVpsWgLink()">\u590D\u5236 wireguard:// \u94FE\u63A5</button>
+          </div>
+        </div>
+        <div class="warp-qr-card">
+          <div class="meta-label">VPS WireGuard \u626B\u7801\u5BFC\u5165</div>
+          <img id="vpsWgQr" class="warp-qr" alt="VPS WireGuard \u4E8C\u7EF4\u7801" style="display:none;">
+          <p id="vpsWgQrNote" class="help-note">\u6CE8\u518C\u6210\u529F\u540E\u751F\u6210\u4E8C\u7EF4\u7801\uFF0C\u53EF\u7528\u5B98\u65B9 WireGuard App \u76F4\u63A5\u626B\u7801\u5BFC\u5165\u3002</p>
+        </div>
+      </div>
+
+      <details class="meta-item collapsible-sub" style="margin-bottom:14px;">
+        <summary class="sub-summary">
+          <span>\u{1F4F1} VPS WireGuard \xB7 \u56DB\u7AEF JSON \u72EC\u7ACB\u9009\u533A (sing-box / Karing / NekoBox / v2rayNG)</span>
+          <span class="chev-hint"><span class="chev-open">\u6536\u8D77 \u25B4</span><span class="chev-close">\u5C55\u5F00 \u25BE</span></span>
+        </summary>
+        <div id="vpsWgClientSelectorBar" class="client-selector-bar">
+          <button class="tab-btn active" type="button" data-client="singbox" onclick="selectVpsWgClientFormat('singbox', this)">sing-box</button>
+          <button class="tab-btn" type="button" data-client="karing" onclick="selectVpsWgClientFormat('karing', this)">Karing</button>
+          <button class="tab-btn" type="button" data-client="nekobox" onclick="selectVpsWgClientFormat('nekobox', this)">NekoBox</button>
+          <button class="tab-btn" type="button" data-client="v2rayng" onclick="selectVpsWgClientFormat('v2rayng', this)">v2rayNG</button>
+        </div>
+        <div class="sub-controls" style="margin-bottom:8px;">
+          <button class="btn-sm" type="button" onclick="downloadActiveVpsWgClientJson()">\u2B07\uFE0F \u4E0B\u8F7D\u5F53\u524D JSON</button>
+          <button class="btn-sm btn-primary" type="button" onclick="copyText('vpsWgClientViewer')">\u{1F4CB} \u590D\u5236\u5F53\u524D JSON</button>
+        </div>
+        <textarea id="vpsWgClientViewer" rows="12" readonly>\u4E00\u952E\u6CE8\u518C VPS WireGuard \u8282\u70B9\u540E\u5728\u6B64\u751F\u6210\u56DB\u6B3E\u5B89\u5353\u5BA2\u6237\u7AEF\u4E13\u5C5E\u914D\u7F6E\u3002</textarea>
+      </details>
+
+      <details class="meta-item collapsible-sub" style="margin-bottom:14px;">
+        <summary class="sub-summary">
+          <span>\u{1F6E0}\uFE0F \u670D\u52A1\u7AEF /etc/wireguard/wg0.conf \u4E0E\u589E\u91CF wg set \u751F\u6548\u547D\u4EE4\uFF08\u590D\u5236\u5230 VPS \u6267\u884C\uFF09</span>
+          <span class="chev-hint"><span class="chev-open">\u6536\u8D77 \u25B4</span><span class="chev-close">\u5C55\u5F00 \u25BE</span></span>
+        </summary>
+        <div class="sub-controls" style="margin-bottom:8px;">
+          <button class="btn-sm" type="button" onclick="copyText('vpsWgAddCmd')">\u590D\u5236\u589E\u91CF wg set \u547D\u4EE4</button>
+          <button class="btn-sm btn-primary" type="button" onclick="copyText('vpsWgServerConf')">\u590D\u5236\u5B8C\u6574 wg0.conf</button>
+        </div>
+        <div class="meta-label">\u5DF2\u8FD0\u884C wg0 \u65F6\u76F4\u63A5\u8FFD\u52A0\u65B0\u8BBE\u5907\u547D\u4EE4\uFF1A</div>
+        <input class="region-input" id="vpsWgAddCmd" type="text" readonly placeholder="\u6CE8\u518C\u8BBE\u5907\u540E\u751F\u6210 wg set wg0 peer ... \u547D\u4EE4">
+        <div class="meta-label">\u5168\u65B0 VPS \u5B8C\u6574 /etc/wireguard/wg0.conf \u6A21\u677F\uFF1A</div>
+        <textarea id="vpsWgServerConf" rows="9" readonly placeholder="\u6CE8\u518C\u8BBE\u5907\u540E\u81EA\u52A8\u6C47\u603B\u6240\u6709 Peer \u751F\u6210\u5B8C\u6574 wg0.conf"></textarea>
+        <p class="help-note">Docker \u90E8\u7F72\u65F6\u8BF7\u786E\u4FDD\u5BBF\u4E3B\u673A\u6216 WireGuard \u5BB9\u5668\u653E\u884C UDP \u7AEF\u53E3\uFF08\u5982 <code>-p 51820:51820/udp</code>\uFF09\uFF1B\u82E5\u5F00\u542F\u4E86\u4E0A\u65B9\u7684 WSS 443 \u5C01\u88C5\uFF0C\u5BA2\u6237\u7AEF\u7ECF\u7531 443 HTTPS \u96A7\u9053\u63A5\u5165\u672C\u670D\u52A1\uFF0C\u518D\u7531\u672C\u673A <code>nodeUdpConnect</code> \u4E2D\u7EE7\u5230 <code>51820/udp</code>\u3002</p>
+      </details>
+
+      <details class="meta-item collapsible-sub" open>
+        <summary class="sub-summary">
+          <span>\u{1F4CB} \u5DF2\u6CE8\u518C\u7684 VPS WireGuard \u8BBE\u5907\u5217\u8868 (Peers)</span>
+          <span class="chev-hint"><span class="chev-open">\u6536\u8D77 \u25B4</span><span class="chev-close">\u5C55\u5F00 \u25BE</span></span>
+        </summary>
+        <div id="vpsWgPeerList" class="node-list">\u6B63\u5728\u8BFB\u53D6\u8BBE\u5907\u5217\u8868\u2026</div>
       </details>
     </div>
   </div>
@@ -8072,13 +8498,19 @@ body.theme-light .refresh-alert{background:#fffbeb;color:#92400e;border-color:#f
         <div class="meta-item"><div class="meta-label">\u4E25\u683C\u9501\u533A\u9632\u6CC4\u9732 (STRICT_REGION)</div><div class="meta-value">${antiDetection.strictRegion ? "\u2705 \u5DF2\u5F00\u542F\uFF08\u7981\u6B62\u8DE8\u533A\u56DE\u9000\uFF09" : "\u81EA\u52A8\u6545\u969C\u8F6C\u79FB\uFF08\u672A\u901A\u65F6\u56DE\u9000\u515C\u5E95\uFF09"}</div></div>
       </div>
       <div style="font-size:13px;line-height:1.85;color:var(--text);">
-        <p><strong>\u{1F680} \u591A\u5E73\u53F0\u771F\u8FDE\u63A5\u80FD\u529B\u4E0E Docker \u5DE5\u4F5C\u6D41\u8BF4\u660E\uFF1A</strong><br>
-        \u2022 <strong>Cloudflare Workers / Pages</strong>\uFF1A\u652F\u6301 <strong>VLESS</strong> \u4E0E <strong>Shadowsocks</strong>\uFF08\u5DF2\u53BB\u6389 Trojan \u751F\u6210\uFF09\uFF0C\u652F\u6301\u81EA\u5B9A\u4E49 <code>WS_PATH</code>\uFF08\u5982 <code>/vless</code>\uFF09\u3001<strong>ECH \u5F00\u5173</strong>\u3001<strong>\u4E00\u952E\u300C\u968F\u673A\u4F18\u9009\u300D</strong>\u300110 \u4E2A\u5185\u7F6E <code>PROXYIP</code> \u7A7F\u900F\u4E0E 12 \u56FD\u843D\u5730\u51FA\u7AD9\u3002<br>
-        \u2022 <strong>Docker / Docker Compose (+ Caddy) / cloady.io / ClawCloud / Zeabur / Railway / Render / Fly.io / VPS</strong>\uFF1A\u539F\u751F <code>node server.mjs</code> \u4E0E <code>nodeConnect</code> \u76F4\u8FDE\uFF0C<strong>\u65E0\u9700 PROXYIP</strong> \u5373\u53EF\u771F\u8FDE\u63A5\u6240\u6709\u7F51\u7AD9\uFF0C\u975E CF \u57DF\u540D\u81EA\u52A8\u76F4\u8FDE\u5F53\u524D\u5B9E\u4F8B\uFF0C\u5E76\u652F\u6301 <strong>VPS WireGuard \u4E00\u952E\u6CE8\u518C</strong>\uFF08\u6302\u8F7D <code>/data</code> \u5377\u6C38\u4E45\u4FDD\u5B58\uFF09\u3002\u5185\u7F6E GitHub Actions \u81EA\u52A8\u6784\u5EFA\u591A\u67B6\u6784\u955C\u50CF <code>ghcr.io/&lt;\u7528\u6237\u540D&gt;/&lt;\u4ED3\u5E93\u540D&gt;:latest</code>\uFF0C\u5728 <code>cloady.io</code> \u7B49\u5E73\u53F0\u53EF\u76F4\u63A5\u7C98\u8D34\u955C\u50CF\u540D\u4E00\u952E\u90E8\u7F72\uFF0C\u5F00\u653E <code>8787</code> \u7AEF\u53E3\u4E0E <code>/healthz</code> \u5065\u5EB7\u68C0\u67E5\u3002<br>
-        \u2022 <strong>Vercel</strong>\uFF1A\u6258\u7BA1\u63A7\u5236\u53F0\u4E0E <code>/sub/&lt;UUID&gt;</code> \u8BA2\u9605\u4E2D\u5FC3\uFF08\u9700\u914D\u5408 Workers \u6216 Docker/cloady.io \u96A7\u9053\u57DF\u540D\uFF09\u3002</p>
-        <p style="margin-top:8px;"><strong>\u{1F4F1} \u5B89\u5353\u7AEF JSON \u5BFC\u5165\u4E0E KV/\u6570\u636E\u5E93\u5FC5\u9009\u8BF4\u660E\uFF1A</strong><br>
-        \u2022 <strong>Karing / NekoBox / v2rayNG / sing-box</strong> \u7684 JSON \u6587\u4EF6\u683C\u5F0F\u4E92\u4E0D\u76F8\u540C\uFF0C\u672C\u9762\u677F\u5DF2\u4E25\u683C\u5206\u533A\u5206\u6587\u4EF6\u8F93\u51FA\uFF0C\u8BF7\u52FF\u6DF7\u7528\u3002<br>
-        \u2022 <strong>KV / D1 \u6570\u636E\u5E93\u8BF4\u660E\uFF1A</strong>\u901A\u8FC7\u73AF\u5883\u53D8\u91CF\u914D\u7F6E\u65F6<strong>\u65E0\u9700 KV/\u6570\u636E\u5E93</strong>\uFF1B\u82E5\u8981\u5728\u7F51\u9875\u7AEF<strong>\u5728\u7EBF\u4FDD\u5B58\u843D\u5730\u56FD\u5BB6 IP\u3001WARP \u907F\u5F00\u56FD\u5BB6\u3001ECH/\u968F\u673A\u4F18\u9009\u8BBE\u7F6E\uFF0C\u6216\u8DE8\u8BBE\u5907\u540C\u6B65 WireGuard \u5386\u53F2\u8BB0\u5F55</strong>\uFF0C\u8BF7\u7ED1\u5B9A Cloudflare <code>KV</code> \u6216 <code>D1 \u6570\u636E\u5E93 (DB)</code>\uFF08Docker \u5BB9\u5668\u6302\u8F7D <code>/data</code> \u5373\u53EF\uFF09\u3002</p>
+        <p><strong>\u{1F680} \u652F\u6301\u4EA7\u751F\u6709\u6548 TCP \u8282\u70B9\u7684\u9002\u914D\u5E73\u53F0\u4E00\u89C8\uFF1A</strong><br>
+        \u2022 <strong>Cloudflare Workers / Pages</strong>\uFF1A\u2705 \u5B8C\u6574\u652F\u6301 <strong>VLESS / Shadowsocks TCP \u771F\u8FDE\u63A5</strong>\uFF08\u5DF2\u4FEE\u590D <code>_routes.json</code>\u3001<code>Sec-WebSocket-Protocol</code>\u3001\u8DEF\u7531\u9694\u79BB\u4E0E 10 \u4E2A\u4F18\u9009 IP\uFF09\u3002<em>WireGuard \u6307\u5B9A\u843D\u5730 IP \u5728 CF \u4EC5\u4E3A\u5B9E\u9A8C\u6027\u9009\u9879\uFF08\u5E73\u53F0\u7981\u6B62\u666E\u901A UDP\uFF09</em>\u3002<br>
+        \u2022 <strong>\u72EC\u7ACB VPS / Docker / Docker Compose (+ Caddy / Nginx)</strong>\uFF1A\u2705 \u5B8C\u6574\u652F\u6301 <strong>TCP \u8282\u70B9\u76F4\u8FDE + \u539F\u751F UDP Relay + \u4E00\u952E\u6CE8\u518C VPS WireGuard \u8282\u70B9</strong>\uFF08\u672A\u914D <code>PREFERRED_IPS</code> \u65F6\u81EA\u52A8\u76F4\u8FDE\u539F\u57DF\u540D/IP\uFF0C\u65E0\u9700\u627E PROXYIP\uFF09\u3002<br>
+        \u2022 <strong>cloady.io / ClawCloud / Zeabur / Koyeb / Render / Railway / Fly.io</strong>\uFF1A\u2705 \u652F\u6301 <strong>TCP \u8282\u70B9\u76F4\u8FDE</strong>\uFF08\u975E CF \u8BBF\u95EE\u81EA\u52A8\u8D70 <code>direct</code>\uFF1B\u652F\u6301\u7C98\u8D34 Docker \u955C\u50CF\u540D <code>ghcr.io/&lt;\u7528\u6237\u540D&gt;/&lt;\u4ED3\u5E93\u540D&gt;:latest</code> \u4E00\u952E\u8FD0\u884C\uFF0C\u5BB9\u5668 <code>/data</code> \u5DF2\u5F00\u653E\u975E root \u5199\u5165\u6743\u9650\uFF09\u3002<br>
+        \u2022 <strong>\u72EC\u89D2\u9CB8\u5E73\u53F0\u7B49\u5C0F\u578B\u670D\u52A1\u5668</strong>\uFF1A\u2705 \u652F\u6301 <strong>TCP \u8282\u70B9\u76F4\u8FDE</strong>\uFF08Node.js 20/22 \u8FD0\u884C <code>npm start</code>\uFF0C\u81EA\u52A8\u5339\u914D\u5206\u914D\u7AEF\u53E3\u4E0E <code>TLS_MODE</code>\uFF09\u3002<br>
+        \u2022 <strong>Vercel Serverless</strong>\uFF1A\u274C <strong>\u4E0D\u652F\u6301\u4EA7\u751F TCP/WS \u4EE3\u7406\u8282\u70B9</strong>\uFF08Serverless \u65E0\u957F\u8FDE\u63A5 WS/UDP\uFF09\uFF0C\u4EC5\u6258\u7BA1\u7BA1\u7406\u9762\u677F\u4E0E <code>/sub/&lt;UUID&gt;</code> \u8BA2\u9605\u4E2D\u5FC3\u3002</p>
+        <p style="margin-top:8px;"><strong>\u{1F433} GitHub Actions \u81EA\u52A8\u6784\u5EFA Docker \u955C\u50CF + cloady.io \u4E00\u952E\u7C98\u8D34\u540D\u79F0\u90E8\u7F72\u6D41\u7A0B\uFF1A</strong><br>
+        1. Fork \u6216\u63A8\u9001\u672C\u4ED3\u5E93\u5230\u4F60\u7684 GitHub\uFF1B\u8FDB\u5165\u4ED3\u5E93\u9876\u90E8 <strong>Actions</strong> \u2192 \u5DE6\u4FA7\u9009\u62E9 <strong>\u300CBuild and Publish Docker Image\u300D</strong> \u2192 \u70B9\u51FB\u53F3\u4E0A\u89D2 <strong>Run workflow</strong>\uFF08\u4ED3\u5E93\u5DF2\u5185\u7F6E\u591A\u67B6\u6784 <code>linux/amd64</code> + <code>linux/arm64</code> \u6784\u5EFA\uFF0C\u6BCF\u6B21\u63A8\u9001\u4EE3\u7801\u6216\u624B\u52A8\u70B9\u51FB\u90FD\u4F1A\u81EA\u52A8\u53D1\u7248\u5230 GHCR\uFF0C\u4E14\u5DF2\u4FEE\u590D\u65E0 lockfile \u65F6 <code>npm ci</code> \u5931\u8D25\u7684\u95EE\u9898\uFF09\u3002<br>
+        2. <strong>\u6700\u5173\u952E\u4E00\u6B65\uFF08\u89E3\u51B3 cloady.io / ClawCloud \u62C9\u53D6\u955C\u50CF\u5931\u8D25\uFF09\uFF1A</strong>\u6253\u5F00 GitHub \u4E3B\u9875\u53F3\u4FA7 <strong>Packages</strong> \u2192 \u70B9\u8FDB\u751F\u6210\u7684\u5305 \u2192 <strong>Package settings \u2192 Change visibility \u2192 \u8BBE\u4E3A Public\uFF08\u516C\u5F00\uFF09</strong>\uFF01\u79C1\u6709\u955C\u50CF\u4F1A\u5BFC\u81F4 <code>cloady.io</code> \u62A5\u62C9\u53D6\u6743\u9650\u9519\u8BEF/\u8D85\u65F6\u3002<br>
+        3. \u590D\u5236\u955C\u50CF\u540D\uFF1A<code>ghcr.io/\u4F60\u7684github\u7528\u6237\u540D/\u4ED3\u5E93\u540D:latest</code>\uFF08\u52A1\u5FC5\u5168\u90E8\u5C0F\u5199\uFF09\uFF0C\u76F4\u63A5\u7C98\u8D34\u5230 <code>cloady.io</code> / <code>ClawCloud</code> / <code>Zeabur</code> / <code>1Panel</code> \u7684 Docker \u955C\u50CF\u8F93\u5165\u6846\uFF0C\u7AEF\u53E3\u586B <code>8787</code>\uFF0C\u73AF\u5883\u53D8\u91CF\u586B\u5165 <code>UUID</code>\u3001<code>PASSWORD</code>\uFF08\u5EFA\u8BAE\u52A0 <code>PREFERRED_IPS=direct</code>\uFF0C\u5982\u9700\u7528\u5E73\u53F0\u81EA\u5E26 HTTPS \u57DF\u540D\u53EF\u4FDD\u6301 <code>TLS_MODE=auto</code> \u6216 <code>tls</code>\uFF09\u3002</p>
+        <p style="margin-top:8px;"><strong>\u{1F570}\uFE0F \u5168\u5C40\u65F6\u533A\u3001SSL/TLS \u5339\u914D\u4E0E\u72EC\u89D2\u9CB8\u5E73\u53F0 4 \u6B65\u90E8\u7F72\uFF1A</strong><br>
+        \u2022 <strong>\u534F\u8BAE\u65F6\u95F4\u6233\uFF1A</strong>VLESS \u4E0E Shadowsocks AEAD \u4E0D\u4F9D\u8D56\u65F6\u95F4\u6233\u6821\u9A8C\uFF0C\u5168\u7403\u4EFB\u610F\u65F6\u533A\u5747\u53EF\u76F4\u63A5\u771F\u8FDE\u63A5\uFF1B\u5728\u300C\u{1F1E8}\u{1F1F3} \u5927\u9646\u4F18\u9009\u300D\u6216\u300C\u2699\uFE0F \u8BBE\u7F6E\u300D\u4E2D\u5207\u6362\u65F6\u533A\u53EF\u540C\u6B65\u6821\u51C6\u65F6\u95F4\u3002<br>
+        \u2022 <strong>\u72EC\u89D2\u9CB8\u5E73\u53F0\u90E8\u7F72\uFF1A</strong>\u2460 \u9009 Node.js 20/22 \u73AF\u5883\u5E76\u4E0A\u4F20/\u62C9\u53D6\u4EE3\u7801\uFF1B\u2461 \u8BBE\u73AF\u5883\u53D8\u91CF <code>UUID</code>\u3001<code>PASSWORD</code>\u3001<code>PREFERRED_IPS=direct</code>\u3001<code>DATA_DIR=./data</code>\u3001<code>DEPLOY_PLATFORM=docker</code>\uFF1B\u2462 \u6784\u5EFA\u547D\u4EE4 <code>npm install --omit=dev</code>\uFF0C\u542F\u52A8\u547D\u4EE4 <code>npm start</code>\uFF1B\u2463 \u6709 HTTPS \u57DF\u540D\u8BBE <code>TLS_MODE=tls</code>\uFF0C\u4EC5\u5E73\u53F0 HTTP \u7AEF\u53E3\u8BBE <code>TLS_MODE=auto</code> \u6216 <code>none</code>\uFF0C\u767B\u5F55\u540E\u8FDB\u300C\u771F\u8FDE\u63A5\u8BCA\u65AD\u300D\u6838\u9A8C\u3002</p>
       </div>
     </div>
 
@@ -8096,17 +8528,17 @@ body.theme-light .refresh-alert{background:#fffbeb;color:#92400e;border-color:#f
           <tbody>
             <tr style="border-bottom:1px solid var(--border);">
               <td style="padding:8px 10px;font-weight:600;">\u4F20\u8F93\u4E0E\u6297\u963B\u65AD</td>
-              <td style="padding:8px 10px;">\u539F\u751F UDP 2408 \u6781\u6613\u88AB\u9650\u901F\u963B\u65AD\uFF0C\u5927\u9646\u63A8\u8350\u5BFC\u51FA <strong>sing-box / Karing / NekoBox / v2rayNG JSON</strong> \u8D70 TCP 443 WSS</td>
-              <td style="padding:8px 10px;"><strong>\u6781\u5F3A</strong>\uFF1ACloudflare / \u817E\u8BAF\u4E91 / \u963F\u91CC\u4E91 CDN HTTPS \u4F2A\u88C5 + ECH \u9690\u85CF SNI + \u968F\u673A\u4F18\u9009</td>
+              <td style="padding:8px 10px;">\u539F\u751F UDP 2408 \u6781\u6613\u88AB\u9650\u901F\u963B\u65AD\uFF1BCF/\u4E0D\u9002\u914D\u5E73\u53F0\u6307\u5B9A\u843D\u5730\u4EC5\u4E3A\u5B9E\u9A8C\u6027\u9009\u9879\uFF1B<strong>VPS \u4E0A\u914D\u5408 WSS/UDP Relay \u771F\u6B63\u6709\u6548</strong></td>
+              <td style="padding:8px 10px;"><strong>\u6781\u5F3A</strong>\uFF1ACloudflare / \u817E\u8BAF\u4E91 / \u963F\u91CC\u4E91 CDN HTTPS \u4F2A\u88C5 + ECH \u9690\u85CF SNI + \u968F\u673A\u4F18\u9009 + \u5168\u7403\u4EFB\u610F\u65F6\u533A\u771F\u8FDE\u63A5</td>
             </tr>
             <tr style="border-bottom:1px solid var(--border);">
               <td style="padding:8px 10px;font-weight:600;">\u591A\u56FD\u7EAF\u51C0\u843D\u5730 IP</td>
-              <td style="padding:8px 10px;">\u9700\u9009\u4E2D\u300C\u{1F30D} WARP \u8282\u70B9\u843D\u5730\u56FD\u5BB6/\u5730\u533A\u9009\u62E9\u300D\u540E\u5BFC\u51FA\u5BF9\u5E94 JSON \u76F4\u8FDE\u8BE5\u56FD VLESS WSS \u51FA\u53E3</td>
+              <td style="padding:8px 10px;">VPS \u90E8\u7F72\u65F6\u6709\u6548\uFF1BCF \u4E0B\u9009\u4E2D\u300C\u{1F30D} WARP \u8282\u70B9\u843D\u5730\u56FD\u5BB6/\u5730\u533A\u9009\u62E9\u300D\u5BFC\u51FA\u7684 JSON \u4F1A\u5207\u6362\u81F3 VLESS WSS \u51FA\u53E3</td>
               <td style="padding:8px 10px;"><strong>\u539F\u751F\u652F\u6301 12 \u56FD</strong>\u72EC\u7ACB\u4F4F\u5B85 SOCKS5/HTTP/PROXYIP \u7CBE\u786E\u51FA\u7AD9</td>
             </tr>
             <tr>
               <td style="padding:8px 10px;font-weight:600;">\u9009\u578B\u5EFA\u8BAE</td>
-              <td style="padding:8px 10px;">\u6D77\u5916\u4F4E\u5EF6\u8FDF/\u7701\u7535\u7EED\u822A\uFF1B\u5927\u9646\u8BF7\u914D\u5408\u9762\u677F JSON \u5BA2\u6237\u7AEF\u5BFC\u5165</td>
+              <td style="padding:8px 10px;">\u6D77\u5916\u4F4E\u5EF6\u8FDF/\u7701\u7535\u7EED\u822A\uFF1BVPS \u4E0A\u53EF\u642D\u914D WSS \u9690\u85CF\u6E90\u7AD9\u5E76\u5207\u533A</td>
               <td style="padding:8px 10px;"><strong>\u4E2D\u56FD\u5927\u9646\u4E3B\u529B\u7A7F\u5899\u3001ChatGPT/TikTok \u89E3\u9501\u3001\u56FA\u5B9A\u56FD\u5BB6 IP \u9996\u9009</strong></td>
             </tr>
           </tbody>
@@ -8118,11 +8550,21 @@ body.theme-light .refresh-alert{background:#fffbeb;color:#92400e;border-color:#f
   <!-- TAB 6: SETTINGS -->
   <div id="tab-settings" class="tab-content" style="display:none;">
     <div class="card">
-      <div class="card-title">\u2699\uFE0F \u9762\u677F\u8BBE\u7F6E</div>
+      <div class="card-title">\u2699\uFE0F \u9762\u677F\u8BBE\u7F6E\u4E0E\u65F6\u533A\u6821\u51C6</div>
       <div class="uuid-hint" style="margin:0 0 20px;padding:0;border:0;">
         <div>\u5F53\u524D\u8282\u70B9 UUID\uFF1A<code>${escapeHtml(uuid)}</code>\u3002\u5982\u9700\u66F4\u6362\uFF0C\u8BF7\u751F\u6210\u540E\u5728\u6258\u7BA1\u5E73\u53F0\u66F4\u65B0\u52A0\u5BC6\u53D8\u91CF <code>UUID</code> \u5E76\u91CD\u65B0\u90E8\u7F72\u3002</div>
         <div class="uuid-tools"><input id="newUuid" type="text" readonly aria-label="\u65B0\u751F\u6210\u7684 UUID"><button class="btn-sm" type="button" onclick="generatePanelUuid()">\u751F\u6210 UUID</button><button class="btn-sm" type="button" onclick="copyPanelUuid()">\u590D\u5236 UUID</button></div>
         <div class="help-note">\u6B64\u5904\u751F\u6210\u4E0D\u4F1A\u7ACB\u5373\u8F6E\u6362\u670D\u52A1\u7AEF UUID\uFF0C\u907F\u514D\u5F53\u524D\u8282\u70B9\u548C\u8BA2\u9605\u7A81\u7136\u5931\u6548\u3002</div>
+      </div>
+      <div style="max-width:480px;margin-bottom:22px;">
+        <div class="meta-label">\u5168\u5C40\u65F6\u533A\u5FEB\u901F\u8BBE\u5B9A\uFF08\u8DE8\u8BBE\u5907\u6301\u4E45\u5316\u540C\u6B65\uFF09</div>
+        <div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:6px;">
+          <select id="settingsTimezone" class="btn-sm" style="flex:1;min-width:210px;" onchange="syncTimezoneFromSettings(this.value)">
+            ${TIMEZONE_OPTIONS.map((tz) => `<option value="${escapeHtml(tz.value)}" ${activeTimezone === tz.value ? "selected" : ""}>${escapeHtml(tz.label)}</option>`).join("")}
+          </select>
+          <button class="btn-sm btn-primary" type="button" onclick="saveTimezoneQuick()">\u{1F4BE} \u4FDD\u5B58\u65F6\u533A</button>
+        </div>
+        <div class="help-note">\u5207\u6362\u540E\u5373\u65F6\u66F4\u65B0\u5386\u53F2\u65F6\u95F4\u663E\u793A\u3001\u5BFC\u51FA ZIP \u65F6\u95F4\u6233\u53CA\u5730\u533A\u51FA\u53E3\u771F\u8FDE\u63A5\u65F6\u533A\u4E0A\u4E0B\u6587\u3002</div>
       </div>
       <div style="max-width:400px;">
         <div class="meta-label">\u5728\u7EBF\u4FEE\u6539\u9762\u677F\u5BC6\u7801</div>
@@ -8147,10 +8589,15 @@ const RAW_WS_PATH=${JSON.stringify(wsPath || "/?ed=2560")};
 const TEST_WS_PATH=RAW_WS_PATH.startsWith('/')?RAW_WS_PATH:('/'+RAW_WS_PATH);
 const SUB_PREFIX=${JSON.stringify(subPrefix)};
 const WARP_REGIONS=${JSON.stringify(POPULAR_REGIONS)};
+const REGION_TIMEZONES=${JSON.stringify(REGION_TIMEZONES)};
+const SERVER_CLOCK_OFFSET_MS=${Number(serverEpochMs || Date.now())} - Date.now();
+const DEPLOY_PLATFORM=${JSON.stringify(String(platform || "cloudflare"))};
+const TCP_SUPPORTED=${Boolean(tcpSupported)};
+const UDP_RELAY_SUPPORTED=${Boolean(udpRelaySupported)};
 const WARP_AVOID_PRESETS=['CN','HK','MO','TW','RU','US','JP','SG','KR','DE','GB'];
 const WARP_HISTORY_STORAGE_KEY='bjh-warp-history-v1';
-const VPS_WG_CAPS_INIT=${JSON.stringify(vpsCaps)};
 
+let activeTimezoneSetting=${JSON.stringify(runtimeSettings.timezone || "")};
 let selectedWarpRegion=${JSON.stringify(runtimeSettings.warpRegion || "")};
 let avoidWarpRegions=${JSON.stringify(runtimeSettings.warpAvoidRegions || [])};
 let lastWarpProfile = null;
@@ -8560,6 +9007,10 @@ function incNonceLE(n){for(let i=0;i<n.length;i++){n[i]=(n[i]+1)&0xff;if(n[i]!==
 async function ssDeriveKey(salt,usage){const ikm=await crypto.subtle.importKey('raw',hexToBytes(SS_KEY_HEX),'HKDF',false,['deriveKey']);return crypto.subtle.deriveKey({name:'HKDF',hash:'SHA-1',salt,info:new TextEncoder().encode('ss-subkey')},ikm,{name:'AES-GCM',length:128},false,[usage]);}
 
 async function runWsProbe({ nodePath, proto, onResult }){
+  if(!TCP_SUPPORTED){
+    onResult(false,'\u26A0\uFE0F \u5F53\u524D\u5E73\u53F0 (' + DEPLOY_PLATFORM + ') \u4E0D\u652F\u6301\u5165\u7AD9 WebSocket \u96A7\u9053\uFF0C\u8BF7\u90E8\u7F72\u5230 Workers / Docker / VPS \u8FDB\u884C\u771F\u8FDE\u63A5\u6D4B\u901F');
+    return;
+  }
   const wsUrl=new URL(nodePath.startsWith('/')?nodePath:('/'+nodePath),location.href);
   wsUrl.protocol=location.protocol==='https:'?'wss:':'ws:';
   const startedAt=performance.now();
@@ -8660,13 +9111,91 @@ async function testTunnel(idx){
 }
 function testAllLatency(){document.querySelectorAll('#nodeList .node-card').forEach((el)=>{const idx=el.dataset.idx;if(idx!==undefined)testTunnel(Number(idx));});}
 
+function resolveActiveTimezone(){
+  if(activeTimezoneSetting) return activeTimezoneSetting;
+  const code = (selectedWarpRegion || (currentRegionFilter !== 'ALL' ? currentRegionFilter : '') || '').toUpperCase();
+  return REGION_TIMEZONES[code] || Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC';
+}
+
+function formatDateInActiveTz(isoOrDate){
+  const tz = resolveActiveTimezone();
+  const d = isoOrDate ? new Date(isoOrDate) : new Date();
+  if(Number.isNaN(d.getTime())) return '\u672A\u77E5\u65F6\u95F4';
+  try{
+    return new Intl.DateTimeFormat('zh-CN', {
+      timeZone: tz,
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+      hour: '2-digit',
+      minute: '2-digit',
+      second: '2-digit',
+      hour12: false,
+    }).format(d) + ' (' + tz + ')';
+  }catch{
+    return d.toLocaleString('zh-CN', { hour12: false });
+  }
+}
+
+function updateTimezonePreview(){
+  const tz = resolveActiveTimezone();
+  const prev = document.getElementById('timezonePreview');
+  const skewSec = Math.round(Math.abs(SERVER_CLOCK_OFFSET_MS) / 1000);
+  if(prev){
+    prev.textContent = '\u751F\u6548\u65F6\u533A ' + tz + ' \xB7 \u5F53\u524D\u65F6\u95F4: ' + formatDateInActiveTz(Date.now() + SERVER_CLOCK_OFFSET_MS) + '\uFF08\u7AEF\u4E91\u65F6\u5DEE\u7EA6 ' + skewSec + 's\uFF09';
+  }
+}
+
+function syncTimezoneSelectors(val){
+  activeTimezoneSetting = val || '';
+  const a = document.getElementById('cfgTimezone');
+  const b = document.getElementById('settingsTimezone');
+  if(a && a.value !== activeTimezoneSetting) a.value = activeTimezoneSetting;
+  if(b && b.value !== activeTimezoneSetting) b.value = activeTimezoneSetting;
+  updateTimezonePreview();
+  renderWarpHistory();
+}
+
+function onTimezoneChanged(val){ syncTimezoneSelectors(val); }
+function syncTimezoneFromSettings(val){ syncTimezoneSelectors(val); }
+
+function autoMatchRegionTimezone(){
+  const regionCode = (selectedWarpRegion || (currentRegionFilter !== 'ALL' ? currentRegionFilter : '') || '').toUpperCase();
+  const matched = REGION_TIMEZONES[regionCode] || '';
+  syncTimezoneSelectors(matched);
+  showToast(matched ? ('\u5DF2\u5339\u914D\u5730\u533A ' + regionCode + ' \u65F6\u533A\uFF1A' + matched + '\uFF08\u70B9\u51FB\u4FDD\u5B58\u751F\u6548\uFF09') : '\u5DF2\u5207\u6362\u4E3A\u6309\u8282\u70B9\u5730\u533A/\u6D4F\u89C8\u5668\u81EA\u52A8\u5339\u914D');
+}
+
+async function saveTimezoneQuick(){
+  const tz = document.getElementById('settingsTimezone')?.value ?? activeTimezoneSetting;
+  syncTimezoneSelectors(tz);
+  try{
+    const res = await fetch('${base}/api/settings', {
+      method: 'POST',
+      headers: {'content-type': 'application/json'},
+      body: JSON.stringify({ timezone: tz }),
+    });
+    const d = await res.json();
+    if(d.ok){
+      showToast('\u5DF2\u4FDD\u5B58\u5168\u5C40\u65F6\u533A\uFF1A' + (tz || '\u81EA\u52A8\u5339\u914D') + '\uFF08\u5B58\u50A8\u4E8E ' + d.backend + '\uFF09');
+    }else{
+      showToast(d.error || '\u4FDD\u5B58\u65F6\u533A\u5931\u8D25');
+    }
+  }catch(e){
+    showToast('\u4FDD\u5B58\u65F6\u533A\u5F02\u5E38: ' + e.message);
+  }
+}
+
 async function runTrueConnDiag(){
   const gEl = document.getElementById('diagGstatic');
   const cEl = document.getElementById('diagCfCdn');
+  const clkEl = document.getElementById('diagClockStatus');
+  const tlsEl = document.getElementById('diagTlsStatus');
+  const rtEl = document.getElementById('diagRouteStatus');
   if(gEl){ gEl.style.color='var(--muted)'; gEl.textContent='\u5B9E\u6D4B\u4E2D\u2026'; }
   if(cEl){ cEl.style.color='var(--muted)'; cEl.textContent='\u5B9E\u6D4B\u4E2D\u2026'; }
   try{
-    const res = await fetch('${base}/api/diag');
+    const res = await fetch('${base}/api/diag?region=' + encodeURIComponent(selectedWarpRegion || ''));
     const d = await res.json();
     const g = d.directGstatic || {};
     const c = d.cfCdnCheck || {};
@@ -8679,6 +9208,27 @@ async function runTrueConnDiag(){
       cEl.textContent = c.ok
         ? ('\u2705 \u5DF2\u7A7F\u900F CF CDN (HTTP ' + c.statusCode + ' via ' + c.via + ' ' + (c.viaTarget || '') + ', ' + c.latencyMs + 'ms)')
         : ('\u26A0\uFE0F \u672A\u7A7F\u900F CF CDN\uFF08\u9700\u914D\u7F6E PROXYIP \u6216\u5F00\u542F NAT64\uFF09: ' + (c.error || ''));
+    }
+    if(clkEl){
+      const skewMs = d.serverEpochMs ? Math.abs(Date.now() - Number(d.serverEpochMs)) : 0;
+      const tzLabel = d.effectiveTimezone || resolveActiveTimezone();
+      clkEl.style.color = skewMs > 60000 ? 'var(--yellow)' : 'var(--green)';
+      clkEl.textContent = (skewMs > 60000 ? '\u26A0\uFE0F \u65F6\u5DEE\u504F\u5927 (' + Math.round(skewMs / 1000) + 's\uFF0C\u5EFA\u8BAE\u6821\u65F6) \xB7 ' : '\u2705 \u65F6\u5DEE\u6B63\u5E38 (' + Math.round(skewMs / 1000) + 's) \xB7 ') +
+        'VLESS/SS \u5168\u7403\u65F6\u533A\u901A\u7528 \xB7 \u5F53\u524D\u65F6\u533A: ' + tzLabel;
+    }
+    if(tlsEl && d.tlsDiagnostics){
+      const td = d.tlsDiagnostics;
+      tlsEl.style.color = td.mismatchWarning ? 'var(--yellow)' : 'var(--green)';
+      tlsEl.textContent = td.mismatchWarning
+        ? ('\u26A0\uFE0F ' + td.mismatchWarning)
+        : ('\u2705 ' + (td.directTls === false ? ('\u660E\u6587 HTTP/WS \u7AEF\u53E3 ' + td.directPort) : ('TLS 1.3 \u7AEF\u53E3 ' + td.directPort)) + ' \xB7 \u6A21\u5F0F: ' + td.tlsMode + ' \xB7 \u63A2\u6D4B\u534F\u8BAE: ' + String(td.detectedProto || 'https').toUpperCase());
+    }
+    if(rtEl && d.routeDiagnostics){
+      const rd = d.routeDiagnostics;
+      rtEl.style.color = rd.ok ? 'var(--green)' : 'var(--yellow)';
+      rtEl.textContent = rd.ok
+        ? ('\u2705 \u8DEF\u7531\u7CBE\u51C6\u5339\u914D\u65E0\u51B2\u7A81 (\u7BA1\u7406: ' + rd.adminBase + ' \xB7 WS: ' + rd.wsPrefix + ')')
+        : ('\u26A0\uFE0F ' + (rd.warnings || []).join('\uFF1B'));
     }
   }catch(e){
     if(gEl){ gEl.style.color='var(--red)'; gEl.textContent='\u8BCA\u65AD\u5F02\u5E38: ' + e.message; }
@@ -8712,6 +9262,8 @@ async function saveChinaSettings(){
   const enableEch = Boolean(document.getElementById('cfgEnableEch')?.checked);
   const randomPreferred = Boolean(document.getElementById('cfgRandomPreferred')?.checked);
   const disableEarlyData = Boolean(document.getElementById('cfgDisableEarlyData')?.checked);
+  const timezone = (document.getElementById('cfgTimezone')?.value || '').trim();
+  const tlsMode = (document.getElementById('cfgTlsMode')?.value || 'auto').trim();
   const payload = {
     domain: (document.getElementById('cfgDomain')?.value || '').trim(),
     wsPath: (document.getElementById('cfgWsPath')?.value || '').trim(),
@@ -8728,6 +9280,8 @@ async function saveChinaSettings(){
     tencentPreferredIPs: (document.getElementById('cfgTencentPreferredIPs')?.value || '').trim(),
     aliyunDomain: (document.getElementById('cfgAliyunDomain')?.value || '').trim(),
     aliyunPreferredIPs: (document.getElementById('cfgAliyunPreferredIPs')?.value || '').trim(),
+    timezone,
+    tlsMode,
   };
   try{
     const res = await fetch('${base}/api/settings', {
@@ -8737,6 +9291,7 @@ async function saveChinaSettings(){
     });
     const d = await res.json();
     if(d.ok){
+      syncTimezoneSelectors(timezone);
       const subCdn = document.getElementById('subCdnSelect');
       if(subCdn) subCdn.value = cdnMode === 'cloudflare' ? '' : cdnMode;
       const qe = document.getElementById('quickEchToggle');
@@ -8939,11 +9494,46 @@ function zipCrc32(bytes){
   return (crc^0xffffffff)>>>0;
 }
 
-function buildClientZipArchive(entries){
+function getDosDatePartsInTz(date, tz){
+  try{
+    const parts = new Intl.DateTimeFormat('en-US', {
+      timeZone: tz || 'UTC',
+      year: 'numeric',
+      month: 'numeric',
+      day: 'numeric',
+      hour: 'numeric',
+      minute: 'numeric',
+      second: 'numeric',
+      hour12: false,
+    }).formatToParts(date);
+    const map = {};
+    for(const p of parts){ if(p.type !== 'literal') map[p.type] = Number(p.value); }
+    return {
+      year: map.year || date.getFullYear(),
+      month: map.month || (date.getMonth() + 1),
+      day: map.day || date.getDate(),
+      hours: (map.hour || 0) % 24,
+      minutes: map.minute || 0,
+      seconds: map.second || 0,
+    };
+  }catch{
+    return {
+      year: date.getFullYear(),
+      month: date.getMonth() + 1,
+      day: date.getDate(),
+      hours: date.getHours(),
+      minutes: date.getMinutes(),
+      seconds: date.getSeconds(),
+    };
+  }
+}
+
+function buildClientZipArchive(entries, options){
   const enc=new TextEncoder();
   const now=new Date();
-  const dosTime=((now.getHours()&0x1f)<<11)|((now.getMinutes()&0x3f)<<5)|((now.getSeconds()>>1)&0x1f);
-  const dosDate=(((Math.max(1980,now.getFullYear())-1980)&0x7f)<<9)|(((now.getMonth()+1)&0x0f)<<5)|(now.getDate()&0x1f);
+  const dp=getDosDatePartsInTz(now, (options && options.timezone) || resolveActiveTimezone());
+  const dosTime=((dp.hours&0x1f)<<11)|((dp.minutes&0x3f)<<5)|((dp.seconds>>1)&0x1f);
+  const dosDate=(((Math.max(1980,dp.year)-1980)&0x7f)<<9)|((dp.month&0x0f)<<5)|(dp.day&0x1f);
   const localParts=[];
   const centralParts=[];
   let offset=0;
@@ -9231,15 +9821,13 @@ function mergeClientHistoryArrays(primaryList, secondaryList){
 }
 
 function buildWarpHistoryPayload(data){
-  const isVps = data.kind === 'vps-wg';
-  const avoidList = isVps ? [] : parseAvoidCodeList(data.avoidRegions || avoidWarpRegions);
+  const avoidList = parseAvoidCodeList(data.avoidRegions || avoidWarpRegions);
   const now = new Date().toISOString();
   const v4Short = String(data.v4 || '').split('/')[0].replace(/[^0-9a-z]/gi, '').slice(-6) || 'node';
-  const regionSuffix = !isVps && data.region ? ('-' + data.region) : '';
+  const regionSuffix = data.region ? ('-' + data.region) : '';
   return {
-    id: data.historyId || ((isVps ? 'vps-' : 'warp-') + Date.now().toString(36) + '-' + v4Short + '-' + Math.random().toString(36).slice(2, 6)),
-    kind: isVps ? 'vps-wg' : 'warp',
-    label: data.name || (isVps ? '\u5317\u6781\u72D0-VPS-WG' : ('\u5317\u6781\u72D0-WARP' + (regionSuffix || '-Cloudflare'))),
+    id: data.historyId || ('warp-' + Date.now().toString(36) + '-' + v4Short + '-' + Math.random().toString(36).slice(2, 6)),
+    label: data.name || ('\u5317\u6781\u72D0-WARP' + (regionSuffix || '-Cloudflare')),
     createdAt: now,
     updatedAt: now,
     profile: {
@@ -9247,13 +9835,12 @@ function buildWarpHistoryPayload(data){
       v4: data.v4,
       v6: data.v6,
       peerPublicKey: data.peerPublicKey,
-      ...(data.presharedKey ? { presharedKey: data.presharedKey } : {}),
-      reserved: data.reserved || [],
+      reserved: data.reserved,
       endpoint: data.endpoint,
     },
     options: {
-      region: isVps ? '' : (data.region || ''),
-      strictRegion: isVps ? false : Boolean(document.getElementById('warpStrictRegion')?.checked),
+      region: data.region || '',
+      strictRegion: Boolean(document.getElementById('warpStrictRegion')?.checked),
       wssTunnel: Boolean(data.wssTunnel),
       avoidRegions: avoidList,
       endpoint: data.endpoint || '',
@@ -9264,8 +9851,8 @@ function buildWarpHistoryPayload(data){
     nekobox: data.nekobox || '',
     v2rayng: data.v2rayng || '',
     wireguardLink: data.wireguardLink || data.link || '',
-    confFileName: data.confFileName || (isVps ? 'bjh-vps.conf' : 'bjh-warp.conf'),
-    zipFileName: data.zipFileName || (isVps ? 'bjh-vps.zip' : 'bjh-warp.zip'),
+    confFileName: data.confFileName || 'bjh-warp.conf',
+    zipFileName: data.zipFileName || 'bjh-warp.zip',
     singboxFileName: data.singboxFileName || 'beijihu-warp-singbox.json',
     karingFileName: data.karingFileName || 'beijihu-warp-karing.json',
     nekoboxFileName: data.nekoboxFileName || 'beijihu-warp-nekobox.json',
@@ -9277,23 +9864,22 @@ function renderWarpHistory(){
   const container = document.getElementById('warpHistoryList');
   if(!container) return;
   if(!warpHistoryItems.length){
-    container.innerHTML = '<div style="color:var(--muted);padding:14px;text-align:center;">\u6682\u65E0 WireGuard / sing-box \u5386\u53F2\u8BB0\u5F55\uFF1B\u70B9\u51FB\u4E0A\u65B9\u300C\u26A1 \u4E00\u952E\u6CE8\u518C VPS WireGuard \u8282\u70B9\u300D\u6216\u300C\u26A1 \u6CE8\u518C / \u751F\u6210 WARP \u8282\u70B9\u300D\u540E\u4F1A\u81EA\u52A8\u4FDD\u5B58\u3002</div>';
+    container.innerHTML = '<div style="color:var(--muted);padding:14px;text-align:center;">\u6682\u65E0 WireGuard / sing-box \u5386\u53F2\u8BB0\u5F55\uFF1B\u70B9\u51FB\u4E0A\u65B9\u300C\u26A1 \u6CE8\u518C / \u751F\u6210 WARP \u8282\u70B9\u300D\u540E\u4F1A\u81EA\u52A8\u4FDD\u5B58\u3002</div>';
     return;
   }
   container.innerHTML = warpHistoryItems.map((item, idx) => {
-    const isVps = item.kind === 'vps-wg';
     const opts = item.options || {};
-    const timeStr = item.createdAt ? new Date(item.createdAt).toLocaleString('zh-CN', { hour12: false }) : '\u672A\u77E5\u65F6\u95F4';
-    const regionTag = isVps ? 'VPS \u76F4\u5EFA WG' : (opts.region ? opts.region : 'WARP \u667A\u80FD');
-    const avoidTag = !isVps && Array.isArray(opts.avoidRegions) && opts.avoidRegions.length ? (' \xB7 \u907F\u5F00 ' + opts.avoidRegions.join(',')) : '';
+    const timeStr = item.createdAt ? formatDateInActiveTz(item.createdAt) : '\u672A\u77E5\u65F6\u95F4';
+    const regionTag = opts.region ? opts.region : 'WARP \u667A\u80FD';
+    const avoidTag = Array.isArray(opts.avoidRegions) && opts.avoidRegions.length ? (' \xB7 \u907F\u5F00 ' + opts.avoidRegions.join(',')) : '';
     const v4Addr = (item.profile && item.profile.v4) ? item.profile.v4 : '';
     return \`
       <div class="node-card">
         <div class="node-info">
           <div class="node-name">
-            <span class="tag-badge tag-proto">\${isVps ? 'VPS WG + 4\u7AEFJSON' : 'WARP + 4\u7AEFJSON'}</span>
+            <span class="tag-badge tag-proto">WG + 4\u7AEFJSON</span>
             <span class="tag-badge tag-best">\${escapeMarkup(regionTag)}\${escapeMarkup(avoidTag)}</span>
-            <span>\${escapeMarkup(item.label || (isVps ? '\u5317\u6781\u72D0-VPS-WG' : '\u5317\u6781\u72D0-WARP'))}</span>
+            <span>\${escapeMarkup(item.label || '\u5317\u6781\u72D0-WARP')}</span>
           </div>
           <div class="node-detail">\u65F6\u95F4: \${escapeMarkup(timeStr)} \xB7 Endpoint: \${escapeMarkup(opts.endpoint || item.profile?.endpoint || '')} \xB7 IPv4: \${escapeMarkup(v4Addr)} \xB7 \${opts.wssTunnel !== false ? 'TCP 443 WSS' : '\u539F\u751F UDP'}</div>
         </div>
@@ -9371,18 +9957,16 @@ async function persistWarpHistoryRecord(entry, silent = false){
 
 async function saveCurrentWarpToHistory(){
   if(!lastWarpProfile || !warpLinkCache){
-    showToast('\u8BF7\u5148\u6CE8\u518C/\u751F\u6210\u6216\u8F7D\u5165\u4E00\u4EFD WireGuard / WARP \u914D\u7F6E');
+    showToast('\u8BF7\u5148\u6CE8\u518C/\u751F\u6210\u6216\u8F7D\u5165\u4E00\u4EFD WARP \u914D\u7F6E');
     return;
   }
   const conf = document.getElementById('warpConf')?.value || '';
-  const isVps = lastWarpProfile.kind === 'vps-wg';
   const entry = buildWarpHistoryPayload({
     ...lastWarpProfile,
-    kind: isVps ? 'vps-wg' : 'warp',
-    name: isVps ? (lastWarpProfile.name || '\u5317\u6781\u72D0-VPS-WG') : (selectedWarpRegion ? ('\u5317\u6781\u72D0-WARP-' + selectedWarpRegion) : '\u5317\u6781\u72D0-WARP-Cloudflare'),
-    region: isVps ? '' : selectedWarpRegion,
-    avoidRegions: isVps ? [] : avoidWarpRegions,
-    wssTunnel: isVps ? Boolean(document.getElementById('vpsWgWssTunnel')?.checked) : (document.getElementById('cfgWgWssTunnel')?.checked !== false),
+    name: selectedWarpRegion ? ('\u5317\u6781\u72D0-WARP-' + selectedWarpRegion) : '\u5317\u6781\u72D0-WARP-Cloudflare',
+    region: selectedWarpRegion,
+    avoidRegions: avoidWarpRegions,
+    wssTunnel: document.getElementById('cfgWgWssTunnel')?.checked !== false,
     wireguardConf: conf,
     singbox: lastWarpBundle?.singbox || '',
     karing: lastWarpBundle?.karing || '',
@@ -9400,41 +9984,7 @@ async function saveCurrentWarpToHistory(){
 async function loadWarpHistoryItem(idx){
   const item = warpHistoryItems[idx];
   if(!item || !item.profile) return;
-  const isVps = item.kind === 'vps-wg';
   const opts = item.options || {};
-  lastWarpProfile = {
-    ...item.profile,
-    kind: isVps ? 'vps-wg' : 'warp',
-    name: item.label || '',
-  };
-  lastWarpBundle = {
-    singbox: item.singbox || '',
-    karing: item.karing || '',
-    nekobox: item.nekobox || '',
-    v2rayng: item.v2rayng || '',
-  };
-  lastWarpFiles = {
-    conf: item.confFileName || (isVps ? 'bjh-vps.conf' : 'bjh-warp.conf'),
-    zip: item.zipFileName || (isVps ? 'bjh-vps.zip' : 'bjh-warp.zip'),
-    singbox: item.singboxFileName || 'beijihu-warp-singbox.json',
-    karing: item.karingFileName || 'beijihu-warp-karing.json',
-    nekobox: item.nekoboxFileName || 'beijihu-warp-nekobox.json',
-    v2rayng: item.v2rayngFileName || 'beijihu-warp-v2rayng.json',
-  };
-  warpLinkCache = item.wireguardLink || '';
-  const confArea = document.getElementById('warpConf');
-  if(confArea) confArea.value = item.wireguardConf || '';
-  renderActiveWarpClientViewer();
-
-  if(isVps){
-    const epIn = document.getElementById('vpsWgEndpoint');
-    if(epIn && (opts.endpoint || item.profile.endpoint)) epIn.value = opts.endpoint || item.profile.endpoint;
-    const pkIn = document.getElementById('vpsWgPublicKey');
-    if(pkIn && item.profile.peerPublicKey) pkIn.value = item.profile.peerPublicKey;
-    showToast('\u5DF2\u8F7D\u5165 VPS WireGuard \u5386\u53F2\u8282\u70B9\uFF1A' + (item.label || item.id));
-    return;
-  }
-
   selectedWarpRegion = opts.region || '';
   avoidWarpRegions = parseAvoidCodeList(opts.avoidRegions || []);
   const avoidInput = document.getElementById('warpAvoidRegionsInput');
@@ -9446,6 +9996,25 @@ async function loadWarpHistoryItem(idx){
   const epSel = document.getElementById('warpEndpointSelect');
   if(epSel && (opts.endpoint || item.profile.endpoint)) epSel.value = opts.endpoint || item.profile.endpoint;
 
+  lastWarpProfile = { ...item.profile };
+  lastWarpBundle = {
+    singbox: item.singbox || '',
+    karing: item.karing || '',
+    nekobox: item.nekobox || '',
+    v2rayng: item.v2rayng || '',
+  };
+  lastWarpFiles = {
+    conf: item.confFileName || 'bjh-warp.conf',
+    zip: item.zipFileName || 'bjh-warp.zip',
+    singbox: item.singboxFileName || 'beijihu-warp-singbox.json',
+    karing: item.karingFileName || 'beijihu-warp-karing.json',
+    nekobox: item.nekoboxFileName || 'beijihu-warp-nekobox.json',
+    v2rayng: item.v2rayngFileName || 'beijihu-warp-v2rayng.json',
+  };
+  warpLinkCache = item.wireguardLink || '';
+  const confArea = document.getElementById('warpConf');
+  if(confArea) confArea.value = item.wireguardConf || '';
+  renderActiveWarpClientViewer();
   renderWarpAvoidPills();
   renderWarpRegionQuickPills();
   try{
@@ -9525,15 +10094,12 @@ async function clearWarpHistoryAll(){
 
 function applyWarpBundle(data){
   lastWarpProfile = {
-    kind: data.kind || 'warp',
-    name: data.name || '',
     endpoint: data.endpoint,
     v4: data.v4,
     v6: data.v6,
     peerPublicKey: data.peerPublicKey,
     privateKey: data.privateKey,
-    ...(data.presharedKey ? { presharedKey: data.presharedKey } : {}),
-    reserved: data.reserved || [],
+    reserved: data.reserved,
   };
   lastWarpBundle = {
     singbox: data.singbox || '',
@@ -9542,8 +10108,8 @@ function applyWarpBundle(data){
     v2rayng: data.v2rayng || '',
   };
   lastWarpFiles = {
-    conf: data.confFileName || (data.kind === 'vps-wg' ? 'bjh-vps.conf' : 'bjh-warp.conf'),
-    zip: data.zipFileName || (data.kind === 'vps-wg' ? 'bjh-vps.zip' : 'bjh-warp.zip'),
+    conf: data.confFileName || 'bjh-warp.conf',
+    zip: data.zipFileName || 'bjh-warp.zip',
     singbox: data.singboxFileName || 'beijihu-warp-singbox.json',
     karing: data.karingFileName || 'beijihu-warp-karing.json',
     nekobox: data.nekoboxFileName || 'beijihu-warp-nekobox.json',
@@ -9559,9 +10125,7 @@ function applyWarpBundle(data){
   if(data.qrSvg && qr){
     qr.src = 'data:image/svg+xml;charset=utf-8,' + encodeURIComponent(data.qrSvg);
     qr.style.display = 'block';
-    if(note) note.innerText = data.kind === 'vps-wg'
-      ? '\u4E8C\u7EF4\u7801\u7F16\u7801 VPS WireGuard \u6807\u51C6 .conf\uFF1B\u5982\u9700 TCP 443 WSS \u6297\u5C01\u9501\u96A7\u9053\uFF0C\u8BF7\u4E0B\u8F7D\u4E0B\u65B9\u5B89\u5353 JSON\u3002'
-      : '\u4E8C\u7EF4\u7801\u7F16\u7801\u6807\u51C6 .conf\uFF0C\u4E0D\u542B WARP reserved \u5B57\u8282\uFF1B\u5982\u9700\u6297\u5C01\u9501\u4E0E\u591A\u56FD\u843D\u5730\u5207\u6362\u8BF7\u4F7F\u7528\u4E0B\u65B9\u5B89\u5353 JSON \u9009\u533A\u3002';
+    if(note) note.innerText = '\u4E8C\u7EF4\u7801\u7F16\u7801\u6807\u51C6 .conf\uFF0C\u4E0D\u542B WARP reserved \u5B57\u8282\uFF1B\u5982\u9700\u6297\u5C01\u9501\u4E0E\u591A\u56FD\u843D\u5730\u5207\u6362\u8BF7\u4F7F\u7528\u4E0B\u65B9\u5B89\u5353 JSON \u9009\u533A\u3002';
   }else if(qr){
     qr.removeAttribute('src');
     qr.style.display = 'none';
@@ -9570,141 +10134,12 @@ function applyWarpBundle(data){
   updateWarpStatusBanner();
 }
 
-function applyVpsWgCapabilities(caps){
-  if(!caps || typeof caps !== 'object') return;
-  const banner = document.getElementById('vpsWgStatusBanner');
-  if(banner){
-    banner.style.color = caps.supported ? 'var(--green)' : 'var(--yellow)';
-    banner.textContent = caps.statusText || '';
-  }
-  const cfg = caps.config || {};
-  const ep = document.getElementById('vpsWgEndpoint');
-  if(ep && !ep.value && (cfg.endpoint || caps.suggestedEndpoint)) ep.value = cfg.endpoint || caps.suggestedEndpoint;
-  const pk = document.getElementById('vpsWgPublicKey');
-  if(pk && (cfg.publicKey || caps.effectivePublicKey)) pk.value = cfg.publicKey || caps.effectivePublicKey;
-  const portEl = document.getElementById('vpsWgPort');
-  if(portEl && cfg.port) portEl.value = String(cfg.port);
-  const subEl = document.getElementById('vpsWgSubnet');
-  if(subEl && cfg.subnetPrefix) subEl.value = cfg.subnetPrefix;
-}
-
-async function saveVpsWgConfig(){
-  const msg = document.getElementById('vpsWgOpMsg');
-  const payload = {
-    action: 'save-config',
-    endpoint: (document.getElementById('vpsWgEndpoint')?.value || '').trim(),
-    publicKey: (document.getElementById('vpsWgPublicKey')?.value || '').trim(),
-    port: Number(document.getElementById('vpsWgPort')?.value || 51820),
-    subnetPrefix: (document.getElementById('vpsWgSubnet')?.value || '10.66.66').trim(),
-  };
-  try{
-    const res = await fetch('${base}/api/vps-wg', {
-      method: 'POST',
-      headers: {'content-type': 'application/json'},
-      body: JSON.stringify(payload),
-    });
-    const d = await res.json();
-    if(d.ok){
-      applyVpsWgCapabilities(d.capabilities);
-      if(msg){ msg.style.color='var(--green)'; msg.textContent='\u2705 VPS WireGuard \u53C2\u6570\u5DF2\u4FDD\u5B58\uFF08\u5B58\u50A8\u4E8E ' + d.backend + '\uFF09'; }
-      showToast('VPS WireGuard \u53C2\u6570\u5DF2\u4FDD\u5B58');
-    }else if(msg){
-      msg.style.color='var(--red)'; msg.textContent = '\u274C ' + (d.error || '\u4FDD\u5B58\u5931\u8D25');
-    }
-  }catch(e){
-    if(msg){ msg.style.color='var(--red)'; msg.textContent='\u274C \u8BF7\u6C42\u5931\u8D25: ' + e.message; }
-  }
-}
-
-async function initVpsWgServer(){
-  const msg = document.getElementById('vpsWgOpMsg');
-  const box = document.getElementById('vpsWgServerBox');
-  const out = document.getElementById('vpsWgServerOutput');
-  if(msg){ msg.style.color='var(--muted)'; msg.textContent='\u6B63\u5728\u751F\u6210\u670D\u52A1\u7AEF X25519 \u5BC6\u94A5\u5BF9\u4E0E wg0.conf\u2026'; }
-  try{
-    const res = await fetch('${base}/api/vps-wg', {
-      method: 'POST',
-      headers: {'content-type': 'application/json'},
-      body: JSON.stringify({
-        action: 'init-server',
-        endpoint: (document.getElementById('vpsWgEndpoint')?.value || '').trim(),
-        port: Number(document.getElementById('vpsWgPort')?.value || 51820),
-        subnetPrefix: (document.getElementById('vpsWgSubnet')?.value || '10.66.66').trim(),
-      }),
-    });
-    const d = await res.json();
-    if(d.ok){
-      applyVpsWgCapabilities(d.capabilities);
-      if(out) out.value = d.oneLineInstallCmd || d.serverConf || '';
-      if(box) box.style.display = 'block';
-      if(msg){ msg.style.color='var(--green)'; msg.textContent='\u2705 \u670D\u52A1\u7AEF\u5BC6\u94A5\u5DF2\u521D\u59CB\u5316\uFF08\u5B58\u50A8\u4E8E ' + d.backend + '\uFF09\uFF0C\u5DF2\u540C\u6B65\u586B\u5165\u4E0A\u65B9\u516C\u94A5\uFF1B\u70B9\u51FB\u300C\u4E00\u952E\u6CE8\u518C VPS WireGuard \u8282\u70B9\u300D\u5373\u53EF\u4E0B\u53D1\u5BA2\u6237\u7AEF\uFF01'; }
-      showToast('\u5DF2\u751F\u6210\u670D\u52A1\u7AEF X25519 \u516C\u79C1\u94A5\u4E0E wg0.conf');
-    }else if(msg){
-      msg.style.color='var(--red)'; msg.textContent='\u274C ' + (d.error || '\u521D\u59CB\u5316\u5931\u8D25');
-    }
-  }catch(e){
-    if(msg){ msg.style.color='var(--red)'; msg.textContent='\u274C \u521D\u59CB\u5316\u5F02\u5E38: ' + e.message; }
-  }
-}
-
-async function registerVpsWg(){
-  const msg = document.getElementById('vpsWgOpMsg');
-  const box = document.getElementById('vpsWgServerBox');
-  const out = document.getElementById('vpsWgServerOutput');
-  const confArea = document.getElementById('warpConf');
-  const clientTa = document.getElementById('warpClientViewer');
-  if(confArea) confArea.value = '\u6B63\u5728\u6CE8\u518C VPS WireGuard \u5BA2\u6237\u7AEF\u8282\u70B9\u4E0E\u591A\u7AEF JSON\u2026';
-  if(clientTa) clientTa.value = '\u6B63\u5728\u751F\u6210\u56DB\u6B3E\u5B89\u5353\u5BA2\u6237\u7AEF\u4E13\u5C5E\u914D\u7F6E\u2026';
-  if(msg){ msg.style.color='var(--muted)'; msg.textContent='\u6B63\u5728\u5206\u914D\u5B50\u7F51 IP \u5E76\u7B7E\u53D1\u5BA2\u6237\u7AEF\u5BC6\u94A5\u5BF9\u2026'; }
-  try{
-    const res = await fetch('${base}/api/vps-wg', {
-      method: 'POST',
-      headers: {'content-type': 'application/json'},
-      body: JSON.stringify({
-        action: 'register',
-        endpoint: (document.getElementById('vpsWgEndpoint')?.value || '').trim(),
-        publicKey: (document.getElementById('vpsWgPublicKey')?.value || '').trim(),
-        port: Number(document.getElementById('vpsWgPort')?.value || 51820),
-        subnetPrefix: (document.getElementById('vpsWgSubnet')?.value || '10.66.66').trim(),
-        peerName: (document.getElementById('vpsWgPeerName')?.value || '').trim(),
-        wssTunnel: Boolean(document.getElementById('vpsWgWssTunnel')?.checked),
-        usePsk: Boolean(document.getElementById('vpsWgUsePsk')?.checked),
-      }),
-    });
-    const d = await res.json();
-    if(d.ok){
-      applyWarpBundle(d);
-      if(out){
-        out.value = d.autoInitedServerConf
-          ? (d.autoInitedServerConf + '\\n' + (d.serverPeerSnippet || ''))
-          : (d.serverPeerSnippet || '');
-      }
-      if(box && (d.serverPeerSnippet || d.autoInitedServerConf)) box.style.display = 'block';
-      const entry = buildWarpHistoryPayload(d);
-      await persistWarpHistoryRecord(entry, true);
-      if(msg){
-        msg.style.color='var(--green)';
-        msg.textContent = d.kernelApplied
-          ? ('\u2705 \u5DF2\u6CE8\u518C\u5E76\u5B9E\u65F6\u5199\u5165\u5BBF\u4E3B\u673A\u5185\u6838 (' + d.v4 + ')\uFF0C\u5DF2\u4FDD\u5B58\u5230\u5386\u53F2\u8BB0\u5F55\uFF01')
-          : ('\u2705 \u5DF2\u751F\u6210 VPS \u5BA2\u6237\u7AEF ' + d.v4 + ' \u4E0E 4 \u7AEF JSON \u5E76\u4FDD\u5B58\u5230\u5386\u53F2\u8BB0\u5F55\uFF01' + (d.autoInitedServerConf ? '\uFF08\u5DF2\u81EA\u52A8\u521D\u59CB\u5316\u670D\u52A1\u7AEF wg0.conf\uFF09' : '\uFF08\u5982\u5BBF\u4E3B\u673A\u672A\u81EA\u52A8\u8FD0\u884C wg0\uFF0C\u8BF7\u590D\u5236\u4E0B\u65B9 [Peer] \u5230 /etc/wireguard/wg0.conf\uFF09'));
-      }
-      showToast('\u5DF2\u6CE8\u518C VPS WireGuard \u8282\u70B9\uFF1A' + d.v4);
-    }else{
-      if(confArea) confArea.value = '\u6CE8\u518C\u5931\u8D25: ' + (d.error || '\u672A\u77E5\u9519\u8BEF');
-      if(msg){ msg.style.color='var(--red)'; msg.textContent='\u274C ' + (d.error || '\u6CE8\u518C\u5931\u8D25'); }
-    }
-  }catch(e){
-    if(confArea) confArea.value = '\u8BF7\u6C42\u51FA\u9519: ' + e.message;
-    if(msg){ msg.style.color='var(--red)'; msg.textContent='\u274C \u8BF7\u6C42\u5F02\u5E38: ' + e.message; }
-  }
-}
-
 async function rebuildWarpProfile(){
   const wssTunnel = document.getElementById('cfgWgWssTunnel')?.checked !== false;
   const strictRegion = Boolean(document.getElementById('warpStrictRegion')?.checked);
   const endpoint = document.getElementById('warpEndpointSelect')?.value || '';
   const avoidList = parseAvoidCodeList(document.getElementById('warpAvoidRegionsInput')?.value || avoidWarpRegions);
-  if(!lastWarpProfile || lastWarpProfile.kind === 'vps-wg'){
+  if(!lastWarpProfile){
     try{
       await fetch('${base}/api/settings', {
         method: 'POST',
@@ -9812,7 +10247,7 @@ function downloadWarpZip(){
   }
   const confName = lastWarpFiles.conf || 'bjh-warp.conf';
   const zipName = lastWarpFiles.zip || 'bjh-warp.zip';
-  const zipBytes = buildClientZipArchive([{ name: confName, data: text }]);
+  const zipBytes = buildClientZipArchive([{ name: confName, data: text }], { timezone: resolveActiveTimezone() });
   downloadBlob(new Blob([zipBytes], { type: 'application/zip' }), zipName);
   showToast('\u5DF2\u5F00\u59CB\u4E0B\u8F7D ' + zipName + '\uFF08\u5185\u542B ' + confName + '\uFF09');
 }
@@ -9825,7 +10260,7 @@ function copyWarpLink(){
   }
 }
 
-applyVpsWgCapabilities(VPS_WG_CAPS_INIT);
+updateTimezonePreview();
 renderWarpAvoidPills();
 renderWarpRegionQuickPills();
 renderActiveWarpClientViewer();
@@ -9856,912 +10291,211 @@ async function updatePassword(){
   }
 }
 
+let activeVpsWgClientFormat = 'singbox';
+let lastVpsWgBundle = null;
+let vpsWgPeersList = [];
+
+function renderActiveVpsWgClientViewer(){
+  const ta = document.getElementById('vpsWgClientViewer');
+  if(!ta) return;
+  const text = lastVpsWgBundle ? (lastVpsWgBundle[activeVpsWgClientFormat] || '') : '';
+  ta.value = text || '\u4E00\u952E\u6CE8\u518C VPS WireGuard \u8282\u70B9\u540E\u5728\u6B64\u751F\u6210\u56DB\u6B3E\u5B89\u5353\u5BA2\u6237\u7AEF\u4E13\u5C5E\u914D\u7F6E\u3002';
+}
+
+function selectVpsWgClientFormat(fmt, button){
+  activeVpsWgClientFormat = fmt;
+  document.querySelectorAll('#vpsWgClientSelectorBar .tab-btn').forEach(b => b.classList.remove('active'));
+  if(button) button.classList.add('active');
+  renderActiveVpsWgClientViewer();
+}
+
+function downloadActiveVpsWgClientJson(){
+  const text = document.getElementById('vpsWgClientViewer')?.value || '';
+  if(!text || !text.trim().startsWith('{')){
+    showToast('\u8BF7\u5148\u6CE8\u518C\u4E00\u4E2A VPS WireGuard \u8282\u70B9');
+    return;
+  }
+  const fname = (lastVpsWgBundle && lastVpsWgBundle[activeVpsWgClientFormat + 'FileName']) || ('beijihu-vpswg-' + activeVpsWgClientFormat + '.json');
+  downloadBlob(new Blob([text], { type: 'application/json;charset=utf-8' }), fname);
+  showToast('\u5DF2\u5F00\u59CB\u4E0B\u8F7D ' + fname);
+}
+
+function renderVpsWgPeers(){
+  const box = document.getElementById('vpsWgPeerList');
+  if(!box) return;
+  if(!vpsWgPeersList.length){
+    box.innerHTML = '<div style="color:var(--muted);padding:12px;text-align:center;">\u6682\u65E0\u5DF2\u6CE8\u518C VPS WireGuard \u8BBE\u5907\uFF1B\u5728\u652F\u6301\u7684 VPS / Docker \u5E73\u53F0\u70B9\u51FB\u4E0A\u65B9\u300C\u26A1 \u4E00\u952E\u6CE8\u518C VPS WireGuard \u8282\u70B9\u300D\u5373\u53EF\u5206\u914D\u3002</div>';
+    return;
+  }
+  box.innerHTML = vpsWgPeersList.map((p) => \`
+    <div class="node-card">
+      <div class="node-info">
+        <div class="node-name">
+          <span class="tag-badge tag-best">VPS WG</span>
+          <span>\${escapeMarkup(p.name || p.id)}</span>
+        </div>
+        <div class="node-detail">\u5185\u7F51 IP: \${escapeMarkup(p.v4 || '')} \xB7 IPv6: \${escapeMarkup(p.v6 || '')} \xB7 \u516C\u94A5: \${escapeMarkup((p.publicKey || '').slice(0, 16))}\u2026 \xB7 \u65F6\u95F4: \${escapeMarkup(p.createdAt ? formatDateInActiveTz(p.createdAt) : '')}</div>
+      </div>
+      <div class="node-actions">
+        <button class="btn-sm" type="button" onclick="deleteVpsWgPeer('\${escapeMarkup(p.id)}')">\u{1F5D1}\uFE0F \u5220\u9664\u8BBE\u5907</button>
+      </div>
+    </div>
+  \`).join('');
+}
+
+async function loadVpsWgState(showFeedback){
+  try{
+    const res = await fetch('${base}/api/vps-wg?setup=1');
+    const d = await res.json();
+    if(d && d.ok){
+      vpsWgPeersList = Array.isArray(d.peers) ? d.peers : [];
+      renderVpsWgPeers();
+      const epInput = document.getElementById('vpsWgEndpointHost');
+      if(epInput && d.endpointHost && !epInput.value) epInput.value = d.endpointHost;
+      const portInput = document.getElementById('vpsWgListenPort');
+      if(portInput && d.listenPort) portInput.value = String(d.listenPort);
+      if(d.serverSetup && d.serverSetup.wg0Conf){
+        const sc = document.getElementById('vpsWgServerConf');
+        if(sc && !sc.value) sc.value = d.serverSetup.wg0Conf;
+      }
+      if(showFeedback) showToast('\u5DF2\u5237\u65B0 VPS WireGuard \u72B6\u6001\uFF08\u5171 ' + vpsWgPeersList.length + ' \u53F0\u8BBE\u5907\uFF09');
+    }
+  }catch(e){
+    if(showFeedback) showToast('\u5237\u65B0 VPS WireGuard \u72B6\u6001\u5931\u8D25: ' + e.message);
+  }
+}
+
+async function registerVpsWgNode(){
+  const confArea = document.getElementById('vpsWgConf');
+  const qr = document.getElementById('vpsWgQr');
+  const note = document.getElementById('vpsWgQrNote');
+  if(!UDP_RELAY_SUPPORTED){
+    showToast('\u5F53\u524D\u5E73\u53F0\u4E0D\u652F\u6301\u51FA\u7AD9 UDP\uFF0C\u8BF7\u5728 Docker / VPS \u5E73\u53F0\u8FD0\u884C\u4E00\u952E\u6CE8\u518C');
+    return;
+  }
+  const peerName = (document.getElementById('vpsWgPeerName')?.value || '').trim();
+  const endpointHost = (document.getElementById('vpsWgEndpointHost')?.value || '').trim();
+  const listenPort = Number(document.getElementById('vpsWgListenPort')?.value || 51820) || 51820;
+  const serverPublicKey = (document.getElementById('vpsWgCustomPub')?.value || '').trim();
+  const wssTunnel = Boolean(document.getElementById('vpsWgWssTunnel')?.checked);
+  if(confArea) confArea.value = '\u6B63\u5728\u751F\u6210 X25519 \u5BC6\u94A5\u5BF9\u4E0E\u5206\u914D WireGuard Peer\u2026';
+  try{
+    const res = await fetch('${base}/api/vps-wg', {
+      method: 'POST',
+      headers: {'content-type': 'application/json'},
+      body: JSON.stringify({
+        action: 'register',
+        peerName,
+        endpointHost,
+        listenPort,
+        serverPublicKey,
+        wssTunnel,
+        region: selectedWarpRegion || '',
+        strictRegion: Boolean(document.getElementById('warpStrictRegion')?.checked),
+      }),
+    });
+    const d = await res.json();
+    if(!d.ok){
+      if(confArea) confArea.value = '\u6CE8\u518C\u5931\u8D25: ' + (d.error || '\u672A\u77E5\u9519\u8BEF');
+      showToast(d.error || '\u6CE8\u518C\u5931\u8D25');
+      return;
+    }
+    lastVpsWgBundle = d;
+    if(confArea) confArea.value = d.conf || d.wireguardConf || '';
+    if(qr && d.qrSvg){
+      qr.src = 'data:image/svg+xml;charset=utf-8,' + encodeURIComponent(d.qrSvg);
+      qr.style.display = 'block';
+    }
+    if(note) note.textContent = '\u5DF2\u751F\u6210 ' + (d.v4 || '') + ' \u4E13\u5C5E\u914D\u7F6E\uFF0C\u53EF\u626B\u7801\u6216\u5BFC\u51FA\u56DB\u7AEF JSON\uFF08\u542B PSK \u4E0E WSS UDP Relay \u652F\u6301\uFF09\u3002';
+    renderActiveVpsWgClientViewer();
+    if(d.serverSetup){
+      const addCmd = document.getElementById('vpsWgAddCmd');
+      const srvConf = document.getElementById('vpsWgServerConf');
+      if(addCmd) addCmd.value = d.serverSetup.wgAddPeerCmd || '';
+      if(srvConf) srvConf.value = d.serverSetup.wg0Conf || '';
+    }
+    vpsWgPeersList = Array.isArray(d.peers) ? d.peers : vpsWgPeersList;
+    renderVpsWgPeers();
+    showToast('\u5DF2\u4E00\u952E\u6CE8\u518C VPS WireGuard \u8282\u70B9\uFF1A' + (d.v4 || ''));
+  }catch(e){
+    if(confArea) confArea.value = '\u8BF7\u6C42\u5F02\u5E38: ' + e.message;
+    showToast('\u6CE8\u518C\u5F02\u5E38: ' + e.message);
+  }
+}
+
+async function deleteVpsWgPeer(id){
+  try{
+    const res = await fetch('${base}/api/vps-wg', {
+      method: 'POST',
+      headers: {'content-type': 'application/json'},
+      body: JSON.stringify({ action: 'delete', id }),
+    });
+    const d = await res.json();
+    if(d.ok){
+      vpsWgPeersList = Array.isArray(d.peers) ? d.peers : [];
+      renderVpsWgPeers();
+      showToast('\u5DF2\u5220\u9664 WireGuard Peer \u8BBE\u5907');
+    }
+  }catch(e){
+    showToast('\u5220\u9664\u5931\u8D25: ' + e.message);
+  }
+}
+
+async function resetVpsWgAll(){
+  try{
+    const res = await fetch('${base}/api/vps-wg', {
+      method: 'POST',
+      headers: {'content-type': 'application/json'},
+      body: JSON.stringify({ action: 'reset' }),
+    });
+    const d = await res.json();
+    if(d.ok){
+      lastVpsWgBundle = null;
+      vpsWgPeersList = [];
+      renderVpsWgPeers();
+      renderActiveVpsWgClientViewer();
+      const confArea = document.getElementById('vpsWgConf');
+      if(confArea) confArea.value = '';
+      const addCmd = document.getElementById('vpsWgAddCmd');
+      if(addCmd) addCmd.value = '';
+      const srvConf = document.getElementById('vpsWgServerConf');
+      if(srvConf) srvConf.value = '';
+      showToast('\u5DF2\u91CD\u7F6E VPS WireGuard \u670D\u52A1\u7AEF\u5BC6\u94A5\u4E0E\u8BBE\u5907\u5217\u8868');
+    }
+  }catch(e){
+    showToast('\u91CD\u7F6E\u5931\u8D25: ' + e.message);
+  }
+}
+
+function downloadVpsWgConf(){
+  const text = document.getElementById('vpsWgConf')?.value || '';
+  if(!text || !text.includes('[Interface]')){ showToast('\u8BF7\u5148\u6CE8\u518C VPS WireGuard \u8282\u70B9'); return; }
+  const fname = (lastVpsWgBundle && lastVpsWgBundle.confFileName) || 'bjh-vps.conf';
+  downloadBlob(new Blob([text], { type: 'text/plain;charset=utf-8' }), fname);
+  showToast('\u5DF2\u5F00\u59CB\u4E0B\u8F7D ' + fname);
+}
+
+function downloadVpsWgZip(){
+  const text = document.getElementById('vpsWgConf')?.value || '';
+  if(!text || !text.includes('[Interface]')){ showToast('\u8BF7\u5148\u6CE8\u518C VPS WireGuard \u8282\u70B9'); return; }
+  const cname = (lastVpsWgBundle && lastVpsWgBundle.confFileName) || 'bjh-vps.conf';
+  const zname = (lastVpsWgBundle && lastVpsWgBundle.zipFileName) || 'bjh-vps.zip';
+  const zipBytes = buildClientZipArchive([{ name: cname, data: text }], { timezone: resolveActiveTimezone() });
+  downloadBlob(new Blob([zipBytes], { type: 'application/zip' }), zname);
+  showToast('\u5DF2\u5F00\u59CB\u4E0B\u8F7D ' + zname);
+}
+
+function copyVpsWgLink(){
+  const link = (lastVpsWgBundle && (lastVpsWgBundle.wireguardLink || lastVpsWgBundle.link)) || '';
+  if(!link){ showToast('\u8BF7\u5148\u6CE8\u518C VPS WireGuard \u8282\u70B9'); return; }
+  copyRawText(link, 'VPS WireGuard \u5206\u4EAB\u94FE\u63A5\u5DF2\u590D\u5236\uFF01');
+}
+
+loadVpsWgState(false);
 loadNodes();
 </script>
 </body>
 </html>`;
-}
-
-// src/vps-wg.js
-var WG_KEY_RE = /^[A-Za-z0-9+/]{42,44}=$/;
-var DEFAULT_SUBNET_PREFIX = "10.66.66";
-var DEFAULT_V6_PREFIX = "fd42:42:42::";
-var DEFAULT_PORT = 51820;
-var DEFAULT_MTU = 1280;
-var DEFAULT_DNS = "8.8.8.8, 1.1.1.1";
-var WSS_TUNNEL_TAG2 = "\u5317\u6781\u72D0-VPS-WSS-TLS13-443";
-function toB642(bytes) {
-  let binary = "";
-  for (const byte of bytes) binary += String.fromCharCode(byte);
-  return btoa(binary);
-}
-async function generateX25519KeyPair() {
-  const pair = await crypto.subtle.generateKey({ name: "X25519" }, true, ["deriveBits"]);
-  const pkcs8 = new Uint8Array(await crypto.subtle.exportKey("pkcs8", pair.privateKey));
-  const privateKey = toB642(pkcs8.slice(-32));
-  const publicKey = toB642(new Uint8Array(await crypto.subtle.exportKey("raw", pair.publicKey)));
-  return { privateKey, publicKey };
-}
-function generatePresharedKey() {
-  const bytes = crypto.getRandomValues(new Uint8Array(32));
-  return toB642(bytes);
-}
-function sanitizeEndpoint(raw, defaultPort = DEFAULT_PORT) {
-  const s = String(raw || "").trim();
-  if (!s) return "";
-  if (s.startsWith("[")) {
-    const end = s.indexOf("]");
-    if (end === -1) return "";
-    const host = s.slice(1, end).trim();
-    const rest = s.slice(end + 1).trim();
-    const port = rest.startsWith(":") ? Number(rest.slice(1)) : defaultPort;
-    if (!host || !Number.isInteger(port) || port < 1 || port > 65535) return "";
-    return `[${host}]:${port}`;
-  }
-  const firstColon = s.indexOf(":");
-  const lastColon = s.lastIndexOf(":");
-  if (firstColon !== -1 && firstColon === lastColon) {
-    const host = s.slice(0, lastColon).trim();
-    const port = Number(s.slice(lastColon + 1).trim());
-    if (!host || !Number.isInteger(port) || port < 1 || port > 65535) return "";
-    return `${host}:${port}`;
-  }
-  return `${s.replace(/[/:?#\s].*$/, "")}:${defaultPort}`;
-}
-function splitEndpointHostPort2(endpoint, defaultPort = DEFAULT_PORT) {
-  const clean = sanitizeEndpoint(endpoint, defaultPort);
-  if (!clean) return { server: "", port: defaultPort };
-  if (clean.startsWith("[")) {
-    const end = clean.indexOf("]");
-    return {
-      server: clean.slice(1, end),
-      port: Number(clean.slice(end + 2)) || defaultPort
-    };
-  }
-  const idx = clean.lastIndexOf(":");
-  return {
-    server: clean.slice(0, idx),
-    port: Number(clean.slice(idx + 1)) || defaultPort
-  };
-}
-function sanitizeSubnetPrefix(raw) {
-  const clean = String(raw || "").trim();
-  const match = clean.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})(?:\.\d{1,3}(?:\/\d{1,2})?)?$/);
-  if (!match) return DEFAULT_SUBNET_PREFIX;
-  const octets = [Number(match[1]), Number(match[2]), Number(match[3])];
-  if (octets.some((n) => n < 0 || n > 255)) return DEFAULT_SUBNET_PREFIX;
-  return octets.join(".");
-}
-function sanitizeWgPublicKey(raw) {
-  const s = String(raw || "").trim();
-  return WG_KEY_RE.test(s) ? s : "";
-}
-function sanitizeIface(raw) {
-  const s = String(raw || "wg0").trim();
-  return /^wg[0-9a-z_-]{0,12}$/i.test(s) ? s : "wg0";
-}
-var memoryVpsWgState = null;
-function defaultStateFromEnv(env = {}) {
-  const port = Math.max(1, Math.min(Number(env.WG_VPS_PORT) || DEFAULT_PORT, 65535));
-  return {
-    iface: sanitizeIface(env.WG_VPS_INTERFACE || "wg0"),
-    endpoint: env.WG_VPS_ENDPOINT ? sanitizeEndpoint(env.WG_VPS_ENDPOINT, port) : "",
-    port,
-    subnetPrefix: sanitizeSubnetPrefix(env.WG_VPS_SUBNET || DEFAULT_SUBNET_PREFIX),
-    v6Prefix: DEFAULT_V6_PREFIX,
-    dns: String(env.WG_VPS_DNS || DEFAULT_DNS).trim() || DEFAULT_DNS,
-    mtu: Math.max(576, Math.min(Number(env.WG_VPS_MTU) || DEFAULT_MTU, 1500)),
-    publicKey: sanitizeWgPublicKey(env.WG_VPS_PUBLIC_KEY || ""),
-    privateKey: "",
-    nextHostOctet: 2,
-    peers: []
-  };
-}
-async function loadVpsWgConfig(env = {}) {
-  const state = defaultStateFromEnv(env);
-  let persisted = null;
-  if (env.DB && typeof env.DB.prepare === "function") {
-    try {
-      const row = await env.DB.prepare("SELECT value FROM settings WHERE key = ?").bind("vps_wg_config").first();
-      if (row && row.value) persisted = JSON.parse(String(row.value));
-    } catch {
-    }
-  }
-  if (!persisted && env.KV && typeof env.KV.get === "function") {
-    try {
-      const raw = await env.KV.get("vps_wg_config");
-      if (raw) persisted = JSON.parse(raw);
-    } catch {
-    }
-  }
-  if (!persisted && memoryVpsWgState) {
-    persisted = memoryVpsWgState;
-  }
-  if (persisted && typeof persisted === "object") {
-    if (persisted.iface) state.iface = sanitizeIface(persisted.iface);
-    if (persisted.port && !env.WG_VPS_PORT) {
-      state.port = Math.max(1, Math.min(Number(persisted.port) || DEFAULT_PORT, 65535));
-    }
-    if (persisted.endpoint && !env.WG_VPS_ENDPOINT) {
-      state.endpoint = sanitizeEndpoint(persisted.endpoint, state.port);
-    }
-    if (persisted.subnetPrefix && !env.WG_VPS_SUBNET) {
-      state.subnetPrefix = sanitizeSubnetPrefix(persisted.subnetPrefix);
-    }
-    if (persisted.dns && !env.WG_VPS_DNS) state.dns = String(persisted.dns).trim() || DEFAULT_DNS;
-    if (persisted.mtu) state.mtu = Math.max(576, Math.min(Number(persisted.mtu) || DEFAULT_MTU, 1500));
-    if (persisted.publicKey && !env.WG_VPS_PUBLIC_KEY) {
-      state.publicKey = sanitizeWgPublicKey(persisted.publicKey);
-    }
-    if (persisted.privateKey && typeof persisted.privateKey === "string") {
-      state.privateKey = persisted.privateKey.trim();
-    }
-    if (Number.isInteger(Number(persisted.nextHostOctet)) && Number(persisted.nextHostOctet) >= 2) {
-      state.nextHostOctet = Math.min(254, Number(persisted.nextHostOctet));
-    }
-    if (Array.isArray(persisted.peers)) {
-      state.peers = persisted.peers.slice(0, 50);
-    }
-  }
-  return state;
-}
-async function saveVpsWgConfig(env = {}, updates = {}) {
-  const current = await loadVpsWgConfig(env);
-  const next = { ...current };
-  if (updates.iface !== void 0) next.iface = sanitizeIface(updates.iface);
-  if (updates.port !== void 0) {
-    const p = Number(updates.port);
-    if (!Number.isInteger(p) || p < 1 || p > 65535) {
-      throw new Error("WireGuard \u76D1\u542C\u7AEF\u53E3\u5FC5\u987B\u5728 1\u201365535 \u4E4B\u95F4");
-    }
-    next.port = p;
-  }
-  if (updates.endpoint !== void 0) {
-    const rawEp = String(updates.endpoint || "").trim();
-    if (!rawEp) {
-      next.endpoint = "";
-    } else {
-      const cleanEp = sanitizeEndpoint(rawEp, next.port);
-      if (!cleanEp) throw new Error("VPS Endpoint \u683C\u5F0F\u65E0\u6548\uFF08\u793A\u4F8B\uFF1A1.2.3.4:51820 \u6216 wg.example.com:51820\uFF09");
-      next.endpoint = cleanEp;
-    }
-  }
-  if (updates.publicKey !== void 0) {
-    const rawPk = String(updates.publicKey || "").trim();
-    if (!rawPk) {
-      next.publicKey = "";
-    } else {
-      const cleanPk = sanitizeWgPublicKey(rawPk);
-      if (!cleanPk) throw new Error("VPS \u670D\u52A1\u7AEF\u516C\u94A5\u683C\u5F0F\u65E0\u6548\uFF08\u5E94\u4E3A 44 \u4F4D Base64 X25519 \u516C\u94A5\uFF09");
-      next.publicKey = cleanPk;
-    }
-  }
-  if (updates.privateKey !== void 0) {
-    next.privateKey = String(updates.privateKey || "").trim();
-  }
-  if (updates.subnetPrefix !== void 0 || updates.subnet !== void 0) {
-    next.subnetPrefix = sanitizeSubnetPrefix(updates.subnetPrefix ?? updates.subnet);
-  }
-  if (updates.dns !== void 0) {
-    next.dns = String(updates.dns || DEFAULT_DNS).trim().slice(0, 120) || DEFAULT_DNS;
-  }
-  if (updates.mtu !== void 0) {
-    next.mtu = Math.max(576, Math.min(Number(updates.mtu) || DEFAULT_MTU, 1500));
-  }
-  if (updates.nextHostOctet !== void 0) {
-    const oct = Number(updates.nextHostOctet);
-    if (Number.isInteger(oct) && oct >= 2 && oct <= 254) next.nextHostOctet = oct;
-  }
-  if (Array.isArray(updates.peers)) {
-    next.peers = updates.peers.slice(0, 50);
-  }
-  memoryVpsWgState = next;
-  const serialized = JSON.stringify(next);
-  if (env.DB && typeof env.DB.prepare === "function") {
-    try {
-      await env.DB.prepare("CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT)").run();
-      await env.DB.prepare(
-        "INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value"
-      ).bind("vps_wg_config", serialized).run();
-      return { backend: "D1", persistent: true, config: next };
-    } catch {
-    }
-  }
-  if (env.KV && typeof env.KV.put === "function") {
-    try {
-      await env.KV.put("vps_wg_config", serialized);
-      return { backend: "KV", persistent: true, config: next };
-    } catch {
-    }
-  }
-  return { backend: "\u5185\u5B58\u4F1A\u8BDD (\u5EFA\u8BAE\u6302\u8F7D /data \u6216\u7ED1\u5B9A KV \u6301\u4E45\u4FDD\u5B58)", persistent: false, config: next };
-}
-function redactPublicConfig(cfg) {
-  return {
-    iface: cfg.iface,
-    endpoint: cfg.endpoint,
-    port: cfg.port,
-    subnetPrefix: cfg.subnetPrefix,
-    v6Prefix: cfg.v6Prefix,
-    dns: cfg.dns,
-    mtu: cfg.mtu,
-    publicKey: cfg.publicKey,
-    hasServerPrivateKey: Boolean(cfg.privateKey),
-    nextHostOctet: cfg.nextHostOctet,
-    registeredCount: Array.isArray(cfg.peers) ? cfg.peers.length : 0
-  };
-}
-async function detectVpsWgCapabilities({
-  env = {},
-  platform = "cloudflare",
-  udpRelaySupported = false,
-  reqHost = "",
-  vpsWgHost = null
-} = {}) {
-  const activePlatform = String(env.DEPLOY_PLATFORM || platform || "cloudflare").toLowerCase();
-  const saved = await loadVpsWgConfig(env);
-  const canHostNode = Boolean(udpRelaySupported) && activePlatform !== "cloudflare" && activePlatform !== "vercel";
-  let kernel = {
-    runtime: canHostNode ? "node" : activePlatform,
-    wgCliAvailable: false,
-    wgInterfaceUp: false,
-    iface: saved.iface,
-    listenPort: null,
-    publicKey: ""
-  };
-  let detectedPublicIp = "";
-  if (canHostNode && vpsWgHost) {
-    const [kProbe, pubIp] = await Promise.all([
-      typeof vpsWgHost.probeKernelInterface === "function" ? vpsWgHost.probeKernelInterface(saved.iface).catch(() => kernel) : kernel,
-      !saved.endpoint && typeof vpsWgHost.detectPublicIp === "function" ? vpsWgHost.detectPublicIp().catch(() => "") : ""
-    ]);
-    kernel = { ...kernel, ...kProbe };
-    detectedPublicIp = pubIp || "";
-  }
-  const effectivePort = kernel.listenPort || saved.port || DEFAULT_PORT;
-  const fallbackHost = detectedPublicIp || String(reqHost || "").split(":")[0] || "";
-  const suggestedEndpoint = saved.endpoint || (fallbackHost && !/^(?:localhost|127\.0\.0\.1|0\.0\.0\.0)$/i.test(fallbackHost) ? `${fallbackHost}:${effectivePort}` : "");
-  const effectivePublicKey = kernel.publicKey || saved.publicKey || "";
-  let mode = "unsupported";
-  let statusText = "";
-  if (!canHostNode) {
-    mode = "unsupported";
-    statusText = activePlatform === "vercel" ? "\u5F53\u524D\u4E3A Vercel Serverless \u73AF\u5883\uFF0C\u4E0D\u652F\u6301\u672C\u673A UDP/WireGuard \u670D\u52A1\u7AEF\uFF0C\u8BF7\u6539\u7528 Docker / cloady.io / VPS \u90E8\u7F72\uFF0C\u6216\u624B\u52A8\u586B\u5165\u5916\u90E8 VPS \u516C\u94A5/Endpoint \u751F\u6210\u5BA2\u6237\u7AEF\u914D\u7F6E\u3002" : "\u5F53\u524D\u4E3A Cloudflare Workers / Pages \u8FB9\u7F18\u65E0\u670D\u52A1\u5668\u73AF\u5883\uFF0C\u4E0D\u5141\u8BB8\u76F4\u63A5\u8FD0\u884C\u672C\u673A WireGuard \u670D\u52A1\u7AEF\u6216\u975E 53 UDP \u4E2D\u7EE7\u3002\u8BF7\u4F7F\u7528 Docker / cloady.io / VPS \u90E8\u7F72\u542F\u7528\u4E00\u952E\u6CE8\u518C\uFF0C\u6216\u4F7F\u7528\u4E0A\u65B9 WARP \u6CE8\u518C\u3002";
-  } else if (kernel.wgInterfaceUp) {
-    mode = "kernel";
-    statusText = `\u2705 \u5BBF\u4E3B\u673A\u5185\u6838\u63A5\u53E3 ${kernel.iface} \u5DF2\u8FD0\u884C\uFF08\u7AEF\u53E3 ${effectivePort}\uFF09\uFF0C\u70B9\u51FB\u4E00\u952E\u6CE8\u518C\u5C06\u5B9E\u65F6\u4E0B\u53D1\u5BA2\u6237\u7AEF\u5BC6\u94A5\u5E76\u5199\u5165\u5185\u6838 Peer \u767D\u540D\u5355\u3002`;
-  } else {
-    mode = "container";
-    statusText = "\u{1F433} \u5DF2\u8FD0\u884C\u5728 Node.js / Docker \u5BB9\u5668\u73AF\u5883\uFF08\u652F\u6301 TCP 443 WSS-UDP \u4E2D\u7EE7 & \u5BA2\u6237\u7AEF\u4E00\u952E\u6CE8\u518C\uFF09\uFF1A\u53EF\u70B9\u51FB\u300C\u{1F511} \u4E00\u952E\u751F\u6210\u670D\u52A1\u7AEF wg0.conf\u300D\u5728\u5BBF\u4E3B\u673A\u542F\u7528\u5185\u6838 WireGuard\uFF0C\u6216\u76F4\u63A5\u586B\u5165\u5DF2\u6709 VPS \u7684\u516C\u94A5\u4E0E Endpoint \u4E00\u952E\u6CE8\u518C\u8282\u70B9\u3002";
-  }
-  return {
-    supported: canHostNode,
-    platform: activePlatform,
-    mode,
-    statusText,
-    kernel,
-    detectedPublicIp,
-    suggestedEndpoint,
-    effectivePublicKey,
-    serverReady: Boolean(effectivePublicKey && (saved.endpoint || suggestedEndpoint)),
-    config: redactPublicConfig({
-      ...saved,
-      endpoint: saved.endpoint || suggestedEndpoint,
-      port: effectivePort,
-      publicKey: effectivePublicKey
-    })
-  };
-}
-function buildHostWgSetupScript({ privateKey, subnetPrefix, v6Prefix, port, iface, peers = [] }) {
-  const peerBlocks = peers.map(
-    (p) => `
-[Peer]
-# ${p.label || p.v4}
-PublicKey = ${p.publicKey}
-${p.presharedKey ? `PresharedKey = ${p.presharedKey}
-` : ""}AllowedIPs = ${p.v4}, ${p.v6}
-`
-  ).join("");
-  return [
-    `[Interface]`,
-    `PrivateKey = ${privateKey}`,
-    `Address = ${subnetPrefix}.1/24, ${v6Prefix}1/64`,
-    `ListenPort = ${port}`,
-    `SaveConfig = false`,
-    `PostUp = sysctl -w net.ipv4.ip_forward=1; iptables -A FORWARD -i %i -j ACCEPT; iptables -t nat -A POSTROUTING -o eth0 -j MASQUERADE`,
-    `PostDown = iptables -D FORWARD -i %i -j ACCEPT; iptables -t nat -D POSTROUTING -o eth0 -j MASQUERADE`,
-    peerBlocks
-  ].join("\n");
-}
-async function initVpsWgServer({
-  env = {},
-  platform = "docker",
-  udpRelaySupported = false,
-  reqHost = "",
-  vpsWgHost = null,
-  overrides = {}
-} = {}) {
-  const current = await loadVpsWgConfig(env);
-  const { privateKey, publicKey } = await generateX25519KeyPair();
-  let detectedIp = "";
-  if (!overrides.endpoint && !current.endpoint && vpsWgHost && typeof vpsWgHost.detectPublicIp === "function") {
-    detectedIp = await vpsWgHost.detectPublicIp().catch(() => "");
-  }
-  const cleanPort = Math.max(1, Math.min(Number(overrides.port || current.port || DEFAULT_PORT), 65535));
-  const fallbackHost = detectedIp || String(reqHost || "").split(":")[0] || "YOUR_VPS_IP";
-  const endpoint = overrides.endpoint ? sanitizeEndpoint(overrides.endpoint, cleanPort) : current.endpoint || `${fallbackHost}:${cleanPort}`;
-  const subnetPrefix = sanitizeSubnetPrefix(overrides.subnetPrefix || overrides.subnet || current.subnetPrefix);
-  const dns = String(overrides.dns || current.dns || DEFAULT_DNS).trim() || DEFAULT_DNS;
-  const mtu = Math.max(576, Math.min(Number(overrides.mtu || current.mtu || DEFAULT_MTU), 1500));
-  const iface = sanitizeIface(overrides.iface || current.iface);
-  const saved = await saveVpsWgConfig(env, {
-    iface,
-    port: cleanPort,
-    endpoint,
-    subnetPrefix,
-    dns,
-    mtu,
-    publicKey,
-    privateKey
-  });
-  const serverConf = buildHostWgSetupScript({
-    privateKey,
-    subnetPrefix,
-    v6Prefix: saved.config.v6Prefix,
-    port: cleanPort,
-    iface,
-    peers: saved.config.peers
-  });
-  const oneLineInstallCmd = [
-    `cat <<'EOF' > /etc/wireguard/${iface}.conf`,
-    serverConf.trim(),
-    `EOF`,
-    `chmod 600 /etc/wireguard/${iface}.conf && wg-quick down ${iface} 2>/dev/null || true; wg-quick up ${iface}`
-  ].join("\n");
-  const caps = await detectVpsWgCapabilities({ env, platform, udpRelaySupported, reqHost, vpsWgHost });
-  return {
-    ok: true,
-    backend: saved.backend,
-    persistent: saved.persistent,
-    publicKey,
-    endpoint,
-    iface,
-    serverConf,
-    oneLineInstallCmd,
-    capabilities: caps
-  };
-}
-function buildConf2({ privateKey, v4, v6, peerPublicKey, presharedKey = "", endpoint, mtu = 1280, dns = DEFAULT_DNS }) {
-  const addresses = [v4, v6].filter(Boolean).join(", ");
-  const lines = [
-    "[Interface]",
-    `PrivateKey = ${privateKey}`,
-    `Address = ${addresses}`,
-    ...dns ? [`DNS = ${dns}`] : [],
-    `MTU = ${mtu}`,
-    "",
-    "[Peer]",
-    `PublicKey = ${peerPublicKey}`,
-    ...presharedKey ? [`PresharedKey = ${presharedKey}`] : [],
-    "AllowedIPs = 0.0.0.0/0, ::/0",
-    `Endpoint = ${endpoint}`,
-    "PersistentKeepalive = 25",
-    ""
-  ];
-  return lines.join("\n");
-}
-function isIpAddress2(host) {
-  const clean = String(host || "").replace(/^\[|\]$/g, "").trim();
-  if (!clean) return false;
-  if (/^\d{1,3}(?:\.\d{1,3}){3}$/.test(clean)) return true;
-  return clean.includes(":");
-}
-function buildVlessDetourOutbound({ tunnel, omitEarlyData = false, enableEch = false, includeDomainResolver = true }) {
-  const cleanHost = String(tunnel.host || "").trim() || "your-domain.example.com";
-  const targetServer = String(tunnel.server || "").trim() || cleanHost;
-  const path = String(tunnel.wsPath || (omitEarlyData ? "/" : "/?ed=2560"));
-  const normalizedPath = path.startsWith("/") ? path : `/${path}`;
-  const useTls = tunnel.tls !== false;
-  const out = {
-    type: "vless",
-    tag: WSS_TUNNEL_TAG2,
-    server: targetServer,
-    server_port: Number(tunnel.port) || (useTls ? 443 : 80),
-    uuid: tunnel.uuid,
-    ...includeDomainResolver && !isIpAddress2(targetServer) ? { domain_resolver: "direct-dns" } : {},
-    transport: {
-      type: "ws",
-      path: normalizedPath,
-      headers: { Host: cleanHost },
-      ...!omitEarlyData ? {
-        max_early_data: 2560,
-        early_data_header_name: "Sec-WebSocket-Protocol"
-      } : {}
-    }
-  };
-  if (useTls) {
-    out.tls = {
-      enabled: true,
-      server_name: cleanHost,
-      alpn: ["http/1.1"],
-      min_version: "1.3",
-      utls: { enabled: true, fingerprint: "chrome" },
-      ...enableEch ? { ech: { enabled: true } } : {}
-    };
-  }
-  return out;
-}
-function buildModernVpsWgJson({
-  name,
-  v4,
-  v6,
-  privateKey,
-  peerPublicKey,
-  presharedKey,
-  server,
-  serverPort,
-  mtu,
-  useDetour,
-  tunnel,
-  includeMixedInbound = false
-}) {
-  const omitEarlyData = Boolean(tunnel?.disableEarlyData);
-  const enableEch = Boolean(tunnel?.enableEch);
-  const wgEndpoint = {
-    type: "wireguard",
-    tag: name,
-    system: false,
-    mtu,
-    address: [v4, v6].filter(Boolean),
-    private_key: privateKey,
-    peers: [
-      {
-        address: server,
-        port: serverPort,
-        public_key: peerPublicKey,
-        ...presharedKey ? { pre_shared_key: presharedKey } : {},
-        allowed_ips: ["0.0.0.0/0", "::/0"],
-        persistent_keepalive_interval: 25
-      }
-    ],
-    ...!isIpAddress2(server) ? { domain_resolver: "direct-dns" } : {},
-    ...useDetour ? { detour: WSS_TUNNEL_TAG2 } : {}
-  };
-  const outbounds = [];
-  if (useDetour && tunnel?.host && tunnel?.uuid) {
-    outbounds.push(buildVlessDetourOutbound({ tunnel, omitEarlyData, enableEch, includeDomainResolver: true }));
-  }
-  outbounds.push({ type: "direct", tag: "direct" });
-  const bootstrapDomains = [
-    ...new Set(
-      [server, useDetour ? tunnel?.host : "", useDetour ? tunnel?.server : ""].filter((h) => h && !isIpAddress2(h))
-    )
-  ];
-  const dnsRules = bootstrapDomains.length ? [{ domain: bootstrapDomains, action: "route", server: "direct-dns" }] : [];
-  const inbounds = [
-    {
-      type: "tun",
-      tag: "tun-in",
-      address: ["172.19.0.1/30", "fdfe:dcba:9876::1/126"],
-      mtu: 1400,
-      auto_route: true,
-      strict_route: false,
-      stack: "mixed"
-    }
-  ];
-  if (includeMixedInbound) {
-    inbounds.push({ type: "mixed", tag: "mixed-in", listen: "127.0.0.1", listen_port: 2080 });
-  }
-  return JSON.stringify(
-    {
-      log: { level: "warn" },
-      dns: {
-        servers: [
-          {
-            tag: "wg-doh",
-            type: "https",
-            server: "8.8.8.8",
-            server_port: 443,
-            path: "/dns-query",
-            detour: name
-          },
-          { tag: "direct-dns", type: "local" }
-        ],
-        rules: dnsRules,
-        final: "wg-doh",
-        strategy: "prefer_ipv4"
-      },
-      inbounds,
-      endpoints: [wgEndpoint],
-      outbounds,
-      route: {
-        rules: [
-          { action: "sniff" },
-          { protocol: "dns", action: "hijack-dns" },
-          { ip_is_private: true, outbound: "direct" }
-        ],
-        default_domain_resolver: "direct-dns",
-        final: name,
-        auto_detect_interface: true
-      }
-    },
-    null,
-    2
-  );
-}
-function buildNekoboxVpsWgJson({
-  name,
-  v4,
-  v6,
-  privateKey,
-  peerPublicKey,
-  presharedKey,
-  server,
-  serverPort,
-  mtu,
-  useDetour,
-  tunnel
-}) {
-  const omitEarlyData = Boolean(tunnel?.disableEarlyData);
-  const enableEch = Boolean(tunnel?.enableEch);
-  const wgOutbound = {
-    type: "wireguard",
-    tag: name,
-    server,
-    server_port: serverPort,
-    local_address: [v4, v6].filter(Boolean),
-    private_key: privateKey,
-    peer_public_key: peerPublicKey,
-    ...presharedKey ? { pre_shared_key: presharedKey } : {},
-    mtu,
-    ...useDetour ? { detour: WSS_TUNNEL_TAG2 } : {}
-  };
-  const outbounds = [wgOutbound];
-  if (useDetour && tunnel?.host && tunnel?.uuid) {
-    outbounds.push(buildVlessDetourOutbound({ tunnel, omitEarlyData, enableEch, includeDomainResolver: false }));
-  }
-  outbounds.push({ type: "direct", tag: "direct" }, { type: "dns", tag: "dns-out" }, { type: "block", tag: "block" });
-  return JSON.stringify(
-    {
-      log: { level: "warn" },
-      dns: {
-        servers: [
-          { tag: "remote-dns", address: "https://8.8.8.8/dns-query", detour: name },
-          { tag: "local-dns", address: "local", detour: "direct" }
-        ],
-        rules: [{ outbound: "any", server: "local-dns" }],
-        final: "remote-dns",
-        strategy: "prefer_ipv4"
-      },
-      inbounds: [
-        {
-          type: "tun",
-          tag: "tun-in",
-          inet4_address: "172.19.0.1/30",
-          mtu: 1400,
-          auto_route: true,
-          strict_route: false,
-          stack: "system",
-          sniff: true
-        },
-        { type: "mixed", tag: "mixed-in", listen: "127.0.0.1", listen_port: 2080, sniff: true }
-      ],
-      outbounds,
-      route: {
-        rules: [
-          { protocol: "dns", outbound: "dns-out" },
-          { ip_is_private: true, outbound: "direct" }
-        ],
-        final: name,
-        auto_detect_interface: true
-      }
-    },
-    null,
-    2
-  );
-}
-function buildV2rayngVpsWgJson({
-  name,
-  v4,
-  v6,
-  privateKey,
-  peerPublicKey,
-  presharedKey,
-  server,
-  serverPort,
-  mtu,
-  useDetour,
-  tunnel
-}) {
-  const useTls = tunnel?.tls !== false;
-  const cleanHost = String(tunnel?.host || "").trim() || "your-domain.example.com";
-  const targetServer = String(tunnel?.server || "").trim() || cleanHost;
-  const wsPath = String(tunnel?.wsPath || "/?ed=2560");
-  const outbounds = [
-    {
-      tag: name,
-      protocol: "wireguard",
-      settings: {
-        secretKey: privateKey,
-        address: [v4, v6].filter(Boolean),
-        peers: [
-          {
-            publicKey: peerPublicKey,
-            ...presharedKey ? { preSharedKey: presharedKey } : {},
-            allowedIPs: ["0.0.0.0/0", "::/0"],
-            endpoint: `${server}:${serverPort}`,
-            keepAlive: 25
-          }
-        ],
-        mtu
-      },
-      ...useDetour && tunnel?.host && tunnel?.uuid ? { proxySettings: { tag: WSS_TUNNEL_TAG2 } } : {}
-    }
-  ];
-  if (useDetour && tunnel?.host && tunnel?.uuid) {
-    outbounds.push({
-      tag: WSS_TUNNEL_TAG2,
-      protocol: "vless",
-      settings: {
-        vnext: [{ address: targetServer, port: Number(tunnel.port) || (useTls ? 443 : 80), users: [{ id: tunnel.uuid, encryption: "none" }] }]
-      },
-      streamSettings: {
-        network: "ws",
-        security: useTls ? "tls" : "none",
-        ...useTls ? {
-          tlsSettings: {
-            serverName: cleanHost,
-            allowInsecure: false,
-            fingerprint: "chrome",
-            alpn: ["http/1.1"],
-            ...tunnel.enableEch ? { echConfigList: DEFAULT_ECH_CONFIG } : {}
-          }
-        } : {},
-        wsSettings: {
-          path: wsPath.startsWith("/") ? wsPath : `/${wsPath}`,
-          host: cleanHost,
-          headers: { Host: cleanHost }
-        }
-      }
-    });
-  }
-  outbounds.push({ tag: "direct", protocol: "freedom", settings: {} }, { tag: "block", protocol: "blackhole", settings: {} });
-  return JSON.stringify(
-    {
-      log: { loglevel: "warning" },
-      dns: { servers: ["https+local://8.8.8.8/dns-query", "localhost"] },
-      inbounds: [
-        {
-          tag: "socks-in",
-          port: 10808,
-          listen: "127.0.0.1",
-          protocol: "socks",
-          sniffing: { enabled: true, destOverride: ["http", "tls"] },
-          settings: { auth: "noauth", udp: true }
-        },
-        {
-          tag: "http-in",
-          port: 10809,
-          listen: "127.0.0.1",
-          protocol: "http",
-          sniffing: { enabled: true, destOverride: ["http", "tls"] },
-          settings: { allowTransparent: false }
-        }
-      ],
-      outbounds,
-      routing: {
-        domainStrategy: "IPIfNonMatch",
-        rules: [
-          { type: "field", ip: ["geoip:private"], outboundTag: "direct" },
-          { type: "field", port: "0-65535", outboundTag: name }
-        ]
-      }
-    },
-    null,
-    2
-  );
-}
-function buildQrSvg2(conf) {
-  const qr = qrcode_default(0, "M");
-  qr.addData(conf, "Byte");
-  qr.make();
-  return qr.createSvgTag({ cellSize: 4, margin: 4, scalable: true });
-}
-async function registerVpsWgPeer({
-  env = {},
-  platform = "cloudflare",
-  udpRelaySupported = false,
-  reqHost = "",
-  vpsWgHost = null,
-  tunnel = null,
-  wssTunnel = true,
-  usePsk = true,
-  peerName = "",
-  serverOverride = {}
-} = {}) {
-  const caps = await detectVpsWgCapabilities({ env, platform, udpRelaySupported, reqHost, vpsWgHost });
-  let cfg = await loadVpsWgConfig(env);
-  const mergedPort = Math.max(1, Math.min(Number(serverOverride?.port || caps.kernel.listenPort || cfg.port || DEFAULT_PORT), 65535));
-  let peerPublicKey = sanitizeWgPublicKey(serverOverride?.publicKey || caps.effectivePublicKey || "");
-  let autoInitedServerConf = "";
-  if (!peerPublicKey) {
-    if (!caps.supported) {
-      throw new Error("\u5F53\u524D\u8FD0\u884C\u5E73\u53F0\uFF08Cloudflare Workers / Pages / Vercel\uFF09\u65E0\u6CD5\u81EA\u52A8\u5EFA\u7ACB VPS WireGuard \u670D\u52A1\u7AEF\uFF0C\u8BF7\u90E8\u7F72\u5230 Docker / VPS\uFF0C\u6216\u624B\u52A8\u586B\u5199\u5916\u90E8 VPS \u516C\u94A5\u3002");
-    }
-    const initRes = await initVpsWgServer({
-      env,
-      platform,
-      udpRelaySupported,
-      reqHost,
-      vpsWgHost,
-      overrides: { ...serverOverride, port: mergedPort }
-    });
-    cfg = await loadVpsWgConfig(env);
-    peerPublicKey = initRes.publicKey;
-    autoInitedServerConf = initRes.serverConf;
-  }
-  const endpoint = sanitizeEndpoint(
-    serverOverride?.endpoint || cfg.endpoint || caps.suggestedEndpoint,
-    mergedPort
-  );
-  if (!endpoint) {
-    throw new Error("\u7F3A\u5C11 VPS WireGuard \u5BF9\u7AEF\u63A5\u5165\u5730\u5740 (Endpoint)\uFF0C\u8BF7\u5148\u586B\u5199 VPS \u516C\u7F51 IP:\u7AEF\u53E3\uFF08\u5982 1.2.3.4:51820\uFF09");
-  }
-  const subnetPrefix = sanitizeSubnetPrefix(serverOverride?.subnetPrefix || serverOverride?.subnet || cfg.subnetPrefix);
-  const v6Prefix = cfg.v6Prefix || DEFAULT_V6_PREFIX;
-  const mtu = Math.max(576, Math.min(Number(serverOverride?.mtu || cfg.mtu || DEFAULT_MTU), 1500));
-  const dns = String(serverOverride?.dns || cfg.dns || DEFAULT_DNS).trim() || DEFAULT_DNS;
-  const usedOctets = new Set((cfg.peers || []).map((p) => Number(p.octet)).filter(Boolean));
-  let octet = Number(cfg.nextHostOctet) || 2;
-  for (let attempt = 0; attempt < 252; attempt++) {
-    const candidate = (octet - 2 + attempt) % 253 + 2;
-    if (!usedOctets.has(candidate)) {
-      octet = candidate;
-      break;
-    }
-  }
-  const v4 = `${subnetPrefix}.${octet}/32`;
-  const v6 = `${v6Prefix}${octet}/128`;
-  const { privateKey, publicKey: clientPublicKey } = await generateX25519KeyPair();
-  const presharedKey = usePsk ? generatePresharedKey() : "";
-  const cleanLabel = String(peerName || `\u5317\u6781\u72D0-VPS-WG-${octet}`).trim().slice(0, 64);
-  let kernelStatus = { kernelApplied: false, detail: "container/manual mode" };
-  if (caps.supported && caps.kernel.wgInterfaceUp && vpsWgHost && typeof vpsWgHost.authorizePeer === "function") {
-    kernelStatus = await vpsWgHost.authorizePeer({
-      iface: cfg.iface || "wg0",
-      publicKey: clientPublicKey,
-      presharedKey,
-      allowedIps: `${v4},${v6}`
-    });
-  }
-  const peerRecord = {
-    octet,
-    label: cleanLabel,
-    publicKey: clientPublicKey,
-    ...presharedKey ? { presharedKey } : {},
-    v4,
-    v6,
-    createdAt: (/* @__PURE__ */ new Date()).toISOString()
-  };
-  const nextOctet = octet >= 254 ? 2 : octet + 1;
-  const nextPeers = [peerRecord, ...(cfg.peers || []).filter((p) => p.octet !== octet)].slice(0, 50);
-  const saveRes = await saveVpsWgConfig(env, {
-    endpoint,
-    publicKey: peerPublicKey,
-    port: mergedPort,
-    subnetPrefix,
-    dns,
-    mtu,
-    nextHostOctet: nextOctet,
-    peers: nextPeers
-  });
-  const { server, port: serverPort } = splitEndpointHostPort2(endpoint, mergedPort);
-  const useDetour = Boolean(wssTunnel && udpRelaySupported && tunnel?.host && tunnel?.uuid);
-  const conf = buildConf2({ privateKey, v4, v6, peerPublicKey, presharedKey, endpoint, mtu, dns });
-  const uriHost = server.includes(":") && !server.startsWith("[") ? `[${server}]` : server;
-  const linkParams = new URLSearchParams({
-    address: `${v4},${v6}`,
-    publickey: peerPublicKey,
-    mtu: String(mtu)
-  });
-  const link = `wireguard://${encodeURIComponent(privateKey)}@${uriHost}:${serverPort}/?${linkParams.toString()}#${encodeURIComponent(cleanLabel)}`;
-  const serverPeerSnippet = [
-    `[Peer]`,
-    `# ${cleanLabel} (${peerRecord.createdAt})`,
-    `PublicKey = ${clientPublicKey}`,
-    ...presharedKey ? [`PresharedKey = ${presharedKey}`] : [],
-    `AllowedIPs = ${v4}, ${v6}`
-  ].join("\n");
-  const singbox = buildModernVpsWgJson({
-    name: cleanLabel,
-    v4,
-    v6,
-    privateKey,
-    peerPublicKey,
-    presharedKey,
-    server,
-    serverPort,
-    mtu,
-    useDetour,
-    tunnel,
-    includeMixedInbound: false
-  });
-  const karing = buildModernVpsWgJson({
-    name: cleanLabel,
-    v4,
-    v6,
-    privateKey,
-    peerPublicKey,
-    presharedKey,
-    server,
-    serverPort,
-    mtu,
-    useDetour,
-    tunnel,
-    includeMixedInbound: true
-  });
-  const nekobox = buildNekoboxVpsWgJson({
-    name: cleanLabel,
-    v4,
-    v6,
-    privateKey,
-    peerPublicKey,
-    presharedKey,
-    server,
-    serverPort,
-    mtu,
-    useDetour,
-    tunnel
-  });
-  const v2rayng = buildV2rayngVpsWgJson({
-    name: cleanLabel,
-    v4,
-    v6,
-    privateKey,
-    peerPublicKey,
-    presharedKey,
-    server,
-    serverPort,
-    mtu,
-    useDetour,
-    tunnel
-  });
-  const slug = `vps-${octet}`;
-  return {
-    kind: "vps-wg",
-    name: cleanLabel,
-    endpoint,
-    v4,
-    v6,
-    privateKey,
-    clientPublicKey,
-    peerPublicKey,
-    ...presharedKey ? { presharedKey } : {},
-    reserved: [],
-    wssTunnel: useDetour,
-    udpRelaySupported,
-    kernelApplied: kernelStatus.kernelApplied,
-    kernelDetail: kernelStatus.detail || "",
-    serverPeerSnippet,
-    ...autoInitedServerConf ? { autoInitedServerConf } : {},
-    backend: saveRes.backend,
-    persistent: saveRes.persistent,
-    confFileName: `bjh-${slug}.conf`,
-    zipFileName: `bjh-${slug}.zip`,
-    singboxFileName: `beijihu-${slug}-singbox.json`,
-    karingFileName: `beijihu-${slug}-karing.json`,
-    nekoboxFileName: `beijihu-${slug}-nekobox.json`,
-    v2rayngFileName: `beijihu-${slug}-v2rayng.json`,
-    conf,
-    wireguardConf: conf,
-    singbox,
-    karing,
-    nekobox,
-    v2rayng,
-    link,
-    wireguardLink: link,
-    qrSvg: buildQrSvg2(conf)
-  };
 }
 
 // src/camouflage.js
@@ -10934,6 +10668,96 @@ function filterHeaders(headers, host) {
 }
 
 // src/app.js
+function detectRouteConflicts({ adminBase = "", wsPath = "", hideSub = false } = {}) {
+  const warnings = [];
+  const normAdmin = String(adminBase || "").replace(/\/+$/, "");
+  const wsPrefix = String(wsPath || "").split("?")[0].replace(/\/+$/, "");
+  const reserved = ["/api", "/login", "/logout"];
+  if (normAdmin) {
+    if (normAdmin === "/sub" || normAdmin.startsWith("/sub/")) {
+      warnings.push(`ADMIN_PATH (${normAdmin}) \u4E0E\u9ED8\u8BA4\u8BA2\u9605\u8DEF\u5F84 /sub \u51B2\u7A81\uFF0C\u5EFA\u8BAE\u6539\u4E3A\u72EC\u7ACB\u524D\u7F00\uFF08\u5982 /admin-panel\uFF09\u3002`);
+    }
+    if (reserved.some((r) => normAdmin === r || normAdmin.startsWith(`${r}/`))) {
+      warnings.push(`ADMIN_PATH (${normAdmin}) \u4F7F\u7528\u4E86\u7CFB\u7EDF\u4FDD\u7559\u8DEF\u7531\u524D\u7F00\uFF0C\u53EF\u80FD\u5BFC\u81F4\u767B\u5F55\u6216\u63A5\u53E3\u62E6\u622A\u51B2\u7A81\u3002`);
+    }
+  }
+  if (wsPrefix && wsPrefix !== "/") {
+    if (wsPrefix === "/sub" || wsPrefix.startsWith("/sub/") || reserved.some((r) => wsPrefix === r || wsPrefix.startsWith(`${r}/`))) {
+      warnings.push(`WS_PATH (${wsPrefix}) \u4E0E\u9762\u677F\u8DEF\u7531\u91CD\u53E0\uFF1B\u867D\u4F1A\u6309 Upgrade \u8BF7\u6C42\u5934\u533A\u5206\uFF0C\u4ECD\u5EFA\u8BAE\u6539\u4E3A\u72EC\u7ACB\u8DEF\u5F84\uFF08\u5982 /vless\uFF09\u3002`);
+    }
+    if (normAdmin && (wsPrefix === normAdmin || wsPrefix.startsWith(`${normAdmin}/`))) {
+      warnings.push(`WS_PATH (${wsPrefix}) \u843D\u5728 ADMIN_PATH (${normAdmin}) \u4E0B\uFF0C\u5EFA\u8BAE\u5C06 WebSocket \u8DEF\u5F84\u4E0E\u7BA1\u7406\u5165\u53E3\u5206\u79BB\u3002`);
+    }
+  }
+  if (hideSub && !normAdmin) {
+    warnings.push("\u5DF2\u5F00\u542F HIDE_SUB=true \u4F46\u672A\u8BBE\u7F6E ADMIN_PATH\uFF0C\u8BA2\u9605\u8DEF\u5F84\u4ECD\u4F4D\u4E8E /sub/\uFF0C\u8BF7\u540C\u65F6\u914D\u7F6E ADMIN_PATH\u3002");
+  }
+  return {
+    ok: warnings.length === 0,
+    adminBase: normAdmin || "/",
+    wsPrefix: wsPrefix || "/",
+    warnings
+  };
+}
+function resolveEffectiveTlsContext({ request, url, runtimeSettings = {}, activePlatform = "cloudflare" } = {}) {
+  const tlsMode = normalizeTlsMode(runtimeSettings.tlsMode || "auto");
+  const xfProto = (request?.headers?.get("x-forwarded-proto") || "").split(",")[0].trim().toLowerCase();
+  let cfVisitorScheme = "";
+  const cfVisitorRaw = request?.headers?.get("cf-visitor") || "";
+  if (cfVisitorRaw) {
+    try {
+      cfVisitorScheme = String(JSON.parse(cfVisitorRaw)?.scheme || "").toLowerCase();
+    } catch {
+    }
+  }
+  const forwarded = request?.headers?.get("forwarded") || "";
+  const fwdMatch = forwarded.match(/\bproto=(https?)\b/i);
+  const forwardedProto = fwdMatch ? fwdMatch[1].toLowerCase() : "";
+  const detectedProto = xfProto || cfVisitorScheme || forwardedProto || url.protocol.replace(":", "").toLowerCase();
+  const explicitDomain = Boolean(runtimeSettings.domain);
+  const xfHostRaw = (request?.headers?.get("x-forwarded-host") || "").split(",")[0].trim();
+  const xfPortRaw = (request?.headers?.get("x-forwarded-port") || "").split(",")[0].trim();
+  const xfHostPortMatch = xfHostRaw.match(/:(\d{1,5})$/);
+  const parsedXfPort = Number(xfPortRaw || (xfHostPortMatch ? xfHostPortMatch[1] : ""));
+  const validXfPort = Number.isInteger(parsedXfPort) && parsedXfPort >= 1 && parsedXfPort <= 65535 ? parsedXfPort : 0;
+  const urlPort = validXfPort || Number(url.port) || (detectedProto === "http" ? 80 : 443);
+  const isCfFlexibleHint = cfVisitorScheme === "https" && url.protocol === "http:" || xfProto === "https" && url.protocol === "http:" && activePlatform !== "cloudflare";
+  let directTls = true;
+  let directPort = 443;
+  let forceNoTls = false;
+  let mismatchWarning = "";
+  if (tlsMode === "none") {
+    directTls = false;
+    directPort = urlPort;
+    forceNoTls = true;
+  } else if (tlsMode === "tls" || tlsMode === "flexible") {
+    directTls = true;
+    directPort = detectedProto === "https" && validXfPort && validXfPort !== 443 ? validXfPort : 443;
+  } else if (detectedProto === "http" && !explicitDomain && activePlatform !== "cloudflare") {
+    directTls = false;
+    directPort = urlPort;
+  } else if (detectedProto === "https" && !explicitDomain && activePlatform !== "cloudflare") {
+    const httpsCustomPort = validXfPort || (url.port ? Number(url.port) : 443);
+    directTls = true;
+    directPort = httpsCustomPort || 443;
+  }
+  if (tlsMode === "flexible" || isCfFlexibleHint && activePlatform !== "cloudflare") {
+    mismatchWarning = "\u68C0\u6D4B\u5230\u5904\u4E8E Cloudflare Flexible\uFF08\u7075\u6D3B\uFF09SSL \u6A21\u5F0F\uFF08\u8FB9\u7F18 HTTPS\u3001\u56DE\u6E90 HTTP\uFF09\uFF1A\u82E5\u6E90\u7AD9\u5F00\u542F HTTPS \u5F3A\u5236\u8DF3\u8F6C\u4F1A\u89E6\u53D1\u91CD\u5B9A\u5411\u5FAA\u73AF\uFF1B\u82E5\u51FA\u73B0 525/526 \u8BF7\u5207\u6362 Cloudflare SSL \u4E3A Full / Full (Strict)\u3002";
+  } else if (!directTls && !/^(?:direct|host)$/i.test(String(runtimeSettings.preferredIPs || "").trim()) && activePlatform !== "cloudflare") {
+    mismatchWarning = `\u5F53\u524D\u4EE5 HTTP (\u7AEF\u53E3 ${directPort}) \u8BBF\u95EE\u76F4\u8FDE\u670D\u52A1\u5668\uFF0C\u5EFA\u8BAE\u70B9\u51FB\u300C\u8BBE\u4E3A\u76F4\u8FDE\u539F\u57DF\u540D (direct)\u300D\u6216\u914D\u7F6E HTTPS \u53CD\u5411\u4EE3\u7406\u540E\u5207\u56DE TLS \u6A21\u5F0F\u3002`;
+  } else if (directTls && detectedProto === "http" && !explicitDomain && tlsMode !== "flexible" && tlsMode !== "tls") {
+    mismatchWarning = "\u5F53\u524D\u8BF7\u6C42\u534F\u8BAE\u4E3A HTTP\uFF0C\u82E5\u6E90\u7AD9\u5C1A\u672A\u542F\u7528 443 TLS \u8BC1\u4E66\uFF0C\u5BA2\u6237\u7AEF\u5C06\u65E0\u6CD5\u5B8C\u6210 TLS \u63E1\u624B\uFF1B\u8BF7\u914D\u7F6E HTTPS \u6216\u5C06 SSL/TLS \u6A21\u5F0F\u6539\u4E3A\u300C\u660E\u6587 WS (\u65E0 TLS)\u300D\u3002";
+  }
+  return {
+    tlsMode,
+    detectedProto,
+    cfVisitorScheme: cfVisitorScheme || void 0,
+    directTls,
+    directPort,
+    forceNoTls,
+    mismatchWarning
+  };
+}
 function json(data, init = {}) {
   return new Response(JSON.stringify(data), {
     headers: {
@@ -10969,34 +10793,10 @@ function hasValidOrigin(request) {
     return false;
   }
 }
-function resolveOriginRouting({ request, url, host, runtimeSettings, activePlatform }) {
-  const isCloudflareEdge = activePlatform === "cloudflare" || Boolean(request.headers.get("cf-ray")) || /\.(?:workers\.dev|pages\.dev)$/i.test(host);
-  const reqProto = String(request.headers.get("x-forwarded-proto") || url.protocol.replace(":", "")).split(",")[0].trim().toLowerCase();
-  const isPlainHttpOrigin = !isCloudflareEdge && !runtimeSettings.domain && reqProto === "http";
-  const directPort = url.port ? Number(url.port) : isPlainHttpOrigin ? 80 : 443;
-  return {
-    isCloudflareEdge,
-    isPlainHttpOrigin,
-    directPort,
-    autoDirect: !isCloudflareEdge
-  };
-}
-function createApp({ connect: connect2, udpConnect = null, platform = "cloudflare", vpsWgHost = null } = {}) {
+function createApp({ connect: connect2, udpConnect = null, platform = "cloudflare" } = {}) {
   const runtime = createProxyRuntime(connect2, udpConnect);
   async function handleFetch2(request, env = {}, wsExtras = null) {
-    const url = new URL(request.url);
-    const path = url.pathname;
-    const activePlatform = String(env.DEPLOY_PLATFORM || platform || "cloudflare").toLowerCase();
     const userID = env.UUID && isValidUUID(env.UUID) ? env.UUID.toLowerCase() : "";
-    if (path === "/healthz") {
-      return json({
-        ok: true,
-        status: "ok",
-        platform: activePlatform,
-        configured: Boolean(userID && (env.PASSWORD || env.DB || env.KV)),
-        udpRelaySupported: Boolean(udpConnect)
-      });
-    }
     if (!userID) {
       return new Response("\u914D\u7F6E\u9519\u8BEF\uFF1A\u8BF7\u5728\u90E8\u7F72\u5E73\u53F0\u8BBE\u7F6E UUID\uFF08\u6807\u51C6 UUIDv4\uFF09\u548C PASSWORD\u3002", { status: 503 });
     }
@@ -11014,6 +10814,7 @@ function createApp({ connect: connect2, udpConnect = null, platform = "cloudflar
     const rawWsPath = runtimeSettings.wsPath || env.WS_PATH || "";
     const wsPath = rawWsPath ? rawWsPath.startsWith("/") ? rawWsPath : `/${rawWsPath}` : "";
     const adminBase = (env.ADMIN_PATH || "").replace(/\/+$/, "");
+    const url = new URL(request.url);
     const forwardedHost = request.headers.get("x-forwarded-host");
     let reqHost = url.hostname;
     if (forwardedHost) {
@@ -11024,11 +10825,17 @@ function createApp({ connect: connect2, udpConnect = null, platform = "cloudflar
       }
     }
     const host = runtimeSettings.domain || reqHost;
+    const path = url.pathname;
     const trojanPasswords = [...new Set([env.TROJAN_PASSWORD, env.TUIC_PASSWORD, userID].filter(Boolean))];
     const ssPassword = env.SS_PASSWORD || env.TROJAN_PASSWORD || env.TUIC_PASSWORD || userID;
     const ssPasswords = [...new Set([env.SS_PASSWORD, env.TROJAN_PASSWORD, env.TUIC_PASSWORD, userID].filter(Boolean))];
+    const activePlatform = env.DEPLOY_PLATFORM || platform;
+    const hideSub = env.HIDE_SUB === "true" || env.HIDE_SUB === "1";
+    const wsPrefix = wsPath ? wsPath.split("?")[0].replace(/\/+$/, "") : "";
+    const routeDiagnostics = detectRouteConflicts({ adminBase, wsPath, hideSub });
+    const tlsCtx = resolveEffectiveTlsContext({ request, url, runtimeSettings, activePlatform });
     if ((request.headers.get("Upgrade") || "").toLowerCase() === "websocket") {
-      if (wsPath && !path.startsWith(wsPath.split("?")[0])) {
+      if (wsPrefix && wsPrefix !== "/" && path !== wsPrefix && !path.startsWith(`${wsPrefix}/`)) {
         return camouflage(request, env, url);
       }
       const regionExits = await loadRegionExits(env);
@@ -11040,7 +10847,7 @@ function createApp({ connect: connect2, udpConnect = null, platform = "cloudflar
         socks5Relay,
         landingFirst,
         strictRegion,
-        preferProxyOverCfIp: (env.DEPLOY_PLATFORM || platform) === "cloudflare",
+        preferProxyOverCfIp: activePlatform === "cloudflare",
         nat64,
         dohUrl,
         regionExits,
@@ -11048,7 +10855,6 @@ function createApp({ connect: connect2, udpConnect = null, platform = "cloudflar
         ...wsExtras || {}
       });
     }
-    const hideSub = env.HIDE_SUB === "true" || env.HIDE_SUB === "1";
     const subPath = hideSub && adminBase ? `${adminBase}/sub/` : "/sub/";
     if (path.startsWith(subPath)) {
       const subUuid = path.slice(subPath.length).split("/")[0];
@@ -11067,15 +10873,15 @@ function createApp({ connect: connect2, udpConnect = null, platform = "cloudflar
       const randParam = url.searchParams.get("rand");
       const randomPreferred = randParam === null ? Boolean(runtimeSettings.randomPreferred) : randParam === "1" || randParam === "true";
       const networkInfo = detectClientNetwork(request);
-      const originRouting = resolveOriginRouting({ request, url, host, runtimeSettings, activePlatform });
       const resolvedWsPath = wsPath ? runtimeSettings.disableEarlyData ? wsPath : normalizeWsPath(wsPath) : "";
+      const viaCloudflare = Boolean(request.headers.get("cf-ray") || request.headers.get("cf-visitor"));
+      const effectivePreferred = !runtimeSettings.preferredIPs && !randomPreferred && activePlatform !== "cloudflare" && !viaCloudflare && cdn === "cloudflare" ? "direct" : runtimeSettings.preferredIPs;
       const body = buildSubscription(
         {
           uuid: subUuid,
           host,
           ssPassword: ssPassword || subUuid,
-          preferred: runtimeSettings.preferredIPs,
-          autoDirect: originRouting.autoDirect,
+          preferred: effectivePreferred,
           randomPreferred,
           networkKey: networkInfo.key,
           cdn,
@@ -11093,7 +10899,9 @@ function createApp({ connect: connect2, udpConnect = null, platform = "cloudflar
           enableEch,
           includeNoTls: runtimeSettings.includeNoTls,
           upstreamProxy,
-          ...originRouting.autoDirect ? { directPort: originRouting.directPort, directTls: !originRouting.isPlainHttpOrigin } : {}
+          directPort: tlsCtx.directPort,
+          directTls: tlsCtx.directTls,
+          forceNoTls: tlsCtx.forceNoTls
         },
         type
       );
@@ -11123,12 +10931,15 @@ function createApp({ connect: connect2, udpConnect = null, platform = "cloudflar
       hideSub,
       adminBase,
       runtimeSettings,
-      platform: env.DEPLOY_PLATFORM || platform
+      tlsCtx,
+      routeDiagnostics,
+      platform: activePlatform
     };
-    if (adminBase && path.startsWith(adminBase)) {
-      return handleAdmin(request, env, url, path.slice(adminBase.length) || "/", adminBase, ctx);
-    }
-    if (!adminBase) {
+    if (adminBase) {
+      if (path === adminBase || path.startsWith(`${adminBase}/`)) {
+        return handleAdmin(request, env, url, path.slice(adminBase.length) || "/", adminBase, ctx);
+      }
+    } else {
       const adminResp = await handleAdmin(request, env, url, path, "", ctx);
       if (adminResp) return adminResp;
     }
@@ -11150,6 +10961,8 @@ function createApp({ connect: connect2, udpConnect = null, platform = "cloudflar
       dohUrl,
       hideSub,
       runtimeSettings,
+      tlsCtx,
+      routeDiagnostics,
       platform: activePlatform
     } = ctx;
     if (route === "/login" && request.method === "POST") {
@@ -11195,14 +11008,16 @@ function createApp({ connect: connect2, udpConnect = null, platform = "cloudflar
         const cdnParam = url.searchParams.get("cdn");
         const cdn = cdnParam ? normalizeCdnMode(cdnParam) : runtimeSettings.cdnMode || "cloudflare";
         const networkInfo = detectClientNetwork(request);
-        const originRouting = resolveOriginRouting({ request, url, host, runtimeSettings, activePlatform });
         const resolvedWsPath = wsPath ? runtimeSettings.disableEarlyData ? wsPath : normalizeWsPath(wsPath) : "";
+        const viaCloudflare = Boolean(request.headers.get("cf-ray") || request.headers.get("cf-visitor"));
+        const autoDirectApplied = Boolean(
+          !runtimeSettings.preferredIPs && !runtimeSettings.randomPreferred && activePlatform !== "cloudflare" && !viaCloudflare && cdn === "cloudflare"
+        );
         const cfg = {
           uuid,
           host,
           ssPassword: ssPassword || uuid,
-          preferred: runtimeSettings.preferredIPs,
-          autoDirect: originRouting.autoDirect,
+          preferred: autoDirectApplied ? "direct" : runtimeSettings.preferredIPs,
           randomPreferred: Boolean(runtimeSettings.randomPreferred),
           networkKey: networkInfo.key,
           cdn,
@@ -11220,18 +11035,27 @@ function createApp({ connect: connect2, udpConnect = null, platform = "cloudflar
           enableEch: Boolean(runtimeSettings.enableEch),
           includeNoTls: runtimeSettings.includeNoTls,
           upstreamProxy,
-          ...originRouting.autoDirect ? { directPort: originRouting.directPort, directTls: !originRouting.isPlainHttpOrigin } : {}
+          directPort: tlsCtx.directPort,
+          directTls: tlsCtx.directTls,
+          forceNoTls: tlsCtx.forceNoTls
         };
         const nodesData = buildNodes(cfg);
         return json({
           ...nodesData,
           platform: activePlatform,
-          isCloudflareEdge: originRouting.isCloudflareEdge,
+          tcpSupported: activePlatform !== "vercel",
           udpRelaySupported: Boolean(udpConnect),
+          viaCloudflare,
+          autoDirectApplied,
           host,
           cdn,
           detectedNetwork: networkInfo,
           runtimeSettings,
+          serverTimeUtc: (/* @__PURE__ */ new Date()).toISOString(),
+          serverEpochMs: Date.now(),
+          effectiveTimezone: resolveEffectiveTimezone(runtimeSettings.timezone, regionFilter),
+          tlsDiagnostics: tlsCtx,
+          routeDiagnostics,
           storageHealth,
           builtinProxyIPs: BUILTIN_PROXYIPS,
           defaultPreferredIPs: DEFAULT_PREFERRED.map((p) => `${p.addr}:${p.port}#${p.note}`),
@@ -11273,7 +11097,22 @@ function createApp({ connect: connect2, udpConnect = null, platform = "cloudflar
           dohUrl,
           testProxyIP
         });
-        return json(diag);
+        const now = /* @__PURE__ */ new Date();
+        const regionHint = url.searchParams.get("region") || runtimeSettings.warpRegion || "";
+        return json({
+          ...diag,
+          serverTimeUtc: now.toISOString(),
+          serverEpochMs: now.getTime(),
+          timezone: runtimeSettings.timezone || "",
+          effectiveTimezone: resolveEffectiveTimezone(runtimeSettings.timezone, regionHint),
+          protocolTimestampInfo: {
+            vless: "\u65E0\u65F6\u95F4\u6233\u7A97\u53E3\u6821\u9A8C\uFF08\u5168\u7403\u4EFB\u610F\u65F6\u533A\u76F4\u63A5\u771F\u8FDE\u63A5\uFF09",
+            shadowsocks: "AEAD \u968F\u673A\u76D0\u503C\u52A0\u5BC6\uFF0C\u65E0\u65F6\u95F4\u6233\u7A97\u53E3\u9650\u5236\uFF08\u5168\u7403\u4EFB\u610F\u65F6\u533A\u76F4\u63A5\u771F\u8FDE\u63A5\uFF09",
+            wireguardWss: "\u53D7\u63A7\u4E8E\u7CFB\u7EDF\u65F6\u949F\u7528\u4E8E TLS 1.3 \u8BC1\u4E66\u4E0E WARP API \u6CE8\u518C\uFF08\u5EFA\u8BAE\u504F\u5DEE < 60s\uFF09"
+          },
+          tlsDiagnostics: tlsCtx,
+          routeDiagnostics
+        });
       }
       if (route === "/api/regions") {
         if (request.method === "POST") {
@@ -11313,17 +11152,16 @@ function createApp({ connect: connect2, udpConnect = null, platform = "cloudflar
         try {
           const regionExits = await loadRegionExits(env);
           const udpRelaySupported = Boolean(udpConnect);
-          const originRouting = resolveOriginRouting({ request, url, host, runtimeSettings, activePlatform });
           const rawPref = String(runtimeSettings.preferredIPs || "").trim();
           const parsedPref = parsePreferred(rawPref);
-          const tunnelServer = /^(?:direct|host)$/i.test(rawPref) ? host : parsedPref.length > 0 ? parsedPref[0].addr : originRouting.isCloudflareEdge ? DEFAULT_PREFERRED[0].addr : host;
+          const tunnelServer = /^(?:direct|host)$/i.test(rawPref) ? host : parsedPref.length > 0 ? parsedPref[0].addr : activePlatform === "cloudflare" ? DEFAULT_PREFERRED[0].addr : host;
           const tunnelWsPath = wsPath ? runtimeSettings.disableEarlyData ? wsPath : normalizeWsPath(wsPath) : runtimeSettings.disableEarlyData ? "/" : "/?ed=2560";
           const tunnel = {
             uuid: userID,
             host,
             server: tunnelServer,
-            port: originRouting.isPlainHttpOrigin ? originRouting.directPort : url.port ? Number(url.port) : 443,
-            tls: !originRouting.isPlainHttpOrigin,
+            port: tlsCtx.directPort || (tlsCtx.directTls ? 443 : 80),
+            tls: tlsCtx.directTls,
             wsPath: tunnelWsPath,
             disableEarlyData: Boolean(runtimeSettings.disableEarlyData),
             enableEch: Boolean(runtimeSettings.enableEch)
@@ -11436,91 +11274,169 @@ function createApp({ connect: connect2, udpConnect = null, platform = "cloudflar
       }
       if (route === "/api/vps-wg") {
         const udpRelaySupported = Boolean(udpConnect);
+        const loaded = await loadVpsWgState(env);
+        const sanitizePeerSummary = (p) => ({
+          id: p.id,
+          name: p.name,
+          publicKey: p.publicKey,
+          v4: p.v4,
+          v6: p.v6,
+          createdAt: p.createdAt
+        });
         if (request.method === "GET") {
-          const caps = await detectVpsWgCapabilities({
-            env,
+          const includeSetup = url.searchParams.get("setup") === "1";
+          return json({
+            ok: true,
             platform: activePlatform,
             udpRelaySupported,
-            reqHost,
-            vpsWgHost
+            backend: loaded.backend,
+            persistent: loaded.persistent,
+            initialized: Boolean(loaded.state.serverPublicKey),
+            serverPublicKey: loaded.state.serverPublicKey,
+            hasServerPrivateKey: Boolean(loaded.state.serverPrivateKey),
+            listenPort: loaded.state.listenPort,
+            endpointHost: loaded.state.endpointHost || host,
+            peers: loaded.state.peers.map(sanitizePeerSummary),
+            ...includeSetup && loaded.state.serverPublicKey ? { serverSetup: buildVpsWireGuardServerSetup(loaded.state) } : {}
           });
-          return json({ ok: true, ...caps });
+        }
+        if (request.method === "DELETE") {
+          const targetId = String(url.searchParams.get("id") || "").trim();
+          if (!targetId) return json({ ok: false, error: "\u7F3A\u5C11 Peer ID" }, { status: 400 });
+          const nextPeers = loaded.state.peers.filter((p) => p.id !== targetId);
+          const saved = await saveVpsWgState(env, { ...loaded.state, peers: nextPeers });
+          return json({
+            ok: true,
+            platform: activePlatform,
+            udpRelaySupported,
+            backend: saved.backend,
+            persistent: saved.persistent,
+            serverPublicKey: saved.state.serverPublicKey,
+            listenPort: saved.state.listenPort,
+            endpointHost: saved.state.endpointHost || host,
+            peers: saved.state.peers.map(sanitizePeerSummary)
+          });
         }
         if (request.method === "POST") {
           const body = await request.json().catch(() => ({}));
           const action = String(body?.action || "register").toLowerCase();
-          try {
-            if (action === "save-config") {
-              const src = body?.config && typeof body.config === "object" ? body.config : body;
-              const saved = await saveVpsWgConfig(env, {
-                ...src.endpoint !== void 0 ? { endpoint: src.endpoint } : {},
-                ...src.publicKey !== void 0 ? { publicKey: src.publicKey } : {},
-                ...src.port !== void 0 ? { port: src.port } : {},
-                ...src.subnetPrefix !== void 0 || src.subnet !== void 0 ? { subnetPrefix: src.subnetPrefix ?? src.subnet } : {},
-                ...src.dns !== void 0 ? { dns: src.dns } : {},
-                ...src.mtu !== void 0 ? { mtu: src.mtu } : {},
-                ...src.iface !== void 0 ? { iface: src.iface } : {}
-              });
-              const caps = await detectVpsWgCapabilities({
-                env,
-                platform: activePlatform,
-                udpRelaySupported,
-                reqHost,
-                vpsWgHost
-              });
-              return json({ ok: true, backend: saved.backend, persistent: saved.persistent, capabilities: caps });
-            }
-            if (action === "init-server") {
-              if (!udpRelaySupported || activePlatform === "cloudflare" || activePlatform === "vercel") {
-                return json(
-                  {
-                    ok: false,
-                    error: "\u5F53\u524D\u8FD0\u884C\u5E73\u53F0\u4E0D\u652F\u6301\u5185\u7F6E WireGuard \u670D\u52A1\u7AEF\u521D\u59CB\u5316\uFF0C\u8BF7\u90E8\u7F72\u5230 Docker / cloady.io / VPS \u540E\u518D\u4F7F\u7528\u4E00\u952E\u521D\u59CB\u5316\u3002"
-                  },
-                  { status: 400 }
-                );
-              }
-              const initRes = await initVpsWgServer({
-                env,
-                platform: activePlatform,
-                udpRelaySupported,
-                reqHost,
-                vpsWgHost,
-                overrides: body || {}
-              });
-              return json(initRes);
-            }
-            const originRouting = resolveOriginRouting({ request, url, host, runtimeSettings, activePlatform });
-            const rawPref = String(runtimeSettings.preferredIPs || "").trim();
-            const parsedPref = parsePreferred(rawPref);
-            const tunnelServer = /^(?:direct|host)$/i.test(rawPref) ? host : parsedPref.length > 0 ? parsedPref[0].addr : originRouting.isCloudflareEdge ? DEFAULT_PREFERRED[0].addr : host;
-            const tunnelWsPath = wsPath ? runtimeSettings.disableEarlyData ? wsPath : normalizeWsPath(wsPath) : runtimeSettings.disableEarlyData ? "/" : "/?ed=2560";
-            const tunnel = {
-              uuid: userID,
-              host,
-              server: tunnelServer,
-              port: originRouting.isPlainHttpOrigin ? originRouting.directPort : url.port ? Number(url.port) : 443,
-              tls: !originRouting.isPlainHttpOrigin,
-              wsPath: tunnelWsPath,
-              disableEarlyData: Boolean(runtimeSettings.disableEarlyData),
-              enableEch: Boolean(runtimeSettings.enableEch)
-            };
-            const peerRes = await registerVpsWgPeer({
-              env,
+          if (action === "reset") {
+            const resetRes = await resetVpsWgState(env);
+            return json({
+              ok: true,
               platform: activePlatform,
               udpRelaySupported,
-              reqHost,
-              vpsWgHost,
-              tunnel,
-              wssTunnel: body?.wssTunnel !== false,
-              usePsk: body?.usePsk !== false,
-              peerName: body?.peerName || "",
-              serverOverride: body?.serverOverride || body || {}
+              backend: resetRes.backend,
+              persistent: resetRes.persistent,
+              initialized: false,
+              serverPublicKey: "",
+              listenPort: resetRes.state.listenPort,
+              endpointHost: host,
+              peers: []
             });
-            return json({ ok: true, ...peerRes });
-          } catch (err) {
-            return json({ ok: false, error: String(err?.message || err) }, { status: 400 });
           }
+          if (action === "delete") {
+            const targetId = String(body?.id || "").trim();
+            if (!targetId) return json({ ok: false, error: "\u7F3A\u5C11\u8981\u5220\u9664\u7684 Peer ID" }, { status: 400 });
+            const nextPeers = loaded.state.peers.filter((p) => p.id !== targetId);
+            const saved2 = await saveVpsWgState(env, { ...loaded.state, peers: nextPeers });
+            return json({
+              ok: true,
+              platform: activePlatform,
+              udpRelaySupported,
+              backend: saved2.backend,
+              persistent: saved2.persistent,
+              serverPublicKey: saved2.state.serverPublicKey,
+              listenPort: saved2.state.listenPort,
+              endpointHost: saved2.state.endpointHost || host,
+              peers: saved2.state.peers.map(sanitizePeerSummary)
+            });
+          }
+          if (!udpRelaySupported) {
+            return json(
+              {
+                ok: false,
+                platform: activePlatform,
+                udpRelaySupported: false,
+                error: "\u5F53\u524D\u8FD0\u884C\u5E73\u53F0\u4E0D\u652F\u6301\u51FA\u7AD9 UDP\uFF08\u5982 Cloudflare Workers/Pages \u6216 Vercel Serverless\uFF09\uFF0C\u65E0\u6CD5\u5728\u6B64\u4E00\u952E\u6CE8\u518C VPS WireGuard \u8282\u70B9\uFF1B\u8BF7\u90E8\u7F72\u5728\u72EC\u7ACB VPS\u3001Docker \u6216\u652F\u6301\u539F\u751F UDP \u7684\u5BB9\u5668\u5E73\u53F0\u3002"
+              },
+              { status: 400 }
+            );
+          }
+          const rawPort = body?.listenPort !== void 0 ? Number(body.listenPort) : loaded.state.listenPort;
+          const listenPort = Number.isInteger(rawPort) && rawPort >= 1 && rawPort <= 65535 ? rawPort : loaded.state.listenPort;
+          const endpointHost = body?.endpointHost !== void 0 ? sanitizeDomainInput(body.endpointHost) : loaded.state.endpointHost || host;
+          const customServerPub = String(body?.serverPublicKey || "").trim();
+          const stateInput = {
+            ...loaded.state,
+            listenPort,
+            endpointHost
+          };
+          if (customServerPub) {
+            if (!/^[A-Za-z0-9+/]{43}=$/.test(customServerPub)) {
+              return json({ ok: false, error: "\u81EA\u5B9A\u4E49\u670D\u52A1\u7AEF WireGuard \u516C\u94A5\u683C\u5F0F\u65E0\u6548\uFF08\u9700\u4E3A 44 \u4F4D Base64\uFF09" }, { status: 400 });
+            }
+            stateInput.serverPublicKey = customServerPub;
+            stateInput.serverPrivateKey = "";
+          }
+          if (action === "setserver") {
+            const saved2 = await saveVpsWgState(env, stateInput);
+            return json({
+              ok: true,
+              platform: activePlatform,
+              udpRelaySupported,
+              backend: saved2.backend,
+              persistent: saved2.persistent,
+              initialized: Boolean(saved2.state.serverPublicKey),
+              serverPublicKey: saved2.state.serverPublicKey,
+              listenPort: saved2.state.listenPort,
+              endpointHost: saved2.state.endpointHost || host,
+              peers: saved2.state.peers.map(sanitizePeerSummary)
+            });
+          }
+          const regionExits = await loadRegionExits(env);
+          const rawPref = String(runtimeSettings.preferredIPs || "").trim();
+          const parsedPref = parsePreferred(rawPref);
+          const tunnelServer = /^(?:direct|host)$/i.test(rawPref) || !rawPref && !runtimeSettings.randomPreferred ? host : parsedPref.length > 0 ? parsedPref[0].addr : host;
+          const tunnelWsPath = wsPath ? runtimeSettings.disableEarlyData ? wsPath : normalizeWsPath(wsPath) : runtimeSettings.disableEarlyData ? "/" : "/?ed=2560";
+          const wssTunnel = body?.wssTunnel !== void 0 ? Boolean(body.wssTunnel) : true;
+          const tunnel = {
+            uuid: userID,
+            host,
+            server: tunnelServer,
+            port: tlsCtx.directPort || (tlsCtx.directTls ? 443 : 80),
+            tls: tlsCtx.directTls,
+            wsPath: tunnelWsPath,
+            disableEarlyData: Boolean(runtimeSettings.disableEarlyData),
+            enableEch: Boolean(runtimeSettings.enableEch)
+          };
+          const { nextState, peer, bundle } = await registerVpsWireGuardPeer(stateInput, {
+            peerName: body?.peerName || "",
+            listenPort,
+            endpointHost,
+            defaultHost: host,
+            wssTunnel,
+            udpRelaySupported,
+            tunnel,
+            region: normalizeRegionCode(body?.region || ""),
+            strictRegion: Boolean(body?.strictRegion),
+            avoidRegions: runtimeSettings.warpAvoidRegions || [],
+            regionExits
+          });
+          const saved = await saveVpsWgState(env, nextState);
+          return json({
+            ok: true,
+            platform: activePlatform,
+            udpRelaySupported,
+            backend: saved.backend,
+            persistent: saved.persistent,
+            serverPublicKey: saved.state.serverPublicKey,
+            listenPort: saved.state.listenPort,
+            endpointHost: saved.state.endpointHost || host,
+            peer: sanitizePeerSummary(peer),
+            peers: saved.state.peers.map(sanitizePeerSummary),
+            ...bundle
+          });
         }
       }
       if (route === "/api/password" && request.method === "POST") {
@@ -11536,16 +11452,9 @@ function createApp({ connect: connect2, udpConnect = null, platform = "cloudflar
     }
     if (route === "/" || route === "") {
       if (await isAuthed(request, env)) {
-        const [regionExits, storageHealth, vpsWgCapabilities] = await Promise.all([
+        const [regionExits, storageHealth] = await Promise.all([
           loadRegionExits(env),
-          checkStorageHealth(env, activePlatform),
-          detectVpsWgCapabilities({
-            env,
-            platform: activePlatform,
-            udpRelaySupported: Boolean(udpConnect),
-            reqHost,
-            vpsWgHost
-          })
+          checkStorageHealth(env, activePlatform)
         ]);
         return html(
           panelPage({
@@ -11559,8 +11468,11 @@ function createApp({ connect: connect2, udpConnect = null, platform = "cloudflar
             subPrefix: hideSub && base ? base : "",
             runtimeSettings,
             storageHealth,
-            vpsWgCapabilities,
+            tlsDiagnostics: tlsCtx,
+            routeDiagnostics,
+            serverEpochMs: Date.now(),
             platform: activePlatform,
+            tcpSupported: activePlatform !== "vercel",
             udpRelaySupported: Boolean(udpConnect),
             antiDetection: {
               adminPathSet: Boolean(base),

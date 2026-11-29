@@ -483,3 +483,68 @@ test('resolveEffectiveTlsContext detects Cloudflare Flexible SSL and plain HTTP 
   assert.equal(payload.vless[0].tls, false);
   assert.match(payload.vless[0].link, /security=none/);
 });
+
+test('non-CF platforms auto-fallback empty PREFERRED_IPS to direct host when unproxied, honor x-forwarded-port, and expose tcpSupported flags', async () => {
+  // x-forwarded-port custom HTTPS port
+  const customPortCtx = resolveEffectiveTlsContext({
+    request: new Request('http://app.cloady.example/api/nodes', {
+      headers: { 'x-forwarded-proto': 'https', 'x-forwarded-port': '8443' },
+    }),
+    url: new URL('http://app.cloady.example/api/nodes'),
+    runtimeSettings: { tlsMode: 'auto', domain: '' },
+    activePlatform: 'docker',
+  });
+  assert.equal(customPortCtx.directTls, true);
+  assert.equal(customPortCtx.directPort, 8443);
+
+  const app = createApp({ connect: () => { throw new Error('unused'); }, platform: 'docker' });
+  const env = { UUID, PASSWORD: 'TestStrongPassword!99' };
+  const form = new FormData();
+  form.set('password', env.PASSWORD);
+  const loginRes = await app.handleFetch(
+    new Request('https://my-app.cloady.example/login', { method: 'POST', body: form }),
+    env,
+  );
+  const cookie = (loginRes.headers.get('set-cookie') || '').split(';')[0];
+
+  // Direct container request (no cf-ray / cf-visitor) -> autoDirectApplied=true -> address=my-app.cloady.example
+  const directNodesRes = await app.handleFetch(
+    new Request('https://my-app.cloady.example/api/nodes', { headers: { Cookie: cookie } }),
+    env,
+  );
+  assert.equal(directNodesRes.status, 200);
+  const directPayload = await directNodesRes.json();
+  assert.equal(directPayload.tcpSupported, true);
+  assert.equal(directPayload.viaCloudflare, false);
+  assert.equal(directPayload.autoDirectApplied, true);
+  assert.ok(directPayload.vless.every((n) => n.address === 'my-app.cloady.example' && n.port === 443 && n.tls === true));
+
+  // Request proxied behind Cloudflare (cf-ray present) -> keeps CF DEFAULT_PREFERRED
+  const cfProxiedRes = await app.handleFetch(
+    new Request('https://my-app.cloady.example/api/nodes', {
+      headers: { Cookie: cookie, 'cf-ray': '8a1b2c3d4e5f6789-SJC' },
+    }),
+    env,
+  );
+  assert.equal(cfProxiedRes.status, 200);
+  const cfPayload = await cfProxiedRes.json();
+  assert.equal(cfPayload.viaCloudflare, true);
+  assert.equal(cfPayload.autoDirectApplied, false);
+  const allowedCf = new Set(DEFAULT_PREFERRED.map((d) => d.addr));
+  assert.ok(cfPayload.vless.some((n) => allowedCf.has(n.address)));
+
+  // Vercel platform reports tcpSupported=false
+  const vercelApp = createApp({ connect: () => { throw new Error('unused'); }, platform: 'vercel' });
+  const vLogin = await vercelApp.handleFetch(
+    new Request('https://my-app.vercel.app/login', { method: 'POST', body: form }),
+    env,
+  );
+  const vCookie = (vLogin.headers.get('set-cookie') || '').split(';')[0];
+  const vNodesRes = await vercelApp.handleFetch(
+    new Request('https://my-app.vercel.app/api/nodes', { headers: { Cookie: vCookie } }),
+    env,
+  );
+  const vPayload = await vNodesRes.json();
+  assert.equal(vPayload.tcpSupported, false);
+});
+

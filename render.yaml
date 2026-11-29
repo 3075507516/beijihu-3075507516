@@ -4,8 +4,7 @@ services:
     env: node
     plan: free
     region: oregon
-    healthCheckPath: /healthz
-    buildCommand: npm install --omit=dev
+    buildCommand: npm install --omit=dev --no-audit --no-fund
     startCommand: node server.mjs
     envVars:
       - key: UUID
@@ -14,5 +13,9 @@ services:
         sync: false
       - key: DEPLOY_PLATFORM
         value: render
+      - key: PREFERRED_IPS
+        value: direct
+      - key: TLS_MODE
+        value: tls
       - key: PORT
         value: 8787

@@ -275,3 +275,53 @@ test('createApp + Node HTTP/WebSocket bridge authenticates, serves nodes, and tu
     await new Promise((resolve) => targetHttp.close(resolve));
   }
 });
+
+test('nodeConnect strips IPv6 square brackets and createNodeWebSocketBridge ignores writes after socket destruction', async () => {
+  // Bracketed IPv6 literal normalization test against ::1 if host supports IPv6 loopback
+  const ipv6Server = net.createServer((sock) => {
+    sock.on('data', (chunk) => sock.write(chunk));
+  });
+  let ipv6Bound = false;
+  try {
+    await new Promise((resolve, reject) => {
+      ipv6Server.once('error', reject);
+      ipv6Server.listen(0, '::1', resolve);
+    });
+    ipv6Bound = true;
+  } catch {
+    // Environment may disable ::1; still verify bridge closed-socket safety below
+  }
+
+  if (ipv6Bound) {
+    const { port } = ipv6Server.address();
+    const client = nodeConnect({ hostname: '[::1]', port });
+    try {
+      await client.opened;
+      const writer = client.writable.getWriter();
+      await writer.write(new TextEncoder().encode('v6-ok'));
+      const reader = client.readable.getReader();
+      const { value } = await reader.read();
+      assert.equal(new TextDecoder().decode(value), 'v6-ok');
+      reader.releaseLock();
+      writer.releaseLock();
+    } finally {
+      client.close();
+      await new Promise((resolve) => ipv6Server.close(resolve));
+    }
+  } else {
+    ipv6Server.close();
+  }
+
+  // Verify send() and close() on a destroyed bridge socket do not throw
+  const fakeSocket = new net.Socket();
+  fakeSocket.destroy();
+  const bridge = createNodeWebSocketBridge(
+    { headers: { 'sec-websocket-key': 'dGhlIHNhbXBsZSBub25jZQ==' } },
+    fakeSocket,
+    Buffer.alloc(0),
+  );
+  const [, serverSocket] = bridge.createWebSocketPair();
+  assert.doesNotThrow(() => serverSocket.send(new Uint8Array([1, 2, 3])));
+  assert.doesNotThrow(() => serverSocket.close(1000));
+});
+
