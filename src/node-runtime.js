@@ -8,7 +8,12 @@ import dgram from 'node:dgram';
 import dns from 'node:dns';
 import crypto from 'node:crypto';
 import fs from 'node:fs/promises';
+import os from 'node:os';
 import path from 'node:path';
+import { execFile } from 'node:child_process';
+import { promisify } from 'node:util';
+
+const execFileAsync = promisify(execFile);
 
 export function nodeConnect({ hostname, port }) {
   const cleanHost = String(hostname || '').replace(/^\[|\]$/g, '').trim();
@@ -604,3 +609,102 @@ export async function sendWebResponseToNode(res, webRes) {
   const buf = Buffer.from(await webRes.arrayBuffer());
   res.end(buf);
 }
+
+export function createNodeVpsWgHost() {
+  const sanitizeIface = (iface) => {
+    const clean = String(iface || 'wg0').trim();
+    return /^wg[0-9a-z_-]{0,12}$/i.test(clean) ? clean : 'wg0';
+  };
+
+  return {
+    async detectPublicIp() {
+      const probes = [
+        async () => {
+          const res = await fetch('https://1.1.1.1/cdn-cgi/trace', { signal: AbortSignal.timeout(2500) });
+          if (!res.ok) return '';
+          const text = await res.text();
+          const m = text.match(/^ip=(.+)$/m);
+          return m ? m[1].trim() : '';
+        },
+        async () => {
+          const res = await fetch('https://api.ipify.org', { signal: AbortSignal.timeout(2500) });
+          if (!res.ok) return '';
+          return (await res.text()).trim();
+        },
+      ];
+      for (const probe of probes) {
+        try {
+          const ip = await probe();
+          if (ip && net.isIP(ip)) return ip;
+        } catch {
+          // try next probe
+        }
+      }
+      return '';
+    },
+
+    async probeKernelInterface(iface = 'wg0') {
+      const cleanIface = sanitizeIface(iface);
+      const base = {
+        runtime: 'node',
+        wgCliAvailable: false,
+        wgInterfaceUp: false,
+        iface: cleanIface,
+        listenPort: null,
+        publicKey: '',
+      };
+      try {
+        const { stdout } = await execFileAsync('wg', ['show', cleanIface], { timeout: 2000 });
+        const pubMatch = stdout.match(/public key:\s*([A-Za-z0-9+/=]{42,44})/i);
+        const portMatch = stdout.match(/listening port:\s*(\d{1,5})/i);
+        const parsedPort = portMatch ? Number(portMatch[1]) : null;
+        return {
+          ...base,
+          wgCliAvailable: true,
+          wgInterfaceUp: Boolean(pubMatch),
+          listenPort: Number.isInteger(parsedPort) && parsedPort >= 1 && parsedPort <= 65535 ? parsedPort : null,
+          publicKey: pubMatch ? pubMatch[1].trim() : '',
+        };
+      } catch (err) {
+        return {
+          ...base,
+          wgCliAvailable: err?.code !== 'ENOENT',
+        };
+      }
+    },
+
+    async authorizePeer({ iface = 'wg0', publicKey, presharedKey = '', allowedIps = '' } = {}) {
+      const cleanIface = sanitizeIface(iface);
+      const cleanPub = String(publicKey || '').trim();
+      const cleanIps = String(allowedIps || '').trim();
+      if (!/^[A-Za-z0-9+/]{42,44}=$/.test(cleanPub)) {
+        return { kernelApplied: false, detail: 'invalid client publicKey' };
+      }
+      if (!/^[0-9a-fA-F:.,/\s]{3,128}$/.test(cleanIps)) {
+        return { kernelApplied: false, detail: 'invalid allowedIps' };
+      }
+
+      let pskFile = '';
+      try {
+        const args = ['set', cleanIface, 'peer', cleanPub];
+        const cleanPsk = String(presharedKey || '').trim();
+        if (cleanPsk && /^[A-Za-z0-9+/]{42,44}=$/.test(cleanPsk)) {
+          const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'bjh-psk-'));
+          pskFile = path.join(tmpDir, 'psk');
+          await fs.writeFile(pskFile, `${cleanPsk}\n`, { mode: 0o600 });
+          args.push('preshared-key', pskFile);
+        }
+        args.push('allowed-ips', cleanIps.replace(/\s+/g, ''));
+        await execFileAsync('wg', args, { timeout: 3000 });
+        return { kernelApplied: true, detail: `wg set ${cleanIface} ok` };
+      } catch (err) {
+        return { kernelApplied: false, detail: String(err?.message || err) };
+      } finally {
+        if (pskFile) {
+          await fs.rm(path.dirname(pskFile), { recursive: true, force: true }).catch(() => {});
+        }
+      }
+    },
+  };
+}
+

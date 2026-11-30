@@ -51,19 +51,22 @@ import {
   deleteWarpHistoryItem,
   clearWarpHistory,
   syncWarpHistory,
-  loadVpsWgState,
-  saveVpsWgState,
-  resetVpsWgState,
   sanitizeDomainInput,
 } from './regions.js';
 import { loginPage, panelPage } from './html.js';
 import {
   generateWarpNode,
   buildWarpProfileBundle,
-  registerVpsWireGuardPeer,
-  buildVpsWireGuardServerSetup,
   WARP_ENDPOINTS,
 } from './warp.js';
+import {
+  detectVpsWgCapabilities,
+  initVpsWgServer,
+  registerVpsWgPeer,
+  saveVpsWgConfig,
+  deleteVpsWgPeer,
+  resetVpsWgConfig,
+} from './vps-wg.js';
 import { camouflage } from './camouflage.js';
 
 export function detectRouteConflicts({ adminBase = '', wsPath = '', hideSub = false } = {}) {
@@ -214,10 +217,27 @@ function hasValidOrigin(request) {
   }
 }
 
-export function createApp({ connect, udpConnect = null, platform = 'cloudflare' } = {}) {
+export function createApp({ connect, udpConnect = null, platform = 'cloudflare', vpsWgHost = null } = {}) {
   const runtime = createProxyRuntime(connect, udpConnect);
 
   async function handleFetch(request, env = {}, wsExtras = null) {
+    const url = new URL(request.url);
+    const activePlatform = env.DEPLOY_PLATFORM || platform;
+
+    // Container / PaaS healthcheck (must return 200 OK even before UUID/PASSWORD are set)
+    if (url.pathname === '/healthz' && (request.method === 'GET' || request.method === 'HEAD')) {
+      const configuredUuid = Boolean(env.UUID && isValidUUID(env.UUID));
+      const configuredPass = Boolean(env.PASSWORD || env.DB || env.KV);
+      return json({
+        ok: true,
+        platform: activePlatform,
+        configured: configuredUuid && configuredPass,
+        tcpSupported: activePlatform !== 'vercel',
+        udpRelaySupported: Boolean(udpConnect),
+        timestamp: new Date().toISOString(),
+      });
+    }
+
     const userID = env.UUID && isValidUUID(env.UUID) ? env.UUID.toLowerCase() : '';
     if (!userID) {
       return new Response('配置错误：请在部署平台设置 UUID（标准 UUIDv4）和 PASSWORD。', { status: 503 });
@@ -238,7 +258,6 @@ export function createApp({ connect, udpConnect = null, platform = 'cloudflare' 
     const wsPath = rawWsPath ? (rawWsPath.startsWith('/') ? rawWsPath : `/${rawWsPath}`) : '';
     const adminBase = (env.ADMIN_PATH || '').replace(/\/+$/, '');
 
-    const url = new URL(request.url);
     const forwardedHost = request.headers.get('x-forwarded-host');
     let reqHost = url.hostname;
     if (forwardedHost) {
@@ -255,7 +274,6 @@ export function createApp({ connect, udpConnect = null, platform = 'cloudflare' 
     const ssPassword = env.SS_PASSWORD || env.TROJAN_PASSWORD || env.TUIC_PASSWORD || userID;
     const ssPasswords = [...new Set([env.SS_PASSWORD, env.TROJAN_PASSWORD, env.TUIC_PASSWORD, userID].filter(Boolean))];
 
-    const activePlatform = env.DEPLOY_PLATFORM || platform;
     const hideSub = env.HIDE_SUB === 'true' || env.HIDE_SUB === '1';
     const wsPrefix = wsPath ? wsPath.split('?')[0].replace(/\/+$/, '') : '';
     const routeDiagnostics = detectRouteConflicts({ adminBase, wsPath, hideSub });
@@ -751,51 +769,42 @@ export function createApp({ connect, udpConnect = null, platform = 'cloudflare' 
 
       if (route === '/api/vps-wg') {
         const udpRelaySupported = Boolean(udpConnect);
-        const loaded = await loadVpsWgState(env);
-        const sanitizePeerSummary = (p) => ({
-          id: p.id,
-          name: p.name,
-          publicKey: p.publicKey,
-          v4: p.v4,
-          v6: p.v6,
-          createdAt: p.createdAt,
-        });
+        const persistBackend = env.DB ? 'D1' : env.KV ? 'KV' : '内存会话 (建议挂载 /data 或绑定 KV 持久保存)';
+        const isPersistent = Boolean(env.DB || env.KV);
 
         if (request.method === 'GET') {
-          const includeSetup = url.searchParams.get('setup') === '1';
-          return json({
-            ok: true,
+          const caps = await detectVpsWgCapabilities({
+            env,
             platform: activePlatform,
             udpRelaySupported,
-            backend: loaded.backend,
-            persistent: loaded.persistent,
-            initialized: Boolean(loaded.state.serverPublicKey),
-            serverPublicKey: loaded.state.serverPublicKey,
-            hasServerPrivateKey: Boolean(loaded.state.serverPrivateKey),
-            listenPort: loaded.state.listenPort,
-            endpointHost: loaded.state.endpointHost || host,
-            peers: loaded.state.peers.map(sanitizePeerSummary),
-            ...(includeSetup && loaded.state.serverPublicKey
-              ? { serverSetup: buildVpsWireGuardServerSetup(loaded.state) }
-              : {}),
+            reqHost: host,
+            vpsWgHost,
+          });
+          return json({
+            ok: true,
+            udpRelaySupported,
+            backend: persistBackend,
+            persistent: isPersistent,
+            initialized: caps.serverReady,
+            serverPublicKey: caps.effectivePublicKey,
+            hasServerPrivateKey: caps.config.hasServerPrivateKey,
+            listenPort: caps.config.port,
+            endpointHost: (caps.config.endpoint || '').split(':')[0] || host,
+            ...caps,
           });
         }
 
         if (request.method === 'DELETE') {
           const targetId = String(url.searchParams.get('id') || '').trim();
           if (!targetId) return json({ ok: false, error: '缺少 Peer ID' }, { status: 400 });
-          const nextPeers = loaded.state.peers.filter((p) => p.id !== targetId);
-          const saved = await saveVpsWgState(env, { ...loaded.state, peers: nextPeers });
+          const delRes = await deleteVpsWgPeer(env, targetId);
           return json({
-            ok: true,
+            ...delRes,
             platform: activePlatform,
             udpRelaySupported,
-            backend: saved.backend,
-            persistent: saved.persistent,
-            serverPublicKey: saved.state.serverPublicKey,
-            listenPort: saved.state.listenPort,
-            endpointHost: saved.state.endpointHost || host,
-            peers: saved.state.peers.map(sanitizePeerSummary),
+            serverPublicKey: delRes.config.publicKey,
+            listenPort: delRes.config.port,
+            endpointHost: (delRes.config.endpoint || '').split(':')[0] || host,
           });
         }
 
@@ -804,44 +813,56 @@ export function createApp({ connect, udpConnect = null, platform = 'cloudflare' 
           const action = String(body?.action || 'register').toLowerCase();
 
           if (action === 'reset') {
-            const resetRes = await resetVpsWgState(env);
+            const resetRes = await resetVpsWgConfig(env);
             return json({
-              ok: true,
+              ...resetRes,
               platform: activePlatform,
               udpRelaySupported,
-              backend: resetRes.backend,
-              persistent: resetRes.persistent,
-              initialized: false,
-              serverPublicKey: '',
-              listenPort: resetRes.state.listenPort,
+              listenPort: resetRes.config.port,
               endpointHost: host,
-              peers: [],
             });
           }
 
           if (action === 'delete') {
             const targetId = String(body?.id || '').trim();
             if (!targetId) return json({ ok: false, error: '缺少要删除的 Peer ID' }, { status: 400 });
-            const nextPeers = loaded.state.peers.filter((p) => p.id !== targetId);
-            const saved = await saveVpsWgState(env, { ...loaded.state, peers: nextPeers });
+            const delRes = await deleteVpsWgPeer(env, targetId);
             return json({
-              ok: true,
+              ...delRes,
               platform: activePlatform,
               udpRelaySupported,
-              backend: saved.backend,
-              persistent: saved.persistent,
-              serverPublicKey: saved.state.serverPublicKey,
-              listenPort: saved.state.listenPort,
-              endpointHost: saved.state.endpointHost || host,
-              peers: saved.state.peers.map(sanitizePeerSummary),
+              serverPublicKey: delRes.config.publicKey,
+              listenPort: delRes.config.port,
+              endpointHost: (delRes.config.endpoint || '').split(':')[0] || host,
             });
           }
 
-          if (!udpRelaySupported) {
+          const customServerPub = String(body?.serverPublicKey ?? body?.publicKey ?? '').trim();
+          if (customServerPub && !/^[A-Za-z0-9+/]{42,44}=$/.test(customServerPub)) {
+            return json({ ok: false, error: '自定义服务端 WireGuard 公钥格式无效（需为 44 位 Base64）' }, { status: 400 });
+          }
+
+          const rawPort = body?.listenPort ?? body?.port;
+          let parsedPort;
+          if (rawPort !== undefined && rawPort !== '') {
+            const p = Number(rawPort);
+            if (!Number.isInteger(p) || p < 1 || p > 65535) {
+              return json({ ok: false, error: 'WireGuard 监听端口必须在 1–65535 之间' }, { status: 400 });
+            }
+            parsedPort = p;
+          }
+
+          const cleanEndpointHost = body?.endpointHost !== undefined ? sanitizeDomainInput(body.endpointHost) : '';
+          const explicitEndpoint = body?.endpoint ? String(body.endpoint).trim() : '';
+          const resolvedEndpoint =
+            explicitEndpoint || (cleanEndpointHost ? `${cleanEndpointHost}:${parsedPort || 51820}` : undefined);
+
+          if (!udpRelaySupported || activePlatform === 'cloudflare' || activePlatform === 'vercel') {
             return json(
               {
                 ok: false,
                 platform: activePlatform,
+                supported: false,
                 udpRelaySupported: false,
                 error:
                   '当前运行平台不支持出站 UDP（如 Cloudflare Workers/Pages 或 Vercel Serverless），无法在此一键注册 VPS WireGuard 节点；请部署在独立 VPS、Docker 或支持原生 UDP 的容器平台。',
@@ -850,43 +871,61 @@ export function createApp({ connect, udpConnect = null, platform = 'cloudflare' 
             );
           }
 
-          const rawPort = body?.listenPort !== undefined ? Number(body.listenPort) : loaded.state.listenPort;
-          const listenPort =
-            Number.isInteger(rawPort) && rawPort >= 1 && rawPort <= 65535 ? rawPort : loaded.state.listenPort;
-          const endpointHost = body?.endpointHost !== undefined
-            ? sanitizeDomainInput(body.endpointHost)
-            : (loaded.state.endpointHost || host);
-          const customServerPub = String(body?.serverPublicKey || '').trim();
-          const stateInput = {
-            ...loaded.state,
-            listenPort,
-            endpointHost,
-          };
-          if (customServerPub) {
-            if (!/^[A-Za-z0-9+/]{43}=$/.test(customServerPub)) {
-              return json({ ok: false, error: '自定义服务端 WireGuard 公钥格式无效（需为 44 位 Base64）' }, { status: 400 });
+          if (action === 'init-server') {
+            try {
+              const initRes = await initVpsWgServer({
+                env,
+                platform: activePlatform,
+                udpRelaySupported,
+                reqHost: host,
+                vpsWgHost,
+                overrides: {
+                  ...(parsedPort !== undefined ? { port: parsedPort } : {}),
+                  ...(resolvedEndpoint !== undefined ? { endpoint: resolvedEndpoint } : {}),
+                  ...(body?.subnetPrefix !== undefined ? { subnetPrefix: body.subnetPrefix } : {}),
+                  ...(body?.subnet !== undefined ? { subnet: body.subnet } : {}),
+                  ...(body?.dns !== undefined ? { dns: body.dns } : {}),
+                  ...(body?.mtu !== undefined ? { mtu: body.mtu } : {}),
+                  ...(body?.iface !== undefined ? { iface: body.iface } : {}),
+                },
+              });
+              return json({
+                ...initRes,
+                platform: activePlatform,
+                udpRelaySupported,
+              });
+            } catch (err) {
+              return json({ ok: false, error: String(err?.message || err) }, { status: 400 });
             }
-            stateInput.serverPublicKey = customServerPub;
-            stateInput.serverPrivateKey = '';
           }
 
-          if (action === 'setserver') {
-            const saved = await saveVpsWgState(env, stateInput);
-            return json({
-              ok: true,
-              platform: activePlatform,
-              udpRelaySupported,
-              backend: saved.backend,
-              persistent: saved.persistent,
-              initialized: Boolean(saved.state.serverPublicKey),
-              serverPublicKey: saved.state.serverPublicKey,
-              listenPort: saved.state.listenPort,
-              endpointHost: saved.state.endpointHost || host,
-              peers: saved.state.peers.map(sanitizePeerSummary),
-            });
+          if (action === 'setserver' || action === 'save-server') {
+            try {
+              const saved = await saveVpsWgConfig(env, {
+                ...(parsedPort !== undefined ? { port: parsedPort } : {}),
+                ...(resolvedEndpoint !== undefined ? { endpoint: resolvedEndpoint } : {}),
+                ...(customServerPub ? { publicKey: customServerPub, privateKey: '' } : {}),
+                ...(body?.subnetPrefix !== undefined ? { subnetPrefix: body.subnetPrefix } : {}),
+                ...(body?.dns !== undefined ? { dns: body.dns } : {}),
+                ...(body?.mtu !== undefined ? { mtu: body.mtu } : {}),
+              });
+              return json({
+                ok: true,
+                platform: activePlatform,
+                udpRelaySupported,
+                backend: saved.backend,
+                persistent: saved.persistent,
+                initialized: Boolean(saved.config.publicKey),
+                serverPublicKey: saved.config.publicKey,
+                listenPort: saved.config.port,
+                endpointHost: (saved.config.endpoint || '').split(':')[0] || host,
+                peers: saved.config.peers,
+              });
+            } catch (err) {
+              return json({ ok: false, error: String(err?.message || err) }, { status: 400 });
+            }
           }
 
-          const regionExits = await loadRegionExits(env);
           const rawPref = String(runtimeSettings.preferredIPs || '').trim();
           const parsedPref = parsePreferred(rawPref);
           const tunnelServer =
@@ -899,6 +938,7 @@ export function createApp({ connect, udpConnect = null, platform = 'cloudflare' 
             ? (runtimeSettings.disableEarlyData ? wsPath : normalizeWsPath(wsPath))
             : (runtimeSettings.disableEarlyData ? '/' : '/?ed=2560');
           const wssTunnel = body?.wssTunnel !== undefined ? Boolean(body.wssTunnel) : true;
+          const usePsk = body?.usePsk !== undefined ? Boolean(body.usePsk) : true;
           const tunnel = {
             uuid: userID,
             host,
@@ -910,33 +950,38 @@ export function createApp({ connect, udpConnect = null, platform = 'cloudflare' 
             enableEch: Boolean(runtimeSettings.enableEch),
           };
 
-          const { nextState, peer, bundle } = await registerVpsWireGuardPeer(stateInput, {
-            peerName: body?.peerName || '',
-            listenPort,
-            endpointHost,
-            defaultHost: host,
-            wssTunnel,
-            udpRelaySupported,
-            tunnel,
-            region: normalizeRegionCode(body?.region || ''),
-            strictRegion: Boolean(body?.strictRegion),
-            avoidRegions: runtimeSettings.warpAvoidRegions || [],
-            regionExits,
-          });
-          const saved = await saveVpsWgState(env, nextState);
-          return json({
-            ok: true,
-            platform: activePlatform,
-            udpRelaySupported,
-            backend: saved.backend,
-            persistent: saved.persistent,
-            serverPublicKey: saved.state.serverPublicKey,
-            listenPort: saved.state.listenPort,
-            endpointHost: saved.state.endpointHost || host,
-            peer: sanitizePeerSummary(peer),
-            peers: saved.state.peers.map(sanitizePeerSummary),
-            ...bundle,
-          });
+          try {
+            const bundle = await registerVpsWgPeer({
+              env,
+              platform: activePlatform,
+              udpRelaySupported,
+              reqHost: host,
+              vpsWgHost,
+              tunnel,
+              wssTunnel,
+              usePsk,
+              peerName: body?.peerName || '',
+              serverOverride: {
+                ...(parsedPort !== undefined ? { port: parsedPort } : {}),
+                ...(resolvedEndpoint !== undefined ? { endpoint: resolvedEndpoint } : {}),
+                ...(customServerPub ? { publicKey: customServerPub } : {}),
+                ...(body?.subnetPrefix !== undefined ? { subnetPrefix: body.subnetPrefix } : {}),
+                ...(body?.subnet !== undefined ? { subnet: body.subnet } : {}),
+                ...(body?.dns !== undefined ? { dns: body.dns } : {}),
+                ...(body?.mtu !== undefined ? { mtu: body.mtu } : {}),
+              },
+            });
+            return json({
+              ok: true,
+              platform: activePlatform,
+              serverPublicKey: bundle.peerPublicKey,
+              listenPort: Number(bundle.endpoint.split(':').pop()) || 51820,
+              endpointHost: (bundle.endpoint || '').split(':')[0] || host,
+              ...bundle,
+            });
+          } catch (err) {
+            return json({ ok: false, error: String(err?.message || err) }, { status: 400 });
+          }
         }
       }
 

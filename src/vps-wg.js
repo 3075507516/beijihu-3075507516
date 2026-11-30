@@ -246,6 +246,52 @@ export async function saveVpsWgConfig(env = {}, updates = {}) {
   return { backend: '内存会话 (建议挂载 /data 或绑定 KV 持久保存)', persistent: false, config: next };
 }
 
+export function sanitizePeerSummary(p) {
+  if (!p || typeof p !== 'object') return null;
+  const octet = Number(p.octet) || 0;
+  const id = String(p.id || `vpswg-${octet || 'peer'}`).trim();
+  const name = String(p.name || p.label || `北极狐-VPS-WG-${octet || 'peer'}`).trim();
+  return {
+    id,
+    name,
+    label: p.label || name,
+    octet,
+    publicKey: p.publicKey || '',
+    v4: p.v4 || '',
+    v6: p.v6 || '',
+    createdAt: p.createdAt || '',
+  };
+}
+
+export function buildVpsWgServerSetup(cfg = {}, latestPeer = null) {
+  const iface = sanitizeIface(cfg.iface || 'wg0');
+  const listenPort = Number(cfg.port) || DEFAULT_PORT;
+  const serverPrivateKey = cfg.privateKey || '<替换为你的_VPS_WireGuard_PrivateKey>';
+  const peers = Array.isArray(cfg.peers) ? cfg.peers : [];
+  const wg0Conf = buildHostWgSetupScript({
+    privateKey: serverPrivateKey,
+    subnetPrefix: cfg.subnetPrefix || DEFAULT_SUBNET_PREFIX,
+    v6Prefix: cfg.v6Prefix || DEFAULT_V6_PREFIX,
+    port: listenPort,
+    iface,
+    peers,
+  });
+  let wgAddPeerCmd = '';
+  if (latestPeer && latestPeer.publicKey) {
+    const allowed = [latestPeer.v4, latestPeer.v6].filter(Boolean).join(',');
+    wgAddPeerCmd = latestPeer.presharedKey
+      ? `wg set ${iface} peer ${latestPeer.publicKey} preshared-key <(echo '${latestPeer.presharedKey}') allowed-ips ${allowed}`
+      : `wg set ${iface} peer ${latestPeer.publicKey} allowed-ips ${allowed}`;
+  }
+  return {
+    iface,
+    listenPort,
+    serverPublicKey: cfg.publicKey || '',
+    wg0Conf,
+    wgAddPeerCmd,
+  };
+}
+
 function redactPublicConfig(cfg) {
   return {
     iface: cfg.iface,
@@ -259,6 +305,44 @@ function redactPublicConfig(cfg) {
     hasServerPrivateKey: Boolean(cfg.privateKey),
     nextHostOctet: cfg.nextHostOctet,
     registeredCount: Array.isArray(cfg.peers) ? cfg.peers.length : 0,
+  };
+}
+
+export async function deleteVpsWgPeer(env = {}, targetId = '') {
+  const cleanId = String(targetId || '').trim();
+  const current = await loadVpsWgConfig(env);
+  const nextPeers = (current.peers || []).filter((p) => {
+    const summary = sanitizePeerSummary(p);
+    return summary && summary.id !== cleanId;
+  });
+  const saved = await saveVpsWgConfig(env, { peers: nextPeers });
+  return {
+    ok: true,
+    backend: saved.backend,
+    persistent: saved.persistent,
+    config: redactPublicConfig(saved.config),
+    peers: (saved.config.peers || []).map(sanitizePeerSummary).filter(Boolean),
+    serverSetup: buildVpsWgServerSetup(saved.config),
+  };
+}
+
+export async function resetVpsWgConfig(env = {}) {
+  memoryVpsWgState = null;
+  const saved = await saveVpsWgConfig(env, {
+    endpoint: '',
+    publicKey: '',
+    privateKey: '',
+    nextHostOctet: 2,
+    peers: [],
+  });
+  return {
+    ok: true,
+    backend: saved.backend,
+    persistent: saved.persistent,
+    initialized: false,
+    serverPublicKey: '',
+    config: redactPublicConfig(saved.config),
+    peers: [],
   };
 }
 
@@ -322,6 +406,13 @@ export async function detectVpsWgCapabilities({
       '🐳 已运行在 Node.js / Docker 容器环境（支持 TCP 443 WSS-UDP 中继 & 客户端一键注册）：可点击「🔑 一键生成服务端 wg0.conf」在宿主机启用内核 WireGuard，或直接填入已有 VPS 的公钥与 Endpoint 一键注册节点。';
   }
 
+  const peers = (saved.peers || []).map(sanitizePeerSummary).filter(Boolean);
+  const mergedCfg = {
+    ...saved,
+    endpoint: saved.endpoint || suggestedEndpoint,
+    port: effectivePort,
+    publicKey: effectivePublicKey,
+  };
   return {
     supported: canHostNode,
     platform: activePlatform,
@@ -332,12 +423,9 @@ export async function detectVpsWgCapabilities({
     suggestedEndpoint,
     effectivePublicKey,
     serverReady: Boolean(effectivePublicKey && (saved.endpoint || suggestedEndpoint)),
-    config: redactPublicConfig({
-      ...saved,
-      endpoint: saved.endpoint || suggestedEndpoint,
-      port: effectivePort,
-      publicKey: effectivePublicKey,
-    }),
+    peers,
+    ...(effectivePublicKey ? { serverSetup: buildVpsWgServerSetup(mergedCfg) } : {}),
+    config: redactPublicConfig(mergedCfg),
   };
 }
 
@@ -423,6 +511,8 @@ export async function initVpsWgServer({
     iface,
     serverConf,
     oneLineInstallCmd,
+    serverSetup: buildVpsWgServerSetup(saved.config),
+    peers: caps.peers,
     capabilities: caps,
   };
 }
@@ -860,8 +950,11 @@ export async function registerVpsWgPeer({
     });
   }
 
+  const peerId = `vpswg-${octet}-${Date.now().toString(36)}`;
   const peerRecord = {
+    id: peerId,
     octet,
+    name: cleanLabel,
     label: cleanLabel,
     publicKey: clientPublicKey,
     ...(presharedKey ? { presharedKey } : {}),
@@ -890,6 +983,7 @@ export async function registerVpsWgPeer({
   const linkParams = new URLSearchParams({
     address: `${v4},${v6}`,
     publickey: peerPublicKey,
+    ...(presharedKey ? { presharedkey: presharedKey } : {}),
     mtu: String(mtu),
   });
   const link = `wireguard://${encodeURIComponent(privateKey)}@${uriHost}:${serverPort}/?${linkParams.toString()}#${encodeURIComponent(cleanLabel)}`;
@@ -958,8 +1052,12 @@ export async function registerVpsWgPeer({
   });
 
   const slug = `vps-${octet}`;
+  const peerSummary = sanitizePeerSummary(peerRecord);
+  const peerSummaries = (saveRes.config.peers || []).map(sanitizePeerSummary).filter(Boolean);
+  const serverSetup = buildVpsWgServerSetup(saveRes.config, peerRecord);
   return {
     kind: 'vps-wg',
+    id: peerId,
     name: cleanLabel,
     endpoint,
     v4,
@@ -975,6 +1073,9 @@ export async function registerVpsWgPeer({
     kernelDetail: kernelStatus.detail || '',
     serverPeerSnippet,
     ...(autoInitedServerConf ? { autoInitedServerConf } : {}),
+    serverSetup,
+    peer: peerSummary,
+    peers: peerSummaries,
     backend: saveRes.backend,
     persistent: saveRes.persistent,
     confFileName: `bjh-${slug}.conf`,
