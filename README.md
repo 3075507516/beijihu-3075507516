@@ -19,9 +19,11 @@
 
 ---
 
-## 二、Docker 一键构建与粘贴镜像名称部署教程（解决 `cloady.io` 等平台拉取失败）
+## 二、Docker 一键构建与粘贴镜像名称部署教程（彻底解决 `cloady.io` 拉取与挂载报错）
 
-很多容器平台（如 **`cloady.io`、`ClawCloud`、`Zeabur`、`Koyeb`、`Sealos`、`1Panel`**）只需要输入一个 Docker 镜像名就能运行。过去拉取失败通常只有两个原因：**① 仓库没有自动构建并推送镜像到 GHCR；② GitHub Packages 默认是私有的，或容器以非 root 用户启动无 `/data` 写入权限。** 本仓库已全部修复！
+很多容器平台（如 **`cloady.io`、`ClawCloud`、`Zeabur`、`Koyeb`、`Sealos`、`1Panel`**）支持**直接粘贴镜像名称**或**导入 `docker-compose.yml`** 部署。本仓库已针对这些平台的常见报错全部修复：
+- ✅ **修复 `services.beijihu.volumes.0: 卷必须挂载已声明的命名卷，格式为 volume:/path`**：`docker-compose.yml` 与 `docker-compose.image.yml` 已改用声明式命名卷 `beijihu_data:/data` + `driver: local`。
+- ✅ **修复非 root 容器写入 `/data` 失败**：`Dockerfile` 已放开 `/data` 权限（`0777`），并内置 `/healthz` 健康检查与关闭 `provenance/sbom` 清单，兼容所有轻量容器平台拉取。
 
 ### 第 1 步：运行 GitHub Docker 工作流生成你的镜像名
 
@@ -30,30 +32,29 @@
 3. 在左侧工作流列表中点击 **「Build and Publish Docker Image」**。
 4. 点击右侧的 **Run workflow** 按钮运行一次（以后每次往 `main`/`master` 推送代码或打 `v*` 标签也会自动触发，同时构建 `linux/amd64` + `linux/arm64` 双架构镜像）。
 
-> 💡 提示：如果你想同时推送到 **Docker Hub**（`docker.io/用户名/仓库名`），只需在仓库 **Settings → Secrets and variables → Actions** 中新增 Secrets `DOCKERHUB_USERNAME` 和 `DOCKERHUB_TOKEN`（如仅使用免费的 GitHub Container Registry `ghcr.io`，**无需任何额外配置**）。
+> 💡 提示：工作流执行完成后，点击进入该次运行的 **Summary（摘要）** 页面，里面会自动生成你专属的**小写镜像名**与可直接粘贴的**纯镜像 `docker-compose.yml`**；如需同时推送到 Docker Hub，可在仓库 Secrets 添加 `DOCKERHUB_USERNAME` 和 `DOCKERHUB_TOKEN`。
 
-### 第 2 步：⚠️ 最关键一步——把镜像改为 Public（公开），否则 `cloady.io` 拉取必败！
+### 第 2 步：⚠️ 拉取 Docker 部署是否需要设为 Public（公开）？
 
-1. 工作流跑完绿勾后，回到你的 GitHub 仓库主页右侧，点击 **Packages** 里的镜像包（或在个人主页 Packages 中查找）。
-2. 进入右上角/右侧 **Package settings** → 滑到底部 **Danger Zone** → **Change visibility** → 改为 **Public**。
-3. 你的可粘贴 Docker 镜像名称为（**注意全部小写**）：
-   ```text
-   ghcr.io/你的github用户名/你的仓库名:latest
-   ```
+- **结论：强烈建议设为 `Public`（公开）！**
+  - GitHub Packages 新建的包默认是 **Private（私有）** 的。`cloady.io` 等平台默认以**匿名免登录**方式拉取镜像，若包是私有的，平台会直接报 `unauthorized` / 拉取失败或超时。
+  - **安全性说明**：公开的是程序代码镜像本身，**不包含你的 `UUID`、`PASSWORD`、`DOMAIN` 或任何个人配置**（`.dockerignore` 已屏蔽 `.env` 与 `data/`），所有密钥均在容器启动时通过环境变量注入，公开镜像完全安全。
+  - **设置方法**：仓库主页右侧点击 **Packages** → 点进你的镜像包 → **Package settings** → 滑到底部 **Change visibility** → 改为 **Public**。
+- **如果一定要保持 `Private`（私有）**：
+  - 也可以部署，但必须在 `cloady.io`（或对应平台）的私有仓库凭证设置中填写：Registry=`ghcr.io`、用户名=你的小写 GitHub 用户名、密码=拥有 `read:packages` 权限的 GitHub Personal Access Token (PAT)。
 
-### 第 3 步：直接粘贴镜像名部署到 `cloady.io` / ClawCloud / Zeabur / VPS
+### 第 3 步：一键粘贴镜像名或 Compose YAML 部署到 `cloady.io` 等平台
 
-在 `cloady.io` / `ClawCloud` / `Zeabur` / `1Panel` 新建容器应用：
-
-1. **Docker 镜像地址（Image）**：直接粘贴 `ghcr.io/你的github用户名/你的仓库名:latest`
-2. **容器端口（Port）**：`8787`（协议选 HTTP / WebSocket）
-3. **环境变量（Environment Variables）**：
-   - `UUID`：填入 36 位标准 UUIDv4（如在登录页生成或执行 `node -e "console.log(crypto.randomUUID())"`）
+1. **方式 A（推荐 · 粘贴镜像名）**：新建容器应用，在 **Docker 镜像地址** 直接粘贴 `ghcr.io/你的github用户名/你的仓库名:latest`（**务必全小写**）。
+2. **方式 B（Compose 部署）**：若导入仓库 `docker-compose.yml`，可直接通过源码构建部署；若粘贴纯镜像 YAML，请复制仓库的 [`docker-compose.image.yml`](docker-compose.image.yml) 或工作流 Summary 中的 YAML。
+3. **端口与环境变量**：
+   - **容器端口（Port）**：`8787`（协议选 HTTP / WebSocket，健康检查路径 `/healthz`）
+   - `UUID`：填入 36 位标准 UUIDv4（`node -e "console.log(crypto.randomUUID())"`）
    - `PASSWORD`：填入你的面板登录密码（**必填，切勿使用弱密码**）
    - `PREFERRED_IPS`：`direct`（直连本容器域名；如前方套了 Cloudflare 橙云则留空）
    - `TLS_MODE`：`auto`（平台自动分配 HTTPS 域名时自动生成 `:443` TLS 节点；纯 HTTP 端口自动切为免 TLS 节点）
    - `WS_PATH`：`/vless`（可选，搭配 `DISABLE_EARLY_DATA=true` 兼容性最好）
-   - `DATA_DIR`：`/data`（Dockerfile 已设为 `0777` 权限，兼容任何非 root 容器运行账号）
+   - `DATA_DIR`：`/data`
 
 ---
 

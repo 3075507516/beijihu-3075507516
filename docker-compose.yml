@@ -1,7 +1,7 @@
 services:
   beijihu:
-    # 若使用 GitHub Actions 构建的镜像直接免编译运行，可注释 build: . 并取消下一行注释：
-    # image: ghcr.io/你的github用户名/仓库名:latest
+    # 默认由 Git 源码 / Dockerfile 本地构建（适配 cloady.io Git 导入与 VPS 本地构建）；
+    # 若需免编译直接粘贴镜像名称，请运行工作流后使用工作流 Summary 或 docker-compose.image.yml。
     build: .
     container_name: beijihu
     restart: unless-stopped
@@ -30,3 +30,4 @@ services:
 
 volumes:
   beijihu_data:
+    driver: local

@@ -7,7 +7,9 @@ const { handleFetch } = createApp({ connect, platform: 'cloudflare' });
 export default {
   async fetch(request, env, ctx) {
     try {
-      return await handleFetch(request, env);
+      const waitUntil =
+        ctx && typeof ctx.waitUntil === 'function' ? (promise) => ctx.waitUntil(promise) : null;
+      return await handleFetch(request, env, waitUntil ? { waitUntil } : null);
     } catch (err) {
       return new Response('Error: ' + (err && err.stack ? err.stack : err), { status: 500 });
     }

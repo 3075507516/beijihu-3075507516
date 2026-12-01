@@ -1189,19 +1189,112 @@ var CF_IPV4_CIDRS = [
   [3324608512, 4294934528]
   // 198.41.128.0/17
 ];
+var CF_IPV6_PREFIXES = [
+  "2400:cb00:",
+  "2606:4700:",
+  "2803:f800:",
+  "2405:b500:",
+  "2405:8100:",
+  "2a06:98c0:",
+  "2a06:98c1:",
+  "2a06:98c2:",
+  "2a06:98c3:",
+  "2a06:98c4:",
+  "2a06:98c5:",
+  "2a06:98c6:",
+  "2a06:98c7:",
+  "2c0f:f248:"
+];
 function isCloudflareIp(host) {
   if (!host || typeof host !== "string") return false;
-  const parts = host.trim().split(".");
+  const clean = host.trim().replace(/^\[|\]$/g, "").toLowerCase();
+  if (!clean) return false;
+  if (clean.includes(":")) {
+    return CF_IPV6_PREFIXES.some((prefix) => clean.startsWith(prefix));
+  }
+  const parts = clean.split(".");
   if (parts.length !== 4) return false;
   const nums = parts.map(Number);
   if (nums.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) return false;
   const ipNum = (nums[0] << 24 | nums[1] << 16 | nums[2] << 8 | nums[3]) >>> 0;
   return CF_IPV4_CIDRS.some(([base, mask]) => (ipNum & mask) >>> 0 === base >>> 0);
 }
+var KNOWN_CF_HOST_SUFFIXES = [
+  "cloudflare.com",
+  "cloudflare-dns.com",
+  "cloudflareclient.com",
+  "workers.dev",
+  "pages.dev",
+  "chatgpt.com",
+  "openai.com",
+  "claude.ai",
+  "discord.com",
+  "discord.gg"
+];
+function isKnownCloudflareTargetHost(host) {
+  if (!host || typeof host !== "string") return false;
+  const clean = host.trim().toLowerCase().replace(/\.$/, "");
+  if (!clean || /^\d{1,3}(?:\.\d{1,3}){3}$/.test(clean) || clean.includes(":")) return false;
+  return KNOWN_CF_HOST_SUFFIXES.some((suffix) => clean === suffix || clean.endsWith(`.${suffix}`));
+}
 var dohHostCache = /* @__PURE__ */ new Map();
 var DOH_CACHE_TTL_MS = 6e4;
 var recentBlockedDirectHosts = /* @__PURE__ */ new Map();
 var BLOCKED_HOST_TTL_MS = 6e4;
+var proxyHealthCache = /* @__PURE__ */ new Map();
+var PROXY_HEALTH_TTL_MS = 6e4;
+function markProxyHostHealthy(host) {
+  if (!host) return;
+  const key = String(host).toLowerCase();
+  if (proxyHealthCache.size >= 256) {
+    const firstKey = proxyHealthCache.keys().next().value;
+    if (firstKey) proxyHealthCache.delete(firstKey);
+  }
+  proxyHealthCache.set(key, { score: 2, expiresAt: Date.now() + PROXY_HEALTH_TTL_MS });
+}
+function markProxyHostFailed(host) {
+  if (!host) return;
+  const key = String(host).toLowerCase();
+  if (proxyHealthCache.size >= 256) {
+    const firstKey = proxyHealthCache.keys().next().value;
+    if (firstKey) proxyHealthCache.delete(firstKey);
+  }
+  proxyHealthCache.set(key, { score: -1, expiresAt: Date.now() + PROXY_HEALTH_TTL_MS });
+}
+function getProxyHealthScore(host) {
+  if (!host) return 0;
+  const entry = proxyHealthCache.get(String(host).toLowerCase());
+  if (!entry) return 0;
+  if (entry.expiresAt <= Date.now()) {
+    proxyHealthCache.delete(String(host).toLowerCase());
+    return 0;
+  }
+  return entry.score;
+}
+function prioritizeProxyCandidates(plan) {
+  const out = [...plan];
+  let i = 0;
+  while (i < out.length) {
+    if (out[i].kind !== "proxyip") {
+      i += 1;
+      continue;
+    }
+    const scope = out[i].scope || "";
+    let j = i;
+    while (j < out.length && out[j].kind === "proxyip" && (out[j].scope || "") === scope) {
+      j += 1;
+    }
+    if (j - i > 1) {
+      const slice = out.slice(i, j).map((item, idx) => ({ item, idx, score: getProxyHealthScore(item.host) }));
+      slice.sort((a, b) => b.score !== a.score ? b.score - a.score : a.idx - b.idx);
+      for (let k = 0; k < slice.length; k++) {
+        out[i + k] = slice[k].item;
+      }
+    }
+    i = j;
+  }
+  return out;
+}
 function isRecentBlockedDirectHost(host) {
   if (!host) return false;
   const key = String(host).toLowerCase();
@@ -1222,7 +1315,7 @@ function markRecentBlockedDirectHost(host) {
   }
   recentBlockedDirectHosts.set(key, Date.now() + BLOCKED_HOST_TTL_MS);
 }
-async function resolveHostnameIps(host, dohUrls = DEFAULT_DOH_URLS) {
+async function resolveHostnameIps(host, dohUrls = DEFAULT_DOH_URLS, timeoutMs = 1200) {
   if (!host || /^\d{1,3}(?:\.\d{1,3}){3}$/.test(host) || host.includes(":")) return [];
   const key = host.toLowerCase();
   const cached = dohHostCache.get(key);
@@ -1236,7 +1329,7 @@ async function resolveHostnameIps(host, dohUrls = DEFAULT_DOH_URLS) {
       url.searchParams.set("type", "A");
       const res = await fetch(url.toString(), {
         headers: { accept: "application/dns-json" },
-        signal: typeof AbortSignal !== "undefined" && AbortSignal.timeout ? AbortSignal.timeout(1200) : void 0
+        signal: typeof AbortSignal !== "undefined" && AbortSignal.timeout ? AbortSignal.timeout(timeoutMs) : void 0
       });
       if (!res.ok) continue;
       const data = await res.json();
@@ -1296,7 +1389,7 @@ function buildDialPlan({
   const proxyList = filterAvoided(parseProxyList(proxyIP));
   const nat64Prefix = normalizeNat64Prefix(nat64);
   const hasRegionExit = Boolean(parsedRegionUpstream || regionProxyList.length || regionNat64Prefix);
-  const preferProxyForTarget = preferProxyOverCfIp && (isCloudflareIp(targetHost) || isRecentBlockedDirectHost(targetHost));
+  const preferProxyForTarget = preferProxyOverCfIp && (isCloudflareIp(targetHost) || isKnownCloudflareTargetHost(targetHost) || isRecentBlockedDirectHost(targetHost));
   const skipDirectFirst = Boolean(landingFirst) || Boolean(preferProxyForTarget && (proxyList.length || parsedUpstream || nat64Prefix));
   if (hasRegionExit) {
     if (parsedRegionUpstream) {
@@ -1356,9 +1449,10 @@ async function createResilientTcpBridge({
   preferProxyOverCfIp = false,
   dohUrls = DEFAULT_DOH_URLS,
   dialTimeoutMs = DEFAULT_DIAL_TIMEOUT_MS,
-  firstByteTimeoutMs = DEFAULT_FIRST_BYTE_TIMEOUT_MS
+  firstByteTimeoutMs = DEFAULT_FIRST_BYTE_TIMEOUT_MS,
+  waitUntil = null
 }) {
-  const plan = buildDialPlan({
+  const dialArgs = {
     targetHost,
     targetPort,
     proxyIP,
@@ -1372,10 +1466,20 @@ async function createResilientTcpBridge({
     landingFirst,
     strictRegion,
     preferProxyOverCfIp
-  });
+  };
+  let plan = buildDialPlan(dialArgs);
+  if (preferProxyOverCfIp && !landingFirst && plan.length > 1 && plan[0]?.kind === "direct" && targetHost && !/^\d{1,3}(?:\.\d{1,3}){3}$/.test(targetHost) && !targetHost.includes(":") && Array.isArray(dohUrls) && dohUrls.length > 0) {
+    const resolvedIps = await resolveHostnameIps(targetHost, dohUrls, 380);
+    if (resolvedIps.some((ip) => isCloudflareIp(ip))) {
+      markRecentBlockedDirectHost(targetHost);
+      plan = buildDialPlan(dialArgs);
+    }
+  }
+  plan = prioritizeProxyCandidates(plan);
   let activeSocket = null;
   let hasIncomingData = false;
   let hasOutboundWrite = false;
+  let outboundWriteListener = null;
   let responseHeaderSent = !sendResponseHeader;
   let closed = false;
   let candidateIndex = 0;
@@ -1440,14 +1544,21 @@ async function createResilientTcpBridge({
       server.send(payload);
     }
   }
-  let writeChain = Promise.resolve();
+  const socketWriteChains = /* @__PURE__ */ new WeakMap();
   function enqueueSocketWrite(socket, data) {
-    const task = writeChain.then(async () => {
-      if (closed || !socket || !socket.writable) return;
+    if (!socket || !socket.writable) return Promise.resolve();
+    const prevChain = socketWriteChains.get(socket) || Promise.resolve();
+    const task = prevChain.then(async () => {
+      if (closed || socket !== activeSocket || !socket.writable) return;
       const writer = socket.writable.getWriter();
       try {
         hasOutboundWrite = true;
-        await writer.write(data);
+        if (outboundWriteListener) {
+          const notify = outboundWriteListener;
+          outboundWriteListener = null;
+          notify();
+        }
+        await withTimeout(writer.write(data), dialTimeoutMs, "Socket write");
       } finally {
         try {
           writer.releaseLock();
@@ -1455,8 +1566,8 @@ async function createResilientTcpBridge({
         }
       }
     });
-    writeChain = task.catch(() => {
-    });
+    socketWriteChains.set(socket, task.catch(() => {
+    }));
     return task;
   }
   async function maybeExpandProxyHost(candidate) {
@@ -1466,17 +1577,19 @@ async function createResilientTcpBridge({
     const cacheKey = `${candidate.host.toLowerCase()}:${candidate.port}`;
     if (expandedProxyHosts.has(cacheKey)) return;
     expandedProxyHosts.add(cacheKey);
-    const ips = await resolveHostnameIps(candidate.host, dohUrls);
+    const ips = await resolveHostnameIps(candidate.host, dohUrls, 600);
     if (!ips.length) return;
     const maxExpand = candidateIndex < plan.length ? 2 : 4;
-    const extra = ips.slice(0, maxExpand).map((ip) => ({
+    const extra = ips.filter((ip) => ip !== candidate.host && getProxyHealthScore(ip) >= 0).slice(0, maxExpand).map((ip) => ({
       kind: "proxyip",
       host: ip,
       port: candidate.port,
       expanded: true,
       ...candidate.scope ? { scope: candidate.scope } : {}
     }));
-    plan.splice(candidateIndex, 0, ...extra);
+    if (extra.length) {
+      plan.splice(candidateIndex, 0, ...extra);
+    }
   }
   async function connectNext() {
     while (!closed && candidateIndex < plan.length) {
@@ -1486,8 +1599,8 @@ async function createResilientTcpBridge({
       }
       const isNonCfDirect = !preferProxyOverCfIp && candidate.kind === "direct";
       const hasMore = candidateIndex < plan.length;
-      const stepDialTimeoutMs = hasMore ? isNonCfDirect ? Math.min(dialTimeoutMs, 4500) : Math.min(dialTimeoutMs, 3e3) : dialTimeoutMs;
-      const stepFirstByteTimeoutMs = hasMore && firstByteTimeoutMs > 0 ? isNonCfDirect ? Math.min(firstByteTimeoutMs, 4500) : Math.min(firstByteTimeoutMs, 2800) : firstByteTimeoutMs;
+      const stepDialTimeoutMs = hasMore ? isNonCfDirect ? Math.min(dialTimeoutMs, 2800) : Math.min(dialTimeoutMs, 2400) : dialTimeoutMs;
+      const stepFirstByteTimeoutMs = hasMore && firstByteTimeoutMs > 0 ? isNonCfDirect ? Math.min(firstByteTimeoutMs, 2600) : Math.min(firstByteTimeoutMs, 2200) : firstByteTimeoutMs;
       let dialed;
       try {
         dialed = await dialCandidate(candidate, stepDialTimeoutMs);
@@ -1495,12 +1608,16 @@ async function createResilientTcpBridge({
         if (preferProxyOverCfIp && candidate.kind === "direct" && hasMore) {
           markRecentBlockedDirectHost(targetHost);
         }
+        if (candidate.kind === "proxyip") {
+          markProxyHostFailed(candidate.host);
+        }
         console.warn(`Dial candidate failed (${candidate.kind}):`, err?.message || err);
         continue;
       }
       const { socket, leftover } = dialed;
       activeSocket = socket;
       hasOutboundWrite = false;
+      outboundWriteListener = null;
       const replay = combinedReplay();
       if (replay && replay.byteLength > 0) {
         try {
@@ -1508,6 +1625,9 @@ async function createResilientTcpBridge({
         } catch (err) {
           if (preferProxyOverCfIp && candidate.kind === "direct" && hasMore) {
             markRecentBlockedDirectHost(targetHost);
+          }
+          if (candidate.kind === "proxyip") {
+            markProxyHostFailed(candidate.host);
           }
           console.warn(`Write replay failed (${candidate.kind}):`, err?.message || err);
           try {
@@ -1518,12 +1638,17 @@ async function createResilientTcpBridge({
           continue;
         }
       }
-      (async () => {
+      const pumpPromise = (async () => {
+        let localGotIncoming = false;
         try {
           if (leftover && leftover.byteLength > 0) {
             hasIncomingData = true;
+            localGotIncoming = true;
             replayChunks = [];
             replaySize = 0;
+            if (candidate.kind === "proxyip") {
+              markProxyHostHealthy(candidate.host);
+            }
             await sendToWs(leftover);
           }
           const reader = socket.readable.getReader();
@@ -1531,20 +1656,27 @@ async function createResilientTcpBridge({
           while (!closed) {
             let readResult;
             if (!hasIncomingData && hasNextCandidate() && stepFirstByteTimeoutMs > 0) {
-              const effectiveTimeout = hasOutboundWrite ? stepFirstByteTimeoutMs : Math.max(stepFirstByteTimeoutMs, 6e3);
               let fbTimer;
               let timedOut = false;
+              const armTimeoutPromise = () => new Promise((resolve) => {
+                const arm = (ms) => {
+                  if (fbTimer) clearTimeout(fbTimer);
+                  fbTimer = setTimeout(() => {
+                    timedOut = true;
+                    resolve({ value: null, done: true, timedOut: true });
+                  }, ms);
+                };
+                if (hasOutboundWrite) {
+                  arm(stepFirstByteTimeoutMs);
+                } else {
+                  arm(Math.max(stepFirstByteTimeoutMs, 6e3));
+                  outboundWriteListener = () => arm(stepFirstByteTimeoutMs);
+                }
+              });
               try {
-                readResult = await Promise.race([
-                  reader.read(),
-                  new Promise((resolve) => {
-                    fbTimer = setTimeout(() => {
-                      timedOut = true;
-                      resolve({ value: null, done: true, timedOut: true });
-                    }, effectiveTimeout);
-                  })
-                ]);
+                readResult = await Promise.race([reader.read(), armTimeoutPromise()]);
               } finally {
+                outboundWriteListener = null;
                 if (fbTimer) clearTimeout(fbTimer);
               }
               if (timedOut) {
@@ -1562,19 +1694,27 @@ async function createResilientTcpBridge({
             const bytes = toUint8Array(value);
             if (!bytes.byteLength) continue;
             hasIncomingData = true;
+            localGotIncoming = true;
             replayChunks = [];
             replaySize = 0;
+            if (candidate.kind === "proxyip") {
+              markProxyHostHealthy(candidate.host);
+            }
             if (server.readyState !== WS_READY_STATE_OPEN) break;
             await sendToWs(bytes);
           }
         } catch (err) {
           console.warn(`Remote stream error (${candidate.kind}):`, err?.message || err);
         } finally {
+          outboundWriteListener = null;
           try {
             socket.close();
           } catch {
           }
           if (activeSocket === socket) activeSocket = null;
+          if (!localGotIncoming && candidate.kind === "proxyip") {
+            markProxyHostFailed(candidate.host);
+          }
           if (!hasIncomingData && preferProxyOverCfIp && candidate.kind === "direct" && candidateIndex < plan.length) {
             markRecentBlockedDirectHost(targetHost);
           }
@@ -1588,6 +1728,10 @@ async function createResilientTcpBridge({
           }
         }
       })();
+      if (waitUntil) {
+        waitUntil(pumpPromise.catch(() => {
+        }));
+      }
       return true;
     }
     return false;
@@ -1611,6 +1755,7 @@ async function createResilientTcpBridge({
     },
     close() {
       closed = true;
+      outboundWriteListener = null;
       if (activeSocket) {
         try {
           activeSocket.close();
@@ -2283,21 +2428,24 @@ async function probeHttpTarget({
   socks5Relay = false,
   nat64 = "",
   landingFirst = false,
+  preferProxyOverCfIp = false,
   allowDirect = true,
   expectedStatuses = null,
   dohUrls = DEFAULT_DOH_URLS,
   dialTimeoutMs = DEFAULT_DIAL_TIMEOUT_MS
 }) {
-  const fullPlan = buildDialPlan({
+  const rawPlan = buildDialPlan({
     targetHost,
     targetPort,
     proxyIP,
     upstreamProxy,
     socks5Relay,
     nat64,
-    landingFirst
+    landingFirst,
+    preferProxyOverCfIp
   });
-  const plan = allowDirect ? fullPlan : fullPlan.filter((c) => c.kind !== "direct");
+  const prioritized = prioritizeProxyCandidates(rawPlan);
+  const plan = allowDirect ? prioritized : prioritized.filter((c) => c.kind !== "direct");
   const validStatuses = Array.isArray(expectedStatuses) && expectedStatuses.length ? expectedStatuses : path.includes("generate_204") ? [200, 204] : [200, 204, 301, 302];
   const startedAt = Date.now();
   let lastError = "No outbound route succeeded";
@@ -2474,8 +2622,10 @@ async function probeTrueConnection({
       socks5Relay,
       nat64,
       landingFirst,
+      preferProxyOverCfIp: Boolean(proxyIP || upstreamProxy || nat64),
       expectedStatuses: [200, 204],
-      dohUrls
+      dohUrls,
+      dialTimeoutMs: 2800
     })
   ]);
   let cfCdnCheck = rawCfCdnCheck;
@@ -2483,7 +2633,8 @@ async function probeTrueConnection({
     const tlsFallback = await probeTlsProxyTarget({
       connectFn,
       proxyIP,
-      sniHost: "cp.cloudflare.com"
+      sniHost: "cp.cloudflare.com",
+      dialTimeoutMs: 2800
     });
     if (tlsFallback.ok) {
       cfCdnCheck = tlsFallback;
@@ -2900,7 +3051,7 @@ var BUILTIN_PROXYIPS = [
   { id: "fxxk", value: "proxyip.fxxk.dedyn.io", label: "\u7ECF\u5178\u5907\u7EBF \xB7 fxxk", region: "GLOBAL", note: "edgetunnel \u7ECF\u5178\u901A\u7528\u7EBF" },
   { id: "aliyun", value: "proxyip.aliyun.fxxk.dedyn.io", label: "\u2601\uFE0F \u963F\u91CC\u4E91\u4E13\u7EBF \xB7 fxxk", region: "CLOUD", note: "\u963F\u91CC\u4E91 BGP \u4F18\u5316\u7A7F\u900F" }
 ];
-var DEFAULT_PROXYIP = "proxyip.cmliussss.net,proxyip.fxxk.dedyn.io";
+var DEFAULT_PROXYIP = "proxyip.cmliussss.net,proxyip.fxxk.dedyn.io,proxyip.sg.cmliussss.net,proxyip.jp.cmliussss.net,proxyip.us.cmliussss.net,proxyip.aliyun.fxxk.dedyn.io";
 function parseAvoidRegions(raw) {
   const arr = Array.isArray(raw) ? raw : String(raw || "").split(/[\s,;]+/);
   const out = [];
@@ -3477,15 +3628,26 @@ function createProxyRuntime(connectFn, udpConnectFn = null) {
     let headerParsed = false;
     let initialHeaderBuffer = new Uint8Array(0);
     let vlessVersion = new Uint8Array([0, 0]);
+    const waitUntil = typeof baseOpts.waitUntil === "function" ? baseOpts.waitUntil : null;
     const inboundStream = new ReadableStream({
       start(controller) {
+        let streamClosed = false;
+        const safeEnqueue = (data) => {
+          if (streamClosed) return;
+          try {
+            controller.enqueue(data);
+          } catch {
+            streamClosed = true;
+          }
+        };
         if (earlyData) {
-          controller.enqueue(earlyData);
+          safeEnqueue(earlyData);
         }
         server.addEventListener("message", (event) => {
-          controller.enqueue(event.data);
+          safeEnqueue(event.data);
         });
         server.addEventListener("close", () => {
+          streamClosed = true;
           safeCloseWebSocket(server);
           try {
             controller.close();
@@ -3493,6 +3655,7 @@ function createProxyRuntime(connectFn, udpConnectFn = null) {
           }
         });
         server.addEventListener("error", (err) => {
+          streamClosed = true;
           console.error("Server WS Error:", err);
           try {
             controller.error(err);
@@ -3506,7 +3669,7 @@ function createProxyRuntime(connectFn, udpConnectFn = null) {
         if (udpRelay) udpRelay.close();
       }
     });
-    (async () => {
+    const proxyLoopPromise = (async () => {
       try {
         const reader = inboundStream.getReader();
         while (true) {
@@ -3598,7 +3761,8 @@ function createProxyRuntime(connectFn, udpConnectFn = null) {
               landingFirst: opts.landingFirst,
               strictRegion: opts.strictRegion,
               preferProxyOverCfIp: opts.preferProxyOverCfIp,
-              dohUrls: opts.dohUrls
+              dohUrls: opts.dohUrls,
+              waitUntil
             });
             if (!tcpBridge) {
               safeCloseWebSocket(server);
@@ -3629,6 +3793,10 @@ function createProxyRuntime(connectFn, udpConnectFn = null) {
         if (udpRelay) udpRelay.close();
       }
     })();
+    if (waitUntil) {
+      waitUntil(proxyLoopPromise.catch(() => {
+      }));
+    }
     const responseHeaders = new Headers();
     if (earlyDataHeader && !earlyData) {
       const firstProto = earlyDataHeader.split(",")[0].trim();
@@ -7375,7 +7543,7 @@ function panelPage({
   const effectiveHost = String(host || reqHost || "");
   const isDefaultWorkersDomain = /\.(?:workers\.dev|pages\.dev)$/i.test(effectiveHost);
   const isLocalHost = /^(?:localhost|127\.0\.0\.1|0\.0\.0\.0)$/i.test(effectiveHost);
-  const domainAdvice = isDefaultWorkersDomain ? "\u26A0\uFE0F \u5F53\u524D\u4F7F\u7528\u9ED8\u8BA4 *.workers.dev / *.pages.dev \u57DF\u540D\uFF0C\u5728\u4E2D\u56FD\u5927\u9646\u51E0\u4E4E\u5168\u7F51\u88AB DNS \u6C61\u67D3\u4E0E SNI \u963B\u65AD\uFF01\u5982\u9700\u5927\u9646\u53EF\u7528\uFF0C\u8BF7\u52A1\u5FC5\u7ED1\u5B9A\u81EA\u5B9A\u4E49\u57DF\u540D\u5E76\u914D\u5408\u4F18\u9009 IP\u3002" : isLocalHost ? "\u2139\uFE0F \u5F53\u524D\u4E3A\u672C\u5730\u8C03\u8BD5\u57DF\u540D\u3002\u6B63\u5F0F\u4E0A\u7EBF\u5230\u5927\u9646\u7F51\u7EDC\u4F7F\u7528\u524D\uFF0C\u8BF7\u7ED1\u5B9A\u81EA\u5B9A\u4E49\u57DF\u540D\u5E76\u914D\u7F6E\u4F18\u9009\u5165\u53E3\u3002" : "\u2705 \u5DF2\u7ED1\u5B9A\u81EA\u5B9A\u4E49\u57DF\u540D (" + effectiveHost + ")\uFF0C\u907F\u514D\u4E86 *.workers.dev \u9ED1\u540D\u5355 SNI\uFF1B\u642D\u914D\u4E0B\u65B9\u4F18\u9009\u5165\u53E3\u53EF\u8FDB\u4E00\u6B65\u63D0\u5347\u5927\u9646\u8FDE\u901A\u6027\u4E0E\u901F\u5EA6\u3002";
+  const domainAdvice = isDefaultWorkersDomain ? "\u26A0\uFE0F \u5F53\u524D\u4F7F\u7528\u9ED8\u8BA4 *.workers.dev / *.pages.dev \u57DF\u540D\uFF0C\u5728\u4E2D\u56FD\u5927\u9646\u51E0\u4E4E\u5168\u7F51\u88AB DNS \u6C61\u67D3\u4E0E SNI \u963B\u65AD\uFF08\u6613\u5BFC\u81F4\u5BA2\u6237\u7AEF\u771F\u8FDE\u63A5 -1ms / \u8D85\u65F6\uFF09\uFF01\u5982\u9700\u5927\u9646\u53EF\u7528\uFF0C\u8BF7\u52A1\u5FC5\u7ED1\u5B9A\u81EA\u5B9A\u4E49\u57DF\u540D\u5E76\u914D\u5408\u4F18\u9009 IP\uFF08Pages \u8BBE\u7F6E \u2192 Custom domains \u7ED1\u5B9A\u57DF\u540D\u540E\uFF0C\u5728\u4E0B\u65B9\u586B\u5165 DOMAIN \u5E76\u4FDD\u5B58\uFF09\u3002" : isLocalHost ? "\u2139\uFE0F \u5F53\u524D\u4E3A\u672C\u5730\u8C03\u8BD5\u57DF\u540D\u3002\u6B63\u5F0F\u4E0A\u7EBF\u5230\u5927\u9646\u7F51\u7EDC\u4F7F\u7528\u524D\uFF0C\u8BF7\u7ED1\u5B9A\u81EA\u5B9A\u4E49\u57DF\u540D\u5E76\u914D\u7F6E\u4F18\u9009\u5165\u53E3\u3002" : "\u2705 \u5DF2\u7ED1\u5B9A\u81EA\u5B9A\u4E49\u57DF\u540D (" + effectiveHost + ")\uFF0C\u907F\u514D\u4E86 *.workers.dev \u9ED1\u540D\u5355 SNI\uFF1B\u642D\u914D\u4E0B\u65B9\u4F18\u9009\u5165\u53E3\u53EF\u8FDB\u4E00\u6B65\u63D0\u5347\u5927\u9646\u8FDE\u901A\u6027\u4E0E\u901F\u5EA6\u3002";
   const defaultPreferredText = DEFAULT_PREFERRED.map((p) => `${p.addr}:${p.port}#${p.note}`).join("\n");
   const kvHealth = storageHealth?.kv || { bound: false, ok: false, state: "unbound", kind: "KV \u5B58\u50A8", label: "\u672A\u7ED1\u5B9A\uFF08\u4F7F\u7528\u73AF\u5883\u53D8\u91CF/\u5185\u5B58\uFF09" };
   const dbHealth = storageHealth?.db || { bound: false, ok: false, state: "unbound", kind: "D1 \u6570\u636E\u5E93", label: "\u672A\u7ED1\u5B9A\uFF08\u53EF\u9009\uFF09" };
@@ -7704,7 +7872,7 @@ body.theme-light .refresh-alert{background:#fffbeb;color:#92400e;border-color:#f
           <div class="meta-value" id="diagRouteStatus" style="font-family:inherit;line-height:1.55;color:${routeDiagnostics?.ok === false ? "var(--yellow)" : "var(--green)"};">${escapeHtml(routeStatusText)}</div>
         </div>
       </div>
-      <p class="help-note">\u8BF4\u660E\uFF1A\u2460 <strong>VLESS / Shadowsocks AEAD \u4E0D\u5BF9\u65F6\u95F4\u6233\u52A0\u7A97\u53E3\u6821\u9A8C</strong>\uFF0C\u8DE8\u65F6\u533A\u4E0D\u4F1A\u65AD\u5F00\uFF0C\u4F46\u7CFB\u7EDF\u65F6\u5DEE\u8FC7\u5927\uFF08&gt;60s\uFF09\u4F1A\u5F71\u54CD TLS 1.3 \u8BC1\u4E66\u4E0E\u5730\u533A\u9632\u98CE\u63A7\uFF1B\u2461 \u82E5 SSL/TLS \u6A21\u5F0F\u4E0E\u53CD\u4EE3\u4E0D\u5339\u914D\uFF08\u5982 Cloudflare \u9009 <code>Flexible</code> \u800C\u6E90\u7AD9\u5F3A\u5236 HTTPS\uFF09\uFF0C\u4F1A\u9020\u6210\u91CD\u5B9A\u5411\u5FAA\u73AF\u6216\u771F\u8FDE\u63A5\u5931\u8D25\uFF1B\u2462 <strong>\u8BBF\u95EE\u5957 CF \u7AD9</strong>\uFF08\u5982 ChatGPT / 1.1.1.1\uFF09\u9700\u914D\u5408 <code>PROXYIP</code> \u6216 <code>NAT64</code>\u3002</p>
+      <p class="help-note">\u8BF4\u660E\uFF1A\u2460 <strong>VLESS / Shadowsocks AEAD \u4E0D\u5BF9\u65F6\u95F4\u6233\u52A0\u7A97\u53E3\u6821\u9A8C</strong>\uFF0C\u8DE8\u65F6\u533A\u4E0D\u4F1A\u65AD\u5F00\uFF0C\u4F46\u7CFB\u7EDF\u65F6\u5DEE\u8FC7\u5927\uFF08&gt;60s\uFF09\u4F1A\u5F71\u54CD TLS 1.3 \u8BC1\u4E66\u4E0E\u5730\u533A\u9632\u98CE\u63A7\uFF1B\u2461 \u82E5 SSL/TLS \u6A21\u5F0F\u4E0E\u53CD\u4EE3\u4E0D\u5339\u914D\uFF08\u5982 Cloudflare \u9009 <code>Flexible</code> \u800C\u6E90\u7AD9\u5F3A\u5236 HTTPS\uFF09\uFF0C\u4F1A\u9020\u6210\u91CD\u5B9A\u5411\u5FAA\u73AF\u6216\u771F\u8FDE\u63A5\u5931\u8D25\uFF1B\u2462 <strong>\u8BBF\u95EE\u5957 CF \u7AD9</strong>\uFF08\u5982 ChatGPT / <code>cp.cloudflare.com</code>\uFF09\u9700\u914D\u5408 <code>PROXYIP</code>\uFF08\u9ED8\u8BA4\u5DF2\u5185\u7F6E 6 \u7EC4\u591A\u533A\u5BB9\u707E\u6C60 + \u5065\u5EB7\u8BB0\u5FC6\uFF09\u6216 <code>NAT64</code>\uFF1B\u2463 <strong>Cloudflare Pages \u90E8\u7F72\u5FC5\u770B</strong>\uFF1A\u52A1\u5FC5\u901A\u8FC7 <code>npm run build</code> \u751F\u6210 <code>public/_worker.js</code> \u4E0E <code>public/_routes.json</code>\uFF08\u5168\u91CF\u8DEF\u7531 <code>/*</code>\uFF09\uFF0C\u5E76\u7ED1\u5B9A\u81EA\u5B9A\u4E49\u57DF\u540D\u907F\u514D <code>*.pages.dev</code> \u88AB SNI \u963B\u65AD\u3002</p>
     </div>
 
     <div class="card">
@@ -8246,15 +8414,16 @@ body.theme-light .refresh-alert{background:#fffbeb;color:#92400e;border-color:#f
       </div>
       <div style="font-size:13px;line-height:1.85;color:var(--text);">
         <p><strong>\u{1F680} \u652F\u6301\u4EA7\u751F\u6709\u6548 TCP \u8282\u70B9\u7684\u9002\u914D\u5E73\u53F0\u4E00\u89C8\uFF1A</strong><br>
-        \u2022 <strong>Cloudflare Workers / Pages</strong>\uFF1A\u2705 \u5B8C\u6574\u652F\u6301 <strong>VLESS / Shadowsocks TCP \u771F\u8FDE\u63A5</strong>\uFF08\u5DF2\u4FEE\u590D <code>_routes.json</code>\u3001<code>Sec-WebSocket-Protocol</code>\u3001\u8DEF\u7531\u9694\u79BB\u4E0E 10 \u4E2A\u4F18\u9009 IP\uFF09\u3002<em>WireGuard \u6307\u5B9A\u843D\u5730 IP \u5728 CF \u4EC5\u4E3A\u5B9E\u9A8C\u6027\u9009\u9879\uFF08\u5E73\u53F0\u7981\u6B62\u666E\u901A UDP\uFF09</em>\u3002<br>
+        \u2022 <strong>Cloudflare Workers / Pages</strong>\uFF1A\u2705 \u5B8C\u6574\u652F\u6301 <strong>VLESS / Shadowsocks TCP \u771F\u8FDE\u63A5</strong>\uFF08\u5DF2\u542F\u7528 <code>ctx.waitUntil</code> \u5F02\u6B65\u4FDD\u6D3B\u30016 \u7EC4\u5185\u7F6E <code>PROXYIP</code> \u5065\u5EB7\u8BB0\u5FC6\u5BB9\u707E\u3001CF IPv4/IPv6 \u4E0E DoH \u6781\u901F\u8BC6\u522B\u3001<code>_routes.json</code> \u5168\u91CF\u63A5\u7BA1\u4E0E 10 \u4E2A\u4F18\u9009 IP\uFF1B\u5927\u9646\u4F7F\u7528 <code>*.pages.dev</code> \u9700\u7ED1\u5B9A\u81EA\u5B9A\u4E49\u57DF\u540D\u907F\u514D SNI \u963B\u65AD\uFF09\u3002<em>WireGuard \u6307\u5B9A\u843D\u5730 IP \u5728 CF \u4EC5\u4E3A\u5B9E\u9A8C\u6027\u9009\u9879\uFF08\u5E73\u53F0\u7981\u6B62\u666E\u901A UDP\uFF09</em>\u3002<br>
         \u2022 <strong>\u72EC\u7ACB VPS / Docker / Docker Compose (+ Caddy / Nginx)</strong>\uFF1A\u2705 \u5B8C\u6574\u652F\u6301 <strong>TCP \u8282\u70B9\u76F4\u8FDE + \u539F\u751F UDP Relay + \u4E00\u952E\u6CE8\u518C VPS WireGuard \u8282\u70B9</strong>\uFF08\u672A\u914D <code>PREFERRED_IPS</code> \u65F6\u81EA\u52A8\u76F4\u8FDE\u539F\u57DF\u540D/IP\uFF0C\u65E0\u9700\u627E PROXYIP\uFF09\u3002<br>
         \u2022 <strong>cloady.io / ClawCloud / Zeabur / Koyeb / Render / Railway / Fly.io</strong>\uFF1A\u2705 \u652F\u6301 <strong>TCP \u8282\u70B9\u76F4\u8FDE</strong>\uFF08\u975E CF \u8BBF\u95EE\u81EA\u52A8\u8D70 <code>direct</code>\uFF1B\u652F\u6301\u7C98\u8D34 Docker \u955C\u50CF\u540D <code>ghcr.io/&lt;\u7528\u6237\u540D&gt;/&lt;\u4ED3\u5E93\u540D&gt;:latest</code> \u4E00\u952E\u8FD0\u884C\uFF0C\u5BB9\u5668 <code>/data</code> \u5DF2\u5F00\u653E\u975E root \u5199\u5165\u6743\u9650\uFF09\u3002<br>
         \u2022 <strong>\u72EC\u89D2\u9CB8\u5E73\u53F0\u7B49\u5C0F\u578B\u670D\u52A1\u5668</strong>\uFF1A\u2705 \u652F\u6301 <strong>TCP \u8282\u70B9\u76F4\u8FDE</strong>\uFF08Node.js 20/22 \u8FD0\u884C <code>npm start</code>\uFF0C\u81EA\u52A8\u5339\u914D\u5206\u914D\u7AEF\u53E3\u4E0E <code>TLS_MODE</code>\uFF09\u3002<br>
         \u2022 <strong>Vercel Serverless</strong>\uFF1A\u274C <strong>\u4E0D\u652F\u6301\u4EA7\u751F TCP/WS \u4EE3\u7406\u8282\u70B9</strong>\uFF08Serverless \u65E0\u957F\u8FDE\u63A5 WS/UDP\uFF09\uFF0C\u4EC5\u6258\u7BA1\u7BA1\u7406\u9762\u677F\u4E0E <code>/sub/&lt;UUID&gt;</code> \u8BA2\u9605\u4E2D\u5FC3\u3002</p>
-        <p style="margin-top:8px;"><strong>\u{1F433} GitHub Actions \u81EA\u52A8\u6784\u5EFA Docker \u955C\u50CF + cloady.io \u4E00\u952E\u7C98\u8D34\u540D\u79F0\u90E8\u7F72\u6D41\u7A0B\uFF1A</strong><br>
-        1. Fork \u6216\u63A8\u9001\u672C\u4ED3\u5E93\u5230\u4F60\u7684 GitHub\uFF1B\u8FDB\u5165\u4ED3\u5E93\u9876\u90E8 <strong>Actions</strong> \u2192 \u5DE6\u4FA7\u9009\u62E9 <strong>\u300CBuild and Publish Docker Image\u300D</strong> \u2192 \u70B9\u51FB\u53F3\u4E0A\u89D2 <strong>Run workflow</strong>\uFF08\u4ED3\u5E93\u5DF2\u5185\u7F6E\u591A\u67B6\u6784 <code>linux/amd64</code> + <code>linux/arm64</code> \u6784\u5EFA\uFF0C\u6BCF\u6B21\u63A8\u9001\u4EE3\u7801\u6216\u624B\u52A8\u70B9\u51FB\u90FD\u4F1A\u81EA\u52A8\u53D1\u7248\u5230 GHCR\uFF0C\u4E14\u5DF2\u4FEE\u590D\u65E0 lockfile \u65F6 <code>npm ci</code> \u5931\u8D25\u7684\u95EE\u9898\uFF09\u3002<br>
-        2. <strong>\u6700\u5173\u952E\u4E00\u6B65\uFF08\u89E3\u51B3 cloady.io / ClawCloud \u62C9\u53D6\u955C\u50CF\u5931\u8D25\uFF09\uFF1A</strong>\u6253\u5F00 GitHub \u4E3B\u9875\u53F3\u4FA7 <strong>Packages</strong> \u2192 \u70B9\u8FDB\u751F\u6210\u7684\u5305 \u2192 <strong>Package settings \u2192 Change visibility \u2192 \u8BBE\u4E3A Public\uFF08\u516C\u5F00\uFF09</strong>\uFF01\u79C1\u6709\u955C\u50CF\u4F1A\u5BFC\u81F4 <code>cloady.io</code> \u62A5\u62C9\u53D6\u6743\u9650\u9519\u8BEF/\u8D85\u65F6\u3002<br>
-        3. \u590D\u5236\u955C\u50CF\u540D\uFF1A<code>ghcr.io/\u4F60\u7684github\u7528\u6237\u540D/\u4ED3\u5E93\u540D:latest</code>\uFF08\u52A1\u5FC5\u5168\u90E8\u5C0F\u5199\uFF09\uFF0C\u76F4\u63A5\u7C98\u8D34\u5230 <code>cloady.io</code> / <code>ClawCloud</code> / <code>Zeabur</code> / <code>1Panel</code> \u7684 Docker \u955C\u50CF\u8F93\u5165\u6846\uFF0C\u7AEF\u53E3\u586B <code>8787</code>\uFF0C\u73AF\u5883\u53D8\u91CF\u586B\u5165 <code>UUID</code>\u3001<code>PASSWORD</code>\uFF08\u5EFA\u8BAE\u52A0 <code>PREFERRED_IPS=direct</code>\uFF0C\u5982\u9700\u7528\u5E73\u53F0\u81EA\u5E26 HTTPS \u57DF\u540D\u53EF\u4FDD\u6301 <code>TLS_MODE=auto</code> \u6216 <code>tls</code>\uFF09\u3002</p>
+        <p style="margin-top:8px;"><strong>\u{1F433} GitHub Actions \u81EA\u52A8\u6784\u5EFA Docker \u955C\u50CF + cloady.io \u4E00\u952E\u7C98\u8D34\u90E8\u7F72\uFF08\u542B\u5377\u62A5\u9519\u4FEE\u590D &amp; \u516C\u5F00\u8BF4\u660E\uFF09\uFF1A</strong><br>
+        1. <strong>\u5DF2\u4FEE\u590D <code>services.beijihu.volumes.0</code> \u62A5\u9519\uFF1A</strong><code>docker-compose.yml</code> \u4E0E <code>docker-compose.image.yml</code> \u5DF2\u7EDF\u4E00\u6539\u4E3A\u58F0\u660E\u5F0F\u547D\u540D\u5377 <code>beijihu_data:/data</code>\uFF08\u5E26 <code>driver: local</code>\uFF09\uFF0C\u4E0D\u518D\u4F7F\u7528\u5BBF\u4E3B\u673A\u76F8\u5BF9\u8DEF\u5F84\u6302\u8F7D\u3002<br>
+        2. Fork \u6216\u63A8\u9001\u672C\u4ED3\u5E93\u5230\u4F60\u7684 GitHub\uFF1B\u8FDB\u5165\u4ED3\u5E93\u9876\u90E8 <strong>Actions</strong> \u2192 \u9009\u62E9 <strong>\u300CBuild and Publish Docker Image\u300D</strong> \u2192 \u70B9\u51FB <strong>Run workflow</strong>\uFF08\u591A\u67B6\u6784 <code>linux/amd64</code> + <code>linux/arm64</code>\uFF0C\u5DF2\u5173\u95ED\u4E0D\u517C\u5BB9\u7684 provenance/sbom \u6E05\u5355\uFF09\u3002<br>
+        3. <strong>\u62C9\u53D6\u955C\u50CF\u662F\u5426\u9700\u8981\u516C\u5F00\uFF1F\u5EFA\u8BAE\u8BBE\u4E3A Public\uFF1A</strong>GitHub Packages \u9ED8\u8BA4\u79C1\u6709\uFF0C\u4E0D\u516C\u5F00\u4F1A\u5BFC\u81F4 <code>cloady.io</code> \u533F\u540D\u62C9\u53D6\u62A5\u9519\uFF1B\u955C\u50CF\u5185<strong>\u4E0D\u542B\u4EFB\u4F55\u5BC6\u7801/UUID</strong>\uFF0C\u6253\u5F00\u4ED3\u5E93\u53F3\u4FA7 <strong>Packages \u2192 Package settings \u2192 Change visibility \u2192 Public</strong> \u5373\u53EF\u514D\u5BC6\u62C9\u53D6\uFF08\u82E5\u575A\u6301\u79C1\u6709\uFF0C\u9700\u5728\u5E73\u53F0\u914D\u7F6E <code>ghcr.io</code> + <code>read:packages</code> PAT \u51ED\u8BC1\uFF09\u3002<br>
+        4. \u5DE5\u4F5C\u6D41\u5B8C\u6210\u540E\u53EF\u76F4\u63A5\u4ECE Summary \u590D\u5236\u955C\u50CF\u540D <code>ghcr.io/\u4F60\u7684\u7528\u6237\u540D/\u4ED3\u5E93\u540D:latest</code> \u6216\u590D\u5236\u7EAF\u955C\u50CF Compose YAML \u7C98\u8D34\u90E8\u7F72\uFF0C\u7AEF\u53E3\u586B <code>8787</code>\uFF08\u5065\u5EB7\u68C0\u67E5 <code>/healthz</code>\uFF09\uFF0C\u53D8\u91CF\u586B <code>UUID</code>\u3001<code>PASSWORD</code>\u3001<code>PREFERRED_IPS=direct</code>\u3002</p>
         <p style="margin-top:8px;"><strong>\u{1F570}\uFE0F \u5168\u5C40\u65F6\u533A\u3001SSL/TLS \u5339\u914D\u4E0E\u72EC\u89D2\u9CB8\u5E73\u53F0 4 \u6B65\u90E8\u7F72\uFF1A</strong><br>
         \u2022 <strong>\u534F\u8BAE\u65F6\u95F4\u6233\uFF1A</strong>VLESS \u4E0E Shadowsocks AEAD \u4E0D\u4F9D\u8D56\u65F6\u95F4\u6233\u6821\u9A8C\uFF0C\u5168\u7403\u4EFB\u610F\u65F6\u533A\u5747\u53EF\u76F4\u63A5\u771F\u8FDE\u63A5\uFF1B\u5728\u300C\u{1F1E8}\u{1F1F3} \u5927\u9646\u4F18\u9009\u300D\u6216\u300C\u2699\uFE0F \u8BBE\u7F6E\u300D\u4E2D\u5207\u6362\u65F6\u533A\u53EF\u540C\u6B65\u6821\u51C6\u65F6\u95F4\u3002<br>
         \u2022 <strong>\u72EC\u89D2\u9CB8\u5E73\u53F0\u90E8\u7F72\uFF1A</strong>\u2460 \u9009 Node.js 20/22 \u73AF\u5883\u5E76\u4E0A\u4F20/\u62C9\u53D6\u4EE3\u7801\uFF1B\u2461 \u8BBE\u73AF\u5883\u53D8\u91CF <code>UUID</code>\u3001<code>PASSWORD</code>\u3001<code>PREFERRED_IPS=direct</code>\u3001<code>DATA_DIR=./data</code>\u3001<code>DEPLOY_PLATFORM=docker</code>\uFF1B\u2462 \u6784\u5EFA\u547D\u4EE4 <code>npm install --omit=dev</code>\uFF0C\u542F\u52A8\u547D\u4EE4 <code>npm start</code>\uFF1B\u2463 \u6709 HTTPS \u57DF\u540D\u8BBE <code>TLS_MODE=tls</code>\uFF0C\u4EC5\u5E73\u53F0 HTTP \u7AEF\u53E3\u8BBE <code>TLS_MODE=auto</code> \u6216 <code>none</code>\uFF0C\u767B\u5F55\u540E\u8FDB\u300C\u771F\u8FDE\u63A5\u8BCA\u65AD\u300D\u6838\u9A8C\u3002</p>
@@ -12291,7 +12460,8 @@ var { handleFetch } = createApp({ connect, platform: "cloudflare" });
 var index_default = {
   async fetch(request, env, ctx) {
     try {
-      return await handleFetch(request, env);
+      const waitUntil = ctx && typeof ctx.waitUntil === "function" ? (promise) => ctx.waitUntil(promise) : null;
+      return await handleFetch(request, env, waitUntil ? { waitUntil } : null);
     } catch (err) {
       return new Response("Error: " + (err && err.stack ? err.stack : err), { status: 500 });
     }

@@ -4,8 +4,12 @@ node_modules
 .github
 .dev.vars
 .env
+.env.*
+!.env.example
 *.log
 *.zip
+*.pem
+*.key
 dist
 data
 tests

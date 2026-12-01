@@ -1240,9 +1240,31 @@ const CF_IPV4_CIDRS = [
   [0xc6298000, 0xffff8000], // 198.41.128.0/17
 ];
 
+const CF_IPV6_PREFIXES = [
+  '2400:cb00:',
+  '2606:4700:',
+  '2803:f800:',
+  '2405:b500:',
+  '2405:8100:',
+  '2a06:98c0:',
+  '2a06:98c1:',
+  '2a06:98c2:',
+  '2a06:98c3:',
+  '2a06:98c4:',
+  '2a06:98c5:',
+  '2a06:98c6:',
+  '2a06:98c7:',
+  '2c0f:f248:',
+];
+
 export function isCloudflareIp(host) {
   if (!host || typeof host !== 'string') return false;
-  const parts = host.trim().split('.');
+  const clean = host.trim().replace(/^\[|\]$/g, '').toLowerCase();
+  if (!clean) return false;
+  if (clean.includes(':')) {
+    return CF_IPV6_PREFIXES.some((prefix) => clean.startsWith(prefix));
+  }
+  const parts = clean.split('.');
   if (parts.length !== 4) return false;
   const nums = parts.map(Number);
   if (nums.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) return false;
@@ -1250,10 +1272,88 @@ export function isCloudflareIp(host) {
   return CF_IPV4_CIDRS.some(([base, mask]) => ((ipNum & mask) >>> 0) === (base >>> 0));
 }
 
+const KNOWN_CF_HOST_SUFFIXES = [
+  'cloudflare.com',
+  'cloudflare-dns.com',
+  'cloudflareclient.com',
+  'workers.dev',
+  'pages.dev',
+  'chatgpt.com',
+  'openai.com',
+  'claude.ai',
+  'discord.com',
+  'discord.gg',
+];
+
+export function isKnownCloudflareTargetHost(host) {
+  if (!host || typeof host !== 'string') return false;
+  const clean = host.trim().toLowerCase().replace(/\.$/, '');
+  if (!clean || /^\d{1,3}(?:\.\d{1,3}){3}$/.test(clean) || clean.includes(':')) return false;
+  return KNOWN_CF_HOST_SUFFIXES.some((suffix) => clean === suffix || clean.endsWith(`.${suffix}`));
+}
+
 const dohHostCache = new Map();
 const DOH_CACHE_TTL_MS = 60000;
 const recentBlockedDirectHosts = new Map();
 const BLOCKED_HOST_TTL_MS = 60000;
+const proxyHealthCache = new Map();
+const PROXY_HEALTH_TTL_MS = 60000;
+
+function markProxyHostHealthy(host) {
+  if (!host) return;
+  const key = String(host).toLowerCase();
+  if (proxyHealthCache.size >= 256) {
+    const firstKey = proxyHealthCache.keys().next().value;
+    if (firstKey) proxyHealthCache.delete(firstKey);
+  }
+  proxyHealthCache.set(key, { score: 2, expiresAt: Date.now() + PROXY_HEALTH_TTL_MS });
+}
+
+function markProxyHostFailed(host) {
+  if (!host) return;
+  const key = String(host).toLowerCase();
+  if (proxyHealthCache.size >= 256) {
+    const firstKey = proxyHealthCache.keys().next().value;
+    if (firstKey) proxyHealthCache.delete(firstKey);
+  }
+  proxyHealthCache.set(key, { score: -1, expiresAt: Date.now() + PROXY_HEALTH_TTL_MS });
+}
+
+function getProxyHealthScore(host) {
+  if (!host) return 0;
+  const entry = proxyHealthCache.get(String(host).toLowerCase());
+  if (!entry) return 0;
+  if (entry.expiresAt <= Date.now()) {
+    proxyHealthCache.delete(String(host).toLowerCase());
+    return 0;
+  }
+  return entry.score;
+}
+
+function prioritizeProxyCandidates(plan) {
+  const out = [...plan];
+  let i = 0;
+  while (i < out.length) {
+    if (out[i].kind !== 'proxyip') {
+      i += 1;
+      continue;
+    }
+    const scope = out[i].scope || '';
+    let j = i;
+    while (j < out.length && out[j].kind === 'proxyip' && (out[j].scope || '') === scope) {
+      j += 1;
+    }
+    if (j - i > 1) {
+      const slice = out.slice(i, j).map((item, idx) => ({ item, idx, score: getProxyHealthScore(item.host) }));
+      slice.sort((a, b) => (b.score !== a.score ? b.score - a.score : a.idx - b.idx));
+      for (let k = 0; k < slice.length; k++) {
+        out[i + k] = slice[k].item;
+      }
+    }
+    i = j;
+  }
+  return out;
+}
 
 function isRecentBlockedDirectHost(host) {
   if (!host) return false;
@@ -1277,7 +1377,7 @@ function markRecentBlockedDirectHost(host) {
   recentBlockedDirectHosts.set(key, Date.now() + BLOCKED_HOST_TTL_MS);
 }
 
-async function resolveHostnameIps(host, dohUrls = DEFAULT_DOH_URLS) {
+async function resolveHostnameIps(host, dohUrls = DEFAULT_DOH_URLS, timeoutMs = 1200) {
   if (!host || /^\d{1,3}(?:\.\d{1,3}){3}$/.test(host) || host.includes(':')) return [];
   const key = host.toLowerCase();
   const cached = dohHostCache.get(key);
@@ -1291,7 +1391,7 @@ async function resolveHostnameIps(host, dohUrls = DEFAULT_DOH_URLS) {
       url.searchParams.set('type', 'A');
       const res = await fetch(url.toString(), {
         headers: { accept: 'application/dns-json' },
-        signal: typeof AbortSignal !== 'undefined' && AbortSignal.timeout ? AbortSignal.timeout(1200) : undefined,
+        signal: typeof AbortSignal !== 'undefined' && AbortSignal.timeout ? AbortSignal.timeout(timeoutMs) : undefined,
       });
       if (!res.ok) continue;
       const data = await res.json();
@@ -1368,7 +1468,8 @@ export function buildDialPlan({
 
   const hasRegionExit = Boolean(parsedRegionUpstream || regionProxyList.length || regionNat64Prefix);
   const preferProxyForTarget =
-    preferProxyOverCfIp && (isCloudflareIp(targetHost) || isRecentBlockedDirectHost(targetHost));
+    preferProxyOverCfIp &&
+    (isCloudflareIp(targetHost) || isKnownCloudflareTargetHost(targetHost) || isRecentBlockedDirectHost(targetHost));
   const skipDirectFirst =
     Boolean(landingFirst) ||
     Boolean(preferProxyForTarget && (proxyList.length || parsedUpstream || nat64Prefix));
@@ -1447,8 +1548,9 @@ export async function createResilientTcpBridge({
   dohUrls = DEFAULT_DOH_URLS,
   dialTimeoutMs = DEFAULT_DIAL_TIMEOUT_MS,
   firstByteTimeoutMs = DEFAULT_FIRST_BYTE_TIMEOUT_MS,
+  waitUntil = null,
 }) {
-  const plan = buildDialPlan({
+  const dialArgs = {
     targetHost,
     targetPort,
     proxyIP,
@@ -1462,11 +1564,36 @@ export async function createResilientTcpBridge({
     landingFirst,
     strictRegion,
     preferProxyOverCfIp,
-  });
+  };
+  let plan = buildDialPlan(dialArgs);
+
+  // On Cloudflare Workers/Pages, proactively check whether a domain target resolves
+  // to Cloudflare Anycast IPs (cached or fast 380ms DoH race) so ProxyIP runs immediately
+  // without stalling 2–4 seconds on a blocked direct Cloudflare-to-Cloudflare connect.
+  if (
+    preferProxyOverCfIp &&
+    !landingFirst &&
+    plan.length > 1 &&
+    plan[0]?.kind === 'direct' &&
+    targetHost &&
+    !/^\d{1,3}(?:\.\d{1,3}){3}$/.test(targetHost) &&
+    !targetHost.includes(':') &&
+    Array.isArray(dohUrls) &&
+    dohUrls.length > 0
+  ) {
+    const resolvedIps = await resolveHostnameIps(targetHost, dohUrls, 380);
+    if (resolvedIps.some((ip) => isCloudflareIp(ip))) {
+      markRecentBlockedDirectHost(targetHost);
+      plan = buildDialPlan(dialArgs);
+    }
+  }
+
+  plan = prioritizeProxyCandidates(plan);
 
   let activeSocket = null;
   let hasIncomingData = false;
   let hasOutboundWrite = false;
+  let outboundWriteListener = null;
   let responseHeaderSent = !sendResponseHeader;
   let closed = false;
   let candidateIndex = 0;
@@ -1541,15 +1668,23 @@ export async function createResilientTcpBridge({
     }
   }
 
-  let writeChain = Promise.resolve();
+  // Isolate write chains per socket so a stalled/dead socket never blocks failover writes on a fresh socket.
+  const socketWriteChains = new WeakMap();
 
   function enqueueSocketWrite(socket, data) {
-    const task = writeChain.then(async () => {
-      if (closed || !socket || !socket.writable) return;
+    if (!socket || !socket.writable) return Promise.resolve();
+    const prevChain = socketWriteChains.get(socket) || Promise.resolve();
+    const task = prevChain.then(async () => {
+      if (closed || socket !== activeSocket || !socket.writable) return;
       const writer = socket.writable.getWriter();
       try {
         hasOutboundWrite = true;
-        await writer.write(data);
+        if (outboundWriteListener) {
+          const notify = outboundWriteListener;
+          outboundWriteListener = null;
+          notify();
+        }
+        await withTimeout(writer.write(data), dialTimeoutMs, 'Socket write');
       } finally {
         try {
           writer.releaseLock();
@@ -1558,7 +1693,7 @@ export async function createResilientTcpBridge({
         }
       }
     });
-    writeChain = task.catch(() => {});
+    socketWriteChains.set(socket, task.catch(() => {}));
     return task;
   }
 
@@ -1574,17 +1709,22 @@ export async function createResilientTcpBridge({
     const cacheKey = `${candidate.host.toLowerCase()}:${candidate.port}`;
     if (expandedProxyHosts.has(cacheKey)) return;
     expandedProxyHosts.add(cacheKey);
-    const ips = await resolveHostnameIps(candidate.host, dohUrls);
+    const ips = await resolveHostnameIps(candidate.host, dohUrls, 600);
     if (!ips.length) return;
     const maxExpand = candidateIndex < plan.length ? 2 : 4;
-    const extra = ips.slice(0, maxExpand).map((ip) => ({
-      kind: 'proxyip',
-      host: ip,
-      port: candidate.port,
-      expanded: true,
-      ...(candidate.scope ? { scope: candidate.scope } : {}),
-    }));
-    plan.splice(candidateIndex, 0, ...extra);
+    const extra = ips
+      .filter((ip) => ip !== candidate.host && getProxyHealthScore(ip) >= 0)
+      .slice(0, maxExpand)
+      .map((ip) => ({
+        kind: 'proxyip',
+        host: ip,
+        port: candidate.port,
+        expanded: true,
+        ...(candidate.scope ? { scope: candidate.scope } : {}),
+      }));
+    if (extra.length) {
+      plan.splice(candidateIndex, 0, ...extra);
+    }
   }
 
   async function connectNext() {
@@ -1596,11 +1736,11 @@ export async function createResilientTcpBridge({
       const isNonCfDirect = !preferProxyOverCfIp && candidate.kind === 'direct';
       const hasMore = candidateIndex < plan.length;
       const stepDialTimeoutMs = hasMore
-        ? (isNonCfDirect ? Math.min(dialTimeoutMs, 4500) : Math.min(dialTimeoutMs, 3000))
+        ? (isNonCfDirect ? Math.min(dialTimeoutMs, 2800) : Math.min(dialTimeoutMs, 2400))
         : dialTimeoutMs;
       const stepFirstByteTimeoutMs =
         hasMore && firstByteTimeoutMs > 0
-          ? (isNonCfDirect ? Math.min(firstByteTimeoutMs, 4500) : Math.min(firstByteTimeoutMs, 2800))
+          ? (isNonCfDirect ? Math.min(firstByteTimeoutMs, 2600) : Math.min(firstByteTimeoutMs, 2200))
           : firstByteTimeoutMs;
 
       let dialed;
@@ -1610,6 +1750,9 @@ export async function createResilientTcpBridge({
         if (preferProxyOverCfIp && candidate.kind === 'direct' && hasMore) {
           markRecentBlockedDirectHost(targetHost);
         }
+        if (candidate.kind === 'proxyip') {
+          markProxyHostFailed(candidate.host);
+        }
         console.warn(`Dial candidate failed (${candidate.kind}):`, err?.message || err);
         continue;
       }
@@ -1617,6 +1760,7 @@ export async function createResilientTcpBridge({
       const { socket, leftover } = dialed;
       activeSocket = socket;
       hasOutboundWrite = false;
+      outboundWriteListener = null;
 
       const replay = combinedReplay();
       if (replay && replay.byteLength > 0) {
@@ -1625,6 +1769,9 @@ export async function createResilientTcpBridge({
         } catch (err) {
           if (preferProxyOverCfIp && candidate.kind === 'direct' && hasMore) {
             markRecentBlockedDirectHost(targetHost);
+          }
+          if (candidate.kind === 'proxyip') {
+            markProxyHostFailed(candidate.host);
           }
           console.warn(`Write replay failed (${candidate.kind}):`, err?.message || err);
           try {
@@ -1639,12 +1786,17 @@ export async function createResilientTcpBridge({
 
       // Pump remote -> WebSocket in the background; if it ends with 0 incoming bytes,
       // automatically retry the next candidate in the plan.
-      (async () => {
+      const pumpPromise = (async () => {
+        let localGotIncoming = false;
         try {
           if (leftover && leftover.byteLength > 0) {
             hasIncomingData = true;
+            localGotIncoming = true;
             replayChunks = [];
             replaySize = 0;
+            if (candidate.kind === 'proxyip') {
+              markProxyHostHealthy(candidate.host);
+            }
             await sendToWs(leftover);
           }
 
@@ -1653,24 +1805,30 @@ export async function createResilientTcpBridge({
           while (!closed) {
             let readResult;
             if (!hasIncomingData && hasNextCandidate() && stepFirstByteTimeoutMs > 0) {
-              // Give slow clients sending header-only first frames time to send TLS ClientHello
-              // before enforcing the aggressive first-byte stall timeout.
-              const effectiveTimeout = hasOutboundWrite
-                ? stepFirstByteTimeoutMs
-                : Math.max(stepFirstByteTimeoutMs, 6000);
+              // Give slow clients sending header-only first frames time to send TLS ClientHello,
+              // then immediately tighten the stall timer once outbound payload is sent.
               let fbTimer;
               let timedOut = false;
-              try {
-                readResult = await Promise.race([
-                  reader.read(),
-                  new Promise((resolve) => {
+              const armTimeoutPromise = () =>
+                new Promise((resolve) => {
+                  const arm = (ms) => {
+                    if (fbTimer) clearTimeout(fbTimer);
                     fbTimer = setTimeout(() => {
                       timedOut = true;
                       resolve({ value: null, done: true, timedOut: true });
-                    }, effectiveTimeout);
-                  }),
-                ]);
+                    }, ms);
+                  };
+                  if (hasOutboundWrite) {
+                    arm(stepFirstByteTimeoutMs);
+                  } else {
+                    arm(Math.max(stepFirstByteTimeoutMs, 6000));
+                    outboundWriteListener = () => arm(stepFirstByteTimeoutMs);
+                  }
+                });
+              try {
+                readResult = await Promise.race([reader.read(), armTimeoutPromise()]);
               } finally {
+                outboundWriteListener = null;
                 if (fbTimer) clearTimeout(fbTimer);
               }
               if (timedOut) {
@@ -1687,20 +1845,29 @@ export async function createResilientTcpBridge({
             const bytes = toUint8Array(value);
             if (!bytes.byteLength) continue;
             hasIncomingData = true;
+            localGotIncoming = true;
             replayChunks = [];
             replaySize = 0;
+            if (candidate.kind === 'proxyip') {
+              markProxyHostHealthy(candidate.host);
+            }
             if (server.readyState !== WS_READY_STATE_OPEN) break;
             await sendToWs(bytes);
           }
         } catch (err) {
           console.warn(`Remote stream error (${candidate.kind}):`, err?.message || err);
         } finally {
+          outboundWriteListener = null;
           try {
             socket.close();
           } catch {
             // ignore
           }
           if (activeSocket === socket) activeSocket = null;
+
+          if (!localGotIncoming && candidate.kind === 'proxyip') {
+            markProxyHostFailed(candidate.host);
+          }
 
           if (!hasIncomingData && preferProxyOverCfIp && candidate.kind === 'direct' && candidateIndex < plan.length) {
             markRecentBlockedDirectHost(targetHost);
@@ -1716,6 +1883,10 @@ export async function createResilientTcpBridge({
           }
         }
       })();
+
+      if (waitUntil) {
+        waitUntil(pumpPromise.catch(() => {}));
+      }
 
       return true;
     }
@@ -1743,6 +1914,7 @@ export async function createResilientTcpBridge({
     },
     close() {
       closed = true;
+      outboundWriteListener = null;
       if (activeSocket) {
         try {
           activeSocket.close();
@@ -2497,12 +2669,13 @@ export async function probeHttpTarget({
   socks5Relay = false,
   nat64 = '',
   landingFirst = false,
+  preferProxyOverCfIp = false,
   allowDirect = true,
   expectedStatuses = null,
   dohUrls = DEFAULT_DOH_URLS,
   dialTimeoutMs = DEFAULT_DIAL_TIMEOUT_MS,
 }) {
-  const fullPlan = buildDialPlan({
+  const rawPlan = buildDialPlan({
     targetHost,
     targetPort,
     proxyIP,
@@ -2510,8 +2683,10 @@ export async function probeHttpTarget({
     socks5Relay,
     nat64,
     landingFirst,
+    preferProxyOverCfIp,
   });
-  const plan = allowDirect ? fullPlan : fullPlan.filter((c) => c.kind !== 'direct');
+  const prioritized = prioritizeProxyCandidates(rawPlan);
+  const plan = allowDirect ? prioritized : prioritized.filter((c) => c.kind !== 'direct');
   const validStatuses = Array.isArray(expectedStatuses) && expectedStatuses.length
     ? expectedStatuses
     : path.includes('generate_204')
@@ -2715,8 +2890,10 @@ export async function probeTrueConnection({
       socks5Relay,
       nat64,
       landingFirst,
+      preferProxyOverCfIp: Boolean(proxyIP || upstreamProxy || nat64),
       expectedStatuses: [200, 204],
       dohUrls,
+      dialTimeoutMs: 2800,
     }),
   ]);
 
@@ -2726,6 +2903,7 @@ export async function probeTrueConnection({
       connectFn,
       proxyIP,
       sniHost: 'cp.cloudflare.com',
+      dialTimeoutMs: 2800,
     });
     if (tlsFallback.ok) {
       cfCdnCheck = tlsFallback;

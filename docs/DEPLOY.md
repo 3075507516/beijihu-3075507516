@@ -74,27 +74,34 @@ PASSWORD="替换为你的高强度密码"
 - **Git 集成自动构建**：
   - Build command：`npm run build`
   - Build output directory：`public`
-  - 构建会自动生成 `public/_worker.js`、`public/_routes.json`（`{"version":1,"include":["/*"],"exclude":[]}`），确保 Pages 边缘把全部路径与 WebSocket `Upgrade` 交给 `_worker.js` 处理。
+  - 构建会自动生成 `public/_worker.js`、`public/_routes.json`（`{"version":1,"include":["/*"],"exclude":[]}`），确保 Pages 边缘把全部路径与 WebSocket `Upgrade` 交给 `_worker.js` 处理，并通过 `ctx.waitUntil` 保持多跳代理与故障转移异步协程不被边缘隔离过早回收。
   - 在 Pages **Settings → Environment variables / Secrets** 中添加 `UUID` 与 `PASSWORD`（建议同时在 **Bindings** 中绑定 `KV` 或 `D1`，面板顶部状态灯会亮绿灯显示延迟）。
 - **Direct Upload 手动上传**：
   - 本地运行 `npm run package:pages` 生成 `beijihu-pages.zip`（含 `_worker.js`、`_routes.json` 与 `index.html`），上传到 Cloudflare Pages 即可。
+- **Cloudflare Pages 真连接必读排查（避免 `-1ms` / 测速超时）**：
+  1. **绑定自定义域名（最关键）**：默认 `*.pages.dev` 域名在中国大陆普遍被 TLS SNI 阻断，即使配了优选 IP 也会在握手阶段被重置。请在 Pages **Custom domains** 绑定你自己的 Cloudflare 域名，并在面板「🇨🇳 大陆可用与真连接」填入 `DOMAIN` 后保存；同时在域名 Cloudflare 控制台将 **SSL/TLS 设为 `Full` 或 `Full (Strict)`**。
+  2. **套 CF 站点真连接自动绕行**：新版核心已内置 **6 组多区域 `PROXYIP` 容灾池 + 单实例健康记忆缓存 + CF IPv4/IPv6 与快速 DoH 识别**，遇到 `cp.cloudflare.com`、`chatgpt.com` 等套 CF 目标会自动优先走健康的 `PROXYIP` 穿透；若默认公共池拥堵，可在面板实测并填入自选 `PROXYIP`。
+  3. **禁用 Early Data 兼容严格网关**：若个别客户端（或公司/校园网关）拦截超大 `Sec-WebSocket-Protocol` 头，在面板勾选 **「关闭 Early Data (?ed=2560)」** 并重新导入订阅。
 
-### 方式 3：Docker / `cloady.io` / ClawCloud / Zeabur（支持 GitHub 工作流 + 一键粘贴镜像名）
+### 方式 3：Docker / `cloady.io` / ClawCloud / Zeabur（支持 GitHub 工作流 + 一键粘贴镜像名 / Compose）
 
-#### A. 运行 GitHub Actions 工作流发布镜像（一键粘贴名称部署到 `cloady.io` 等平台）
+#### A. 运行 GitHub Actions 工作流发布镜像（解决 `cloady.io` 拉取与命名卷报错）
 
-本仓库已内置多架构 Docker 构建工作流（`.github/workflows/docker-publish.yml`），自动构建 `linux/amd64` + `linux/arm64` 镜像并修复了以下常见坑位：
+本仓库已内置多架构 Docker 构建工作流（`.github/workflows/docker-publish.yml`），自动构建 `linux/amd64` + `linux/arm64` 镜像（关闭 `provenance`/`sbom` 清单提升兼容性）并修复了以下常见报错：
+- **已修复 `docker-compose.yml：services.beijihu.volumes.0：卷必须挂载已声明的命名卷，格式为 volume:/path`**：`docker-compose.yml` 与纯镜像模板 `docker-compose.image.yml` 均已改用已声明的命名卷 `beijihu_data:/data`（`driver: local`），不再使用相对路径 `./data:/data`；
 - **已修复缺少 `package-lock.json` 导致 `npm ci` 报错退出**（工作流自动切换 `npm install --no-audit --no-fund`）；
-- **已修复 `cloady.io` / ClawCloud 非 root 容器无权限读写 `/data`**（`Dockerfile` 已对 `/data` 和 `/app/data` 授权 `0777`）；
+- **已修复 `cloady.io` / ClawCloud 非 root 容器无权限读写 `/data`**（`Dockerfile` 已对 `/data` 和 `/app/data` 授权 `0777`，并新增 `/healthz` 健康检查）；
 - **已修复非 CF 容器默认生成 Cloudflare Anycast IP 导致 0 真连接**（非 CF 访问且未填 `PREFERRED_IPS` 时自动回退 `direct` 直连）。
 
 **具体操作步骤：**
 1. Fork 或推送本仓库到你的 GitHub；进入仓库顶部 **Actions** → 左侧点击 **「Build and Publish Docker Image」** → 右上角点击 **Run workflow**（`main`/`master` 推送也会自动触发）。
-2. **⚠️ 把镜像改为 Public（关键！否则 `cloady.io` 拉取报 Unauthorized / 失败）**：
-   - 构建完成后，在 GitHub 仓库主页右侧点击 **Packages** → 点进镜像 → **Package settings** → **Change visibility** → 改为 **Public**。
-3. **粘贴镜像名部署到支持平台（`cloady.io` / ClawCloud / Zeabur / Koyeb / 1Panel）**：
-   - 复制镜像地址（**全部小写**）：`ghcr.io/你的github用户名/你的仓库名:latest`
-   - 容器端口填 `8787`；
+2. **拉取 Docker 部署是否需要公开（Public）？**
+   - **强烈建议设为 `Public`（公开）**：GitHub Packages 新包默认私有。`cloady.io` 等平台默认免登录拉取镜像，私有包会报权限错误/拉取失败。由于镜像内**不含 `UUID`、`PASSWORD` 等任何敏感信息**（均由运行时环境变量传入），设为 Public 完全安全：在仓库右侧点击 **Packages** → 点进镜像 → **Package settings** → **Change visibility** → 改为 **Public**。
+   - **若坚持保留 `Private`（私有）**：必须在 `cloady.io` 平台的 Registry 凭证设置中添加 `ghcr.io`、你的 GitHub 小写用户名，以及具备 `read:packages` 权限的 PAT Token。
+3. **粘贴镜像名或 Compose YAML 部署到 `cloady.io` / ClawCloud / Zeabur / Koyeb / 1Panel**：
+   - **粘贴镜像名**：直接从工作流 **Summary** 复制镜像地址 `ghcr.io/你的github用户名/你的仓库名:latest`（**全部小写**）；
+   - **粘贴 Compose YAML**：使用工作流 **Summary** 自动生成的纯镜像 YAML 或仓库内的 `docker-compose.image.yml`；若用平台直接连接 Git 仓库构建，使用根目录 `docker-compose.yml` 即可；
+   - 容器端口填 `8787`（健康检查路径 `/healthz`）；
    - 必填环境变量：`UUID`、`PASSWORD`；
    - 推荐环境变量：`PREFERRED_IPS=direct`、`DEPLOY_PLATFORM=docker`、`TLS_MODE=auto`、`DATA_DIR=/data`；
    - *如同时想发布到 Docker Hub*：在仓库 Settings → Secrets 添加 `DOCKERHUB_USERNAME` 与 `DOCKERHUB_TOKEN` 即可。
@@ -461,7 +468,7 @@ Docker 版运行 `server.mjs`，直接由你的 VPS 网卡发起 TCP/UDP 出站�
 | `KV` (Binding / `KV_FILE`) | 选填 (推荐) | 无 / Docker `/data/kv.json` | 持久化保存修改密码、大陆设置与各国落地 IP |
 | `DOMAIN` | 选填 (大陆必设) | 当前请求域名 | TLS SNI 与 WS Host（强烈建议填已绑定的自有域名） |
 | `PREFERRED_IPS` | 选填 | 内置 10 个 CF 优选 IP | 优选接入入口，格式 `IP:端口#备注`（逗号/换行分隔）；填 `direct` 时直连原域名 |
-| `PROXYIP` | 选填 | 内置社区双主线 | 全局兜底 ProxyIP（支持多节点逗号分隔、`ip:port`、`[ipv6]:port`；填 `none` 禁用） |
+| `PROXYIP` | 选填 | 内置 6 组多区容灾池 | 全局兜底 ProxyIP（支持多节点逗号分隔、`ip:port`、`[ipv6]:port`；自动记忆健康节点；填 `none` 禁用） |
 | `SS_PASSWORD` | 选填 | 同 `UUID` | Shadowsocks (`aes-128-gcm` + `v2ray-plugin`) 连接密码 |
 | `ENABLE_FRAGMENT` | 选填 | `false` | 设为 `true` 时生成的 TLS 链接自动附带 `fragment=10-20,10-20,tlshello` |
 | `INCLUDE_NOTLS` | 选填 | `false` | 设为 `true` 时在订阅中额外附带 80 端口明文 WS 备用节点 |

@@ -1,0 +1,29 @@
+# 纯镜像模式 Docker Compose（适配 cloady.io / ClawCloud / Zeabur / Portainer 直接粘贴部署）
+# 不含 build: . 与本地相对路径挂载，全部卷均为已声明的命名卷。
+# 请先在 GitHub Actions 运行「Build and Publish Docker Image」，并将包可见性设为 Public，
+# 再将下方 image 替换为你的小写镜像名：ghcr.io/你的github用户名/仓库名:latest
+
+services:
+  beijihu:
+    image: ${DOCKER_IMAGE:-ghcr.io/757926525/beijihu:latest}
+    restart: unless-stopped
+    ports:
+      - "8787:8787"
+    volumes:
+      - beijihu_data:/data
+    environment:
+      UUID: "${UUID:-86c50e3a-5b87-49dd-bd20-03c7f2735e40}"
+      PASSWORD: "${PASSWORD:-change-me-strong-password}"
+      DEPLOY_PLATFORM: "docker"
+      DOMAIN: "${DOMAIN:-}"
+      PREFERRED_IPS: "${PREFERRED_IPS:-direct}"
+      TLS_MODE: "${TLS_MODE:-auto}"
+      TIMEZONE: "${TIMEZONE:-Asia/Shanghai}"
+      WS_PATH: "${WS_PATH:-/vless}"
+      DISABLE_EARLY_DATA: "${DISABLE_EARLY_DATA:-true}"
+      DATA_DIR: "/data"
+      PORT: "8787"
+
+volumes:
+  beijihu_data:
+    driver: local

@@ -472,7 +472,8 @@ export const BUILTIN_PROXYIPS = [
   { id: 'aliyun', value: 'proxyip.aliyun.fxxk.dedyn.io', label: '☁️ 阿里云专线 · fxxk', region: 'CLOUD', note: '阿里云 BGP 优化穿透' },
 ];
 
-export const DEFAULT_PROXYIP = 'proxyip.cmliussss.net,proxyip.fxxk.dedyn.io';
+export const DEFAULT_PROXYIP =
+  'proxyip.cmliussss.net,proxyip.fxxk.dedyn.io,proxyip.sg.cmliussss.net,proxyip.jp.cmliussss.net,proxyip.us.cmliussss.net,proxyip.aliyun.fxxk.dedyn.io';
 
 export function parseAvoidRegions(raw) {
   const arr = Array.isArray(raw) ? raw : String(raw || '').split(/[\s,;]+/);

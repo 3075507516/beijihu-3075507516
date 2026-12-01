@@ -121,7 +121,7 @@ export function panelPage({
   const isDefaultWorkersDomain = /\.(?:workers\.dev|pages\.dev)$/i.test(effectiveHost);
   const isLocalHost = /^(?:localhost|127\.0\.0\.1|0\.0\.0\.0)$/i.test(effectiveHost);
   const domainAdvice = isDefaultWorkersDomain
-    ? '⚠️ 当前使用默认 *.workers.dev / *.pages.dev 域名，在中国大陆几乎全网被 DNS 污染与 SNI 阻断！如需大陆可用，请务必绑定自定义域名并配合优选 IP。'
+    ? '⚠️ 当前使用默认 *.workers.dev / *.pages.dev 域名，在中国大陆几乎全网被 DNS 污染与 SNI 阻断（易导致客户端真连接 -1ms / 超时）！如需大陆可用，请务必绑定自定义域名并配合优选 IP（Pages 设置 → Custom domains 绑定域名后，在下方填入 DOMAIN 并保存）。'
     : isLocalHost
       ? 'ℹ️ 当前为本地调试域名。正式上线到大陆网络使用前，请绑定自定义域名并配置优选入口。'
       : '✅ 已绑定自定义域名 (' + effectiveHost + ')，避免了 *.workers.dev 黑名单 SNI；搭配下方优选入口可进一步提升大陆连通性与速度。';
@@ -458,7 +458,7 @@ body.theme-light .refresh-alert{background:#fffbeb;color:#92400e;border-color:#f
           <div class="meta-value" id="diagRouteStatus" style="font-family:inherit;line-height:1.55;color:${routeDiagnostics?.ok === false ? 'var(--yellow)' : 'var(--green)'};">${escapeHtml(routeStatusText)}</div>
         </div>
       </div>
-      <p class="help-note">说明：① <strong>VLESS / Shadowsocks AEAD 不对时间戳加窗口校验</strong>，跨时区不会断开，但系统时差过大（&gt;60s）会影响 TLS 1.3 证书与地区防风控；② 若 SSL/TLS 模式与反代不匹配（如 Cloudflare 选 <code>Flexible</code> 而源站强制 HTTPS），会造成重定向循环或真连接失败；③ <strong>访问套 CF 站</strong>（如 ChatGPT / 1.1.1.1）需配合 <code>PROXYIP</code> 或 <code>NAT64</code>。</p>
+      <p class="help-note">说明：① <strong>VLESS / Shadowsocks AEAD 不对时间戳加窗口校验</strong>，跨时区不会断开，但系统时差过大（&gt;60s）会影响 TLS 1.3 证书与地区防风控；② 若 SSL/TLS 模式与反代不匹配（如 Cloudflare 选 <code>Flexible</code> 而源站强制 HTTPS），会造成重定向循环或真连接失败；③ <strong>访问套 CF 站</strong>（如 ChatGPT / <code>cp.cloudflare.com</code>）需配合 <code>PROXYIP</code>（默认已内置 6 组多区容灾池 + 健康记忆）或 <code>NAT64</code>；④ <strong>Cloudflare Pages 部署必看</strong>：务必通过 <code>npm run build</code> 生成 <code>public/_worker.js</code> 与 <code>public/_routes.json</code>（全量路由 <code>/*</code>），并绑定自定义域名避免 <code>*.pages.dev</code> 被 SNI 阻断。</p>
     </div>
 
     <div class="card">
@@ -1004,15 +1004,16 @@ body.theme-light .refresh-alert{background:#fffbeb;color:#92400e;border-color:#f
       </div>
       <div style="font-size:13px;line-height:1.85;color:var(--text);">
         <p><strong>🚀 支持产生有效 TCP 节点的适配平台一览：</strong><br>
-        • <strong>Cloudflare Workers / Pages</strong>：✅ 完整支持 <strong>VLESS / Shadowsocks TCP 真连接</strong>（已修复 <code>_routes.json</code>、<code>Sec-WebSocket-Protocol</code>、路由隔离与 10 个优选 IP）。<em>WireGuard 指定落地 IP 在 CF 仅为实验性选项（平台禁止普通 UDP）</em>。<br>
+        • <strong>Cloudflare Workers / Pages</strong>：✅ 完整支持 <strong>VLESS / Shadowsocks TCP 真连接</strong>（已启用 <code>ctx.waitUntil</code> 异步保活、6 组内置 <code>PROXYIP</code> 健康记忆容灾、CF IPv4/IPv6 与 DoH 极速识别、<code>_routes.json</code> 全量接管与 10 个优选 IP；大陆使用 <code>*.pages.dev</code> 需绑定自定义域名避免 SNI 阻断）。<em>WireGuard 指定落地 IP 在 CF 仅为实验性选项（平台禁止普通 UDP）</em>。<br>
         • <strong>独立 VPS / Docker / Docker Compose (+ Caddy / Nginx)</strong>：✅ 完整支持 <strong>TCP 节点直连 + 原生 UDP Relay + 一键注册 VPS WireGuard 节点</strong>（未配 <code>PREFERRED_IPS</code> 时自动直连原域名/IP，无需找 PROXYIP）。<br>
         • <strong>cloady.io / ClawCloud / Zeabur / Koyeb / Render / Railway / Fly.io</strong>：✅ 支持 <strong>TCP 节点直连</strong>（非 CF 访问自动走 <code>direct</code>；支持粘贴 Docker 镜像名 <code>ghcr.io/&lt;用户名&gt;/&lt;仓库名&gt;:latest</code> 一键运行，容器 <code>/data</code> 已开放非 root 写入权限）。<br>
         • <strong>独角鲸平台等小型服务器</strong>：✅ 支持 <strong>TCP 节点直连</strong>（Node.js 20/22 运行 <code>npm start</code>，自动匹配分配端口与 <code>TLS_MODE</code>）。<br>
         • <strong>Vercel Serverless</strong>：❌ <strong>不支持产生 TCP/WS 代理节点</strong>（Serverless 无长连接 WS/UDP），仅托管管理面板与 <code>/sub/&lt;UUID&gt;</code> 订阅中心。</p>
-        <p style="margin-top:8px;"><strong>🐳 GitHub Actions 自动构建 Docker 镜像 + cloady.io 一键粘贴名称部署流程：</strong><br>
-        1. Fork 或推送本仓库到你的 GitHub；进入仓库顶部 <strong>Actions</strong> → 左侧选择 <strong>「Build and Publish Docker Image」</strong> → 点击右上角 <strong>Run workflow</strong>（仓库已内置多架构 <code>linux/amd64</code> + <code>linux/arm64</code> 构建，每次推送代码或手动点击都会自动发版到 GHCR，且已修复无 lockfile 时 <code>npm ci</code> 失败的问题）。<br>
-        2. <strong>最关键一步（解决 cloady.io / ClawCloud 拉取镜像失败）：</strong>打开 GitHub 主页右侧 <strong>Packages</strong> → 点进生成的包 → <strong>Package settings → Change visibility → 设为 Public（公开）</strong>！私有镜像会导致 <code>cloady.io</code> 报拉取权限错误/超时。<br>
-        3. 复制镜像名：<code>ghcr.io/你的github用户名/仓库名:latest</code>（务必全部小写），直接粘贴到 <code>cloady.io</code> / <code>ClawCloud</code> / <code>Zeabur</code> / <code>1Panel</code> 的 Docker 镜像输入框，端口填 <code>8787</code>，环境变量填入 <code>UUID</code>、<code>PASSWORD</code>（建议加 <code>PREFERRED_IPS=direct</code>，如需用平台自带 HTTPS 域名可保持 <code>TLS_MODE=auto</code> 或 <code>tls</code>）。</p>
+        <p style="margin-top:8px;"><strong>🐳 GitHub Actions 自动构建 Docker 镜像 + cloady.io 一键粘贴部署（含卷报错修复 &amp; 公开说明）：</strong><br>
+        1. <strong>已修复 <code>services.beijihu.volumes.0</code> 报错：</strong><code>docker-compose.yml</code> 与 <code>docker-compose.image.yml</code> 已统一改为声明式命名卷 <code>beijihu_data:/data</code>（带 <code>driver: local</code>），不再使用宿主机相对路径挂载。<br>
+        2. Fork 或推送本仓库到你的 GitHub；进入仓库顶部 <strong>Actions</strong> → 选择 <strong>「Build and Publish Docker Image」</strong> → 点击 <strong>Run workflow</strong>（多架构 <code>linux/amd64</code> + <code>linux/arm64</code>，已关闭不兼容的 provenance/sbom 清单）。<br>
+        3. <strong>拉取镜像是否需要公开？建议设为 Public：</strong>GitHub Packages 默认私有，不公开会导致 <code>cloady.io</code> 匿名拉取报错；镜像内<strong>不含任何密码/UUID</strong>，打开仓库右侧 <strong>Packages → Package settings → Change visibility → Public</strong> 即可免密拉取（若坚持私有，需在平台配置 <code>ghcr.io</code> + <code>read:packages</code> PAT 凭证）。<br>
+        4. 工作流完成后可直接从 Summary 复制镜像名 <code>ghcr.io/你的用户名/仓库名:latest</code> 或复制纯镜像 Compose YAML 粘贴部署，端口填 <code>8787</code>（健康检查 <code>/healthz</code>），变量填 <code>UUID</code>、<code>PASSWORD</code>、<code>PREFERRED_IPS=direct</code>。</p>
         <p style="margin-top:8px;"><strong>🕰️ 全局时区、SSL/TLS 匹配与独角鲸平台 4 步部署：</strong><br>
         • <strong>协议时间戳：</strong>VLESS 与 Shadowsocks AEAD 不依赖时间戳校验，全球任意时区均可直接真连接；在「🇨🇳 大陆优选」或「⚙️ 设置」中切换时区可同步校准时间。<br>
         • <strong>独角鲸平台部署：</strong>① 选 Node.js 20/22 环境并上传/拉取代码；② 设环境变量 <code>UUID</code>、<code>PASSWORD</code>、<code>PREFERRED_IPS=direct</code>、<code>DATA_DIR=./data</code>、<code>DEPLOY_PLATFORM=docker</code>；③ 构建命令 <code>npm install --omit=dev</code>，启动命令 <code>npm start</code>；④ 有 HTTPS 域名设 <code>TLS_MODE=tls</code>，仅平台 HTTP 端口设 <code>TLS_MODE=auto</code> 或 <code>none</code>，登录后进「真连接诊断」核验。</p>

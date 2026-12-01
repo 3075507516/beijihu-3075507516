@@ -233,15 +233,27 @@ export function createProxyRuntime(connectFn, udpConnectFn = null) {
     let initialHeaderBuffer = new Uint8Array(0);
     let vlessVersion = new Uint8Array([0, 0]);
 
+    const waitUntil = typeof baseOpts.waitUntil === 'function' ? baseOpts.waitUntil : null;
+
     const inboundStream = new ReadableStream({
       start(controller) {
+        let streamClosed = false;
+        const safeEnqueue = (data) => {
+          if (streamClosed) return;
+          try {
+            controller.enqueue(data);
+          } catch {
+            streamClosed = true;
+          }
+        };
         if (earlyData) {
-          controller.enqueue(earlyData);
+          safeEnqueue(earlyData);
         }
         server.addEventListener('message', (event) => {
-          controller.enqueue(event.data);
+          safeEnqueue(event.data);
         });
         server.addEventListener('close', () => {
+          streamClosed = true;
           safeCloseWebSocket(server);
           try {
             controller.close();
@@ -250,6 +262,7 @@ export function createProxyRuntime(connectFn, udpConnectFn = null) {
           }
         });
         server.addEventListener('error', (err) => {
+          streamClosed = true;
           console.error('Server WS Error:', err);
           try {
             controller.error(err);
@@ -265,7 +278,7 @@ export function createProxyRuntime(connectFn, udpConnectFn = null) {
       },
     });
 
-    (async () => {
+    const proxyLoopPromise = (async () => {
       try {
         const reader = inboundStream.getReader();
         while (true) {
@@ -367,6 +380,7 @@ export function createProxyRuntime(connectFn, udpConnectFn = null) {
               strictRegion: opts.strictRegion,
               preferProxyOverCfIp: opts.preferProxyOverCfIp,
               dohUrls: opts.dohUrls,
+              waitUntil,
             });
             if (!tcpBridge) {
               safeCloseWebSocket(server);
@@ -397,6 +411,10 @@ export function createProxyRuntime(connectFn, udpConnectFn = null) {
         if (udpRelay) udpRelay.close();
       }
     })();
+
+    if (waitUntil) {
+      waitUntil(proxyLoopPromise.catch(() => {}));
+    }
 
     const responseHeaders = new Headers();
     if (earlyDataHeader && !earlyData) {

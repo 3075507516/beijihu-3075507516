@@ -17,12 +17,14 @@ import {
   sha224Hex,
   buildDialPlan,
   isCloudflareIp,
+  isKnownCloudflareTargetHost,
   createResilientTcpBridge,
   handleUdpDns,
   handleTrojanUdpDns,
   probeTrueConnection,
 } from '../src/vless-core.js';
 import { createProxyRuntime } from '../src/proxy-handler.js';
+import { createApp } from '../src/app.js';
 
 const UUID = 'a34b12f8-13c4-4a6b-9d32-8b7f34767c10';
 
@@ -1157,3 +1159,252 @@ test('vlessOverWSHandler supports clean CDN WebSocket paths without ?ed=2560 and
   assert.ok(!dialedHosts.includes('198.51.100.10'));
   assert.ok(!dialedHosts.includes('proxyip.hk.cmliussss.net'));
 });
+
+test('Cloudflare Pages true-connection detects CF IPv6/known hosts and fast DoH CF domains to skip stalled direct', async () => {
+  assert.equal(isCloudflareIp('2606:4700:4700::1111'), true);
+  assert.equal(isCloudflareIp('[2400:cb00:2048:1::6814:155]'), true);
+  assert.equal(isKnownCloudflareTargetHost('cp.cloudflare.com'), true);
+  assert.equal(isKnownCloudflareTargetHost('api.chatgpt.com'), true);
+  assert.equal(isKnownCloudflareTargetHost('www.gstatic.com'), false);
+
+  const cfHostPlan = buildDialPlan({
+    targetHost: 'chatgpt.com',
+    targetPort: 443,
+    proxyIP: '203.0.113.44:443',
+    preferProxyOverCfIp: true,
+  });
+  assert.deepEqual(
+    cfHostPlan.map((c) => [c.kind, c.host]),
+    [
+      ['proxyip', '203.0.113.44'],
+      ['direct', 'chatgpt.com'],
+    ],
+  );
+
+  // Fast DoH pre-check skips direct when a non-static domain resolves to Cloudflare Anycast IP
+  const origFetch = globalThis.fetch;
+  globalThis.fetch = async (url) => {
+    const str = String(url);
+    if (str.includes('name=cf-resolved.example.net')) {
+      return new Response(
+        JSON.stringify({ Answer: [{ type: 1, data: '104.26.10.228' }] }),
+        { status: 200, headers: { 'content-type': 'application/dns-json' } },
+      );
+    }
+    throw new Error(`Unexpected fetch in test: ${str}`);
+  };
+
+  try {
+    const attempts = [];
+    const sentToWs = [];
+    const bridge = await createResilientTcpBridge({
+      connectFn: ({ hostname, port }) => {
+        attempts.push(`${hostname}:${port}`);
+        return {
+          opened: Promise.resolve(),
+          writable: new WritableStream({ write() {} }),
+          readable: new ReadableStream({
+            start(c) {
+              c.enqueue(new TextEncoder().encode('HTTP/1.1 204 No Content\r\n\r\n'));
+              c.close();
+            },
+          }),
+          close() {},
+        };
+      },
+      server: {
+        readyState: 1,
+        send(b) {
+          sentToWs.push(new Uint8Array(b));
+        },
+        close() {},
+      },
+      targetHost: 'cf-resolved.example.net',
+      targetPort: 443,
+      initialPayload: new TextEncoder().encode('GET /generate_204 HTTP/1.1\r\n\r\n'),
+      version: new Uint8Array([0]),
+      proxyIP: '203.0.113.88:443',
+      preferProxyOverCfIp: true,
+      dohUrls: ['https://1.1.1.1/dns-query'],
+    });
+    assert.ok(bridge);
+    await new Promise((r) => setTimeout(r, 30));
+    assert.deepEqual(attempts, ['203.0.113.88:443']);
+    assert.match(new TextDecoder().decode(sentToWs[0].slice(2)), /204 No Content/);
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+});
+
+test('createResilientTcpBridge isolates per-socket write chains, tightens delayed-write stall timeout, and prioritizes healthy ProxyIPs', async () => {
+  const attemptsConn1 = [];
+  const sentToWs = [];
+  let socket1Closed = false;
+
+  const bridge = await createResilientTcpBridge({
+    connectFn: ({ hostname, port }) => {
+      attemptsConn1.push(`${hostname}:${port}`);
+      if (hostname === 'dead-proxy.invalid' || hostname === 'stalled-origin.example') {
+        return {
+          opened: Promise.resolve(),
+          writable: new WritableStream({
+            write() {
+              // Hang write indefinitely on dead socket #1 to verify per-socket write chain isolation
+              return new Promise(() => {});
+            },
+          }),
+          readable: new ReadableStream({ start() {} }),
+          close() {
+            socket1Closed = true;
+          },
+        };
+      }
+      let ctrl;
+      return {
+        opened: Promise.resolve(),
+        writable: new WritableStream({
+          write(chunk) {
+            const text = new TextDecoder().decode(chunk);
+            if (text.includes('CLIENT_HELLO')) {
+              ctrl.enqueue(new TextEncoder().encode('HTTP/1.1 204 No Content\r\n\r\n'));
+              ctrl.close();
+            }
+          },
+        }),
+        readable: new ReadableStream({
+          start(c) {
+            ctrl = c;
+          },
+        }),
+        close() {},
+      };
+    },
+    server: {
+      readyState: 1,
+      send(b) {
+        sentToWs.push(new Uint8Array(b));
+      },
+      close() {},
+    },
+    targetHost: 'stalled-origin.example',
+    targetPort: 443,
+    initialPayload: new Uint8Array(0),
+    version: new Uint8Array([0]),
+    proxyIP: 'dead-proxy.invalid:443,203.0.113.201:443',
+    landingFirst: true,
+    dialTimeoutMs: 70,
+    firstByteTimeoutMs: 45,
+    dohUrls: [],
+  });
+
+  assert.ok(bridge);
+  // Send ClientHello shortly after empty header frame; must tighten stall timer and fail over past hung write on socket #1
+  await new Promise((r) => setTimeout(r, 15));
+  await bridge.write(new TextEncoder().encode('CLIENT_HELLO'));
+  await new Promise((r) => setTimeout(r, 140));
+
+  assert.equal(socket1Closed, true);
+  assert.deepEqual(attemptsConn1, ['dead-proxy.invalid:443', '203.0.113.201:443']);
+  assert.ok(sentToWs.length >= 1);
+  assert.match(new TextDecoder().decode(sentToWs[0].slice(2)), /204 No Content/);
+
+  // Subsequent connection should automatically prioritize healthy 203.0.113.201 ahead of failed dead-proxy.invalid
+  const attemptsConn2 = [];
+  await createResilientTcpBridge({
+    connectFn: ({ hostname, port }) => {
+      attemptsConn2.push(`${hostname}:${port}`);
+      return {
+        opened: Promise.resolve(),
+        writable: new WritableStream({ write() {} }),
+        readable: new ReadableStream({
+          start(c) {
+            c.enqueue(new TextEncoder().encode('HTTP/1.1 204 No Content\r\n\r\n'));
+            c.close();
+          },
+        }),
+        close() {},
+      };
+    },
+    server: { readyState: 1, send() {}, close() {} },
+    targetHost: 'stalled-origin.example',
+    targetPort: 443,
+    initialPayload: new TextEncoder().encode('CLIENT_HELLO'),
+    version: new Uint8Array([0]),
+    proxyIP: 'dead-proxy.invalid:443,203.0.113.201:443',
+    landingFirst: true,
+    dohUrls: [],
+  });
+  await new Promise((r) => setTimeout(r, 25));
+  assert.deepEqual(attemptsConn2, ['203.0.113.201:443']);
+});
+
+test('Cloudflare app handler registers ctx.waitUntil promises for Pages WebSocket failover loops', async () => {
+  const waitUntilPromises = [];
+  const wsSent = [];
+  function makePair() {
+    const handlers = {};
+    const side = {
+      readyState: 1,
+      accept() {},
+      addEventListener(evt, fn) {
+        handlers[evt] = fn;
+      },
+      send(buf) {
+        wsSent.push(new Uint8Array(buf));
+      },
+      close() {},
+      emit(evt, data) {
+        if (handlers[evt]) handlers[evt](data);
+      },
+    };
+    return [side, side];
+  }
+
+  const dialedHosts = [];
+  const { handleFetch } = createApp({
+    platform: 'cloudflare',
+    connect: ({ hostname }) => {
+      dialedHosts.push(hostname);
+      return {
+        opened: Promise.resolve(),
+        writable: new WritableStream({ write() {} }),
+        readable: new ReadableStream({
+          start(c) {
+            c.enqueue(new TextEncoder().encode('HTTP/1.1 204 No Content\r\n\r\n'));
+            c.close();
+          },
+        }),
+        close() {},
+      };
+    },
+  });
+
+  const pkt = buildVlessPacket(UUID, 'cp.cloudflare.com', 80, 'GET /generate_204 HTTP/1.1\r\nHost: cp.cloudflare.com\r\n\r\n');
+  const res = await handleFetch(
+    new Request('https://demo.pages.dev/?ed=2560', {
+      headers: {
+        Upgrade: 'websocket',
+        'sec-websocket-protocol': Buffer.from(pkt).toString('base64url'),
+      },
+    }),
+    {
+      UUID,
+      PASSWORD: 'Strong-Pages-Password-2026!',
+      PROXYIP: '203.0.113.66:443',
+    },
+    {
+      waitUntil: (p) => waitUntilPromises.push(p),
+      createWebSocketPair: makePair,
+      onServerReady({ server }) {
+        setTimeout(() => server.emit('close', {}), 40);
+      },
+    },
+  );
+
+  assert.equal(res.status, 101);
+  assert.ok(waitUntilPromises.length >= 1);
+  await Promise.allSettled(waitUntilPromises);
+  assert.equal(dialedHosts[0], '203.0.113.66');
+  assert.ok(wsSent.length >= 1);
+});
+

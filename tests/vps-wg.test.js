@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import net from 'node:net';
 import http from 'node:http';
 import crypto from 'node:crypto';
+import fs from 'node:fs/promises';
 import { createApp } from '../src/app.js';
 import {
   nodeConnect,
@@ -322,3 +323,20 @@ test('createApp + Node HTTP/WebSocket bridge tunnels Shadowsocks AEAD over WS en
     await new Promise((resolve) => targetHttp.close(resolve));
   }
 });
+
+test('docker-compose files declare explicit named volumes with driver: local (preventing cloady.io services.beijihu.volumes.0 errors)', async () => {
+  const compose = await fs.readFile('docker-compose.yml', 'utf8');
+  const imageCompose = await fs.readFile('docker-compose.image.yml', 'utf8');
+  const workflow = await fs.readFile('.github/workflows/docker-publish.yml', 'utf8');
+
+  for (const yaml of [compose, imageCompose]) {
+    assert.match(yaml, /-\s*beijihu_data:\/data/);
+    assert.match(yaml, /volumes:\s*\n\s+beijihu_data:\s*\n\s+driver:\s*local/);
+    assert.doesNotMatch(yaml, /\.\/data:\/data/);
+  }
+  assert.doesNotMatch(imageCompose, /^\s*build:\s*\./m);
+  assert.match(workflow, /provenance:\s*false/);
+  assert.match(workflow, /sbom:\s*false/);
+  assert.match(workflow, /read:packages/);
+});
+
