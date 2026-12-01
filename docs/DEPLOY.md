@@ -88,23 +88,22 @@ PASSWORD="替换为你的高强度密码"
 #### A. 运行 GitHub Actions 工作流发布镜像（解决 `cloady.io` 拉取与命名卷报错）
 
 本仓库已内置多架构 Docker 构建工作流（`.github/workflows/docker-publish.yml`），自动构建 `linux/amd64` + `linux/arm64` 镜像（关闭 `provenance`/`sbom` 清单提升兼容性）并修复了以下常见报错：
-- **已修复 `docker-compose.yml：services.beijihu.volumes.0：卷必须挂载已声明的命名卷，格式为 volume:/path`**：`docker-compose.yml` 与纯镜像模板 `docker-compose.image.yml` 均已改用已声明的命名卷 `beijihu_data:/data`（`driver: local`），不再使用相对路径 `./data:/data`；
-- **已修复缺少 `package-lock.json` 导致 `npm ci` 报错退出**（工作流自动切换 `npm install --no-audit --no-fund`）；
-- **已修复 `cloady.io` / ClawCloud 非 root 容器无权限读写 `/data`**（`Dockerfile` 已对 `/data` 和 `/app/data` 授权 `0777`，并新增 `/healthz` 健康检查）；
-- **已修复非 CF 容器默认生成 Cloudflare Anycast IP 导致 0 真连接**（非 CF 访问且未填 `PREFERRED_IPS` 时自动回退 `direct` 直连）。
+- **已修复 `docker-compose.yml：services.beijihu.volumes.0：卷必须挂载已声明的命名卷，格式为 volume:/path` 与名称冲突**：`docker-compose.yml` 与纯镜像模板 `docker-compose.image.yml` 均已改用已声明的命名卷 `beijihu_data:/data`（`driver: local`），并移除硬编码 `container_name` 与 `image:` 中的变量占位符，彻底兼容 `cloady.io` 等 Compose 校验器；
+- **已修复工作流分支标签缺失与 Token 报错**：`.github/workflows/docker-publish.yml` 在任意分支点击 `Run workflow` 均会自动生成 `:latest` 标签，支持可选单架构加速编译，并在未填 `DOCKERHUB_TOKEN` 时自动跳过 Docker Hub 登录避免报错；
+- **已修复非 root 容器写入 `/data` 与 PaaS `HOST` 冲突**：`Dockerfile` 精简运行时层并对 `/data` 和 `/app/data` 授权 `0777`；`server.mjs` 自动识别容器注入的无效 `HOST`（回落 `0.0.0.0`）、处理 `x-forwarded-proto: wss`、若挂载卷只读则平滑降级到可写目录，并支持 `SIGTERM` 优雅退出。
 
 **具体操作步骤：**
-1. Fork 或推送本仓库到你的 GitHub；进入仓库顶部 **Actions** → 左侧点击 **「Build and Publish Docker Image」** → 右上角点击 **Run workflow**（`main`/`master` 推送也会自动触发）。
+1. Fork 或推送本仓库到你的 GitHub；进入仓库顶部 **Actions** → 左侧点击 **「Build and Publish Docker Image」** → 右上角点击 **Run workflow**（`main`/`master` 推送也会自动触发）。如因同步方式缺失工作流文件，可直接在面板「📘 使用指南」展开 **「Docker 工作流与纯镜像 Compose 一键生成器」** 复制模板到 `.github/workflows/docker-publish.yml`；如遇 `permission_denied: write_package`，请在仓库 **Settings → Actions → General → Workflow permissions** 勾选 **Read and write permissions**。
 2. **拉取 Docker 部署是否需要公开（Public）？**
    - **强烈建议设为 `Public`（公开）**：GitHub Packages 新包默认私有。`cloady.io` 等平台默认免登录拉取镜像，私有包会报权限错误/拉取失败。由于镜像内**不含 `UUID`、`PASSWORD` 等任何敏感信息**（均由运行时环境变量传入），设为 Public 完全安全：在仓库右侧点击 **Packages** → 点进镜像 → **Package settings** → **Change visibility** → 改为 **Public**。
-   - **若坚持保留 `Private`（私有）**：必须在 `cloady.io` 平台的 Registry 凭证设置中添加 `ghcr.io`、你的 GitHub 小写用户名，以及具备 `read:packages` 权限的 PAT Token。
+   - **若坚持保留 `Private`（私有）**：必须在 `cloady.io` 的私有镜像凭证设置中添加 `ghcr.io`、你的 GitHub 小写用户名，以及具备 `read:packages` 权限的 PAT Token。
 3. **粘贴镜像名或 Compose YAML 部署到 `cloady.io` / ClawCloud / Zeabur / Koyeb / 1Panel**：
    - **粘贴镜像名**：直接从工作流 **Summary** 复制镜像地址 `ghcr.io/你的github用户名/你的仓库名:latest`（**全部小写**）；
    - **粘贴 Compose YAML**：使用工作流 **Summary** 自动生成的纯镜像 YAML 或仓库内的 `docker-compose.image.yml`；若用平台直接连接 Git 仓库构建，使用根目录 `docker-compose.yml` 即可；
    - 容器端口填 `8787`（健康检查路径 `/healthz`）；
    - 必填环境变量：`UUID`、`PASSWORD`；
    - 推荐环境变量：`PREFERRED_IPS=direct`、`DEPLOY_PLATFORM=docker`、`TLS_MODE=auto`、`DATA_DIR=/data`；
-   - *如同时想发布到 Docker Hub*：在仓库 Settings → Secrets 添加 `DOCKERHUB_USERNAME` 与 `DOCKERHUB_TOKEN` 即可。
+   - *如同时想发布到 Docker Hub*：在仓库 Settings → Secrets **同时**添加 `DOCKERHUB_USERNAME` 与 `DOCKERHUB_TOKEN` 即可。
 
 #### B. Docker Compose 本地/独立 VPS 部署（含 Caddy 自动 HTTPS）
 

@@ -2,6 +2,21 @@ name: Build and Publish Docker Image
 
 on:
   workflow_dispatch:
+    inputs:
+      tag:
+        description: '额外发布镜像标签（默认 latest）'
+        required: false
+        default: 'latest'
+        type: string
+      platforms:
+        description: '目标架构（默认双架构，单选 linux/amd64 编译更快）'
+        required: false
+        default: 'linux/amd64,linux/arm64'
+        type: choice
+        options:
+          - 'linux/amd64,linux/arm64'
+          - 'linux/amd64'
+          - 'linux/arm64'
   push:
     branches:
       - main
@@ -29,12 +44,33 @@ jobs:
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
 
-      - name: Compute lowercase image name
+      - name: Compute lowercase image names
         id: meta_name
+        env:
+          DH_USER: ${{ secrets.DOCKERHUB_USERNAME || vars.DOCKERHUB_USERNAME }}
+          DH_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
         run: |
-          OWNER=$(echo "${{ github.repository_owner }}" | tr '[:upper:]' '[:lower:]')
-          REPO=$(echo "${{ github.event.repository.name }}" | tr '[:upper:]' '[:lower:]')
-          echo "ghcr_image=ghcr.io/${OWNER}/${REPO}" >> "$GITHUB_OUTPUT"
+          FULL_REPO=$(echo "${{ github.repository }}" | tr '[:upper:]' '[:lower:]')
+          OWNER="${FULL_REPO%%/*}"
+          REPO="${FULL_REPO#*/}"
+          GHCR_IMAGE="ghcr.io/${FULL_REPO}"
+          echo "ghcr_image=${GHCR_IMAGE}" >> "$GITHUB_OUTPUT"
+          echo "owner=${OWNER}" >> "$GITHUB_OUTPUT"
+          echo "repo=${REPO}" >> "$GITHUB_OUTPUT"
+          {
+            echo "images<<EOF"
+            echo "${GHCR_IMAGE}"
+            if [ -n "$DH_USER" ] && [ -n "$DH_TOKEN" ]; then
+              DH_USER_LOWER=$(echo "$DH_USER" | tr '[:upper:]' '[:lower:]')
+              echo "docker.io/${DH_USER_LOWER}/${REPO}"
+            fi
+            echo "EOF"
+          } >> "$GITHUB_OUTPUT"
+          if [ -n "$DH_USER" ] && [ -n "$DH_TOKEN" ]; then
+            echo "has_dockerhub=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "has_dockerhub=false" >> "$GITHUB_OUTPUT"
+          fi
 
       - name: Log in to GitHub Container Registry (GHCR)
         uses: docker/login-action@v3
@@ -43,8 +79,8 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Optional log in to Docker Hub (if secrets configured)
-        if: ${{ vars.DOCKERHUB_USERNAME != '' || secrets.DOCKERHUB_USERNAME != '' }}
+      - name: Optional log in to Docker Hub (if username & token configured)
+        if: ${{ steps.meta_name.outputs.has_dockerhub == 'true' }}
         uses: docker/login-action@v3
         with:
           username: ${{ secrets.DOCKERHUB_USERNAME || vars.DOCKERHUB_USERNAME }}
@@ -54,20 +90,21 @@ jobs:
         id: meta
         uses: docker/metadata-action@v5
         with:
-          images: |
-            ${{ steps.meta_name.outputs.ghcr_image }}
+          images: ${{ steps.meta_name.outputs.images }}
           tags: |
             type=raw,value=latest,enable={{is_default_branch}}
+            type=raw,value=${{ inputs.tag || 'latest' }},enable=${{ github.event_name == 'workflow_dispatch' }}
+            type=ref,event=branch
             type=semver,pattern={{version}}
             type=semver,pattern={{major}}.{{minor}}
             type=sha,prefix=sha-
 
-      - name: Build and push multi-arch Docker image
+      - name: Build and push Docker image
         uses: docker/build-push-action@v6
         with:
           context: .
           file: ./Dockerfile
-          platforms: linux/amd64,linux/arm64
+          platforms: ${{ inputs.platforms || 'linux/amd64,linux/arm64' }}
           push: true
           provenance: false
           sbom: false
@@ -78,7 +115,8 @@ jobs:
 
       - name: Write one-click paste summary
         run: |
-          IMAGE="${{ steps.meta_name.outputs.ghcr_image }}:latest"
+          TAG="${{ inputs.tag || 'latest' }}"
+          IMAGE="${{ steps.meta_name.outputs.ghcr_image }}:${TAG}"
           {
             echo "## 🐳 Docker 镜像构建完成（可直接粘贴镜像名或 Compose YAML 部署）"
             echo ""
@@ -112,8 +150,9 @@ jobs:
             echo ""
             echo "### 3. ⚠️ 拉取部署是否需要设为 Public（公开）？"
             echo "- **强烈建议设为 Public（公开）**：GitHub Packages 默认是私有的。\`cloady.io\` / ClawCloud 等平台匿名拉取时，私有包会直接报权限错误或拉取失败。镜像内**不包含**任何 UUID、密码或个人数据，公开完全安全。"
-            echo "- **操作路径**：仓库右侧 **Packages**（或 \`https://github.com/users/${{ github.repository_owner }}/packages\`）→ 点进镜像 → **Package settings** → **Change visibility** → 改为 **Public**。"
-            echo "- **若坚持保持 Private（私有）**：必须在 \`cloady.io\` 的私有镜像凭证中添加 \`ghcr.io\`、你的 GitHub 小写用户名，以及具备 \`read:packages\` 权限的 Personal Access Token (PAT)。"
+            echo "- **操作路径**：仓库右侧 **Packages**（或 \`https://github.com/users/${{ steps.meta_name.outputs.owner }}/packages\`）→ 点进镜像 → **Package settings** → **Change visibility** → 改为 **Public**。"
+            echo "- **若坚持保持 Private（私有）**：必须在 \`cloady.io\` 的私有镜像凭证中添加 \`ghcr.io\`、你的 GitHub 小写用户名 \`${{ steps.meta_name.outputs.owner }}\`，以及具备 \`read:packages\` 权限的 Personal Access Token (PAT)。"
+            echo "- **若构建推送遇到权限错误 (\`permission_denied: write_package\`)**：请打开仓库 **Settings → Actions → General → Workflow permissions** 勾选 **Read and write permissions** 后重试。"
             echo ""
             echo "### 4. 平台部署填写参考"
             echo "- **监听端口**：\`8787\`（协议 HTTP/WebSocket），**健康检查**：\`/healthz\`"

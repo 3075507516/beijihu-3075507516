@@ -4,7 +4,6 @@ services:
     # 若直接使用 GitHub Actions 镜像免编译运行，可注释 build: . 并取消下一行注释：
     # image: ghcr.io/你的github用户名/仓库名:latest
     build: .
-    container_name: beijihu
     restart: unless-stopped
     volumes:
       - beijihu_data:/data
@@ -31,7 +30,6 @@ services:
   # Caddy 自动申请 HTTPS 证书并反向代理 WebSocket
   caddy:
     image: caddy:2-alpine
-    container_name: beijihu-caddy
     restart: unless-stopped
     environment:
       DOMAIN: "${DOMAIN:-vpn.example.com}"

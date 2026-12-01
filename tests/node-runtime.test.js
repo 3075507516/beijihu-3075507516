@@ -17,15 +17,37 @@ import {
   sendWebResponseToNode,
 } from '../src/node-runtime.js';
 import { createApp } from '../src/app.js';
+import { resolveBindHost, resolveListenPort, resolveWritableKvPath } from '../server.mjs';
 
 const UUID = 'a34b12f8-13c4-4a6b-9d32-8b7f34767c10';
 
-test('resolveRequestProto honors proxy headers including cf-visitor and x-forwarded-proto', () => {
+test('resolveRequestProto honors proxy headers including cf-visitor, x-forwarded-proto, and wss', () => {
   assert.equal(resolveRequestProto({ headers: { 'x-forwarded-proto': 'https' }, socket: {} }), 'https');
+  assert.equal(resolveRequestProto({ headers: { 'x-forwarded-proto': 'wss' }, socket: {} }), 'https');
+  assert.equal(resolveRequestProto({ headers: { 'x-forwarded-proto': 'ws' }, socket: {} }), 'http');
   assert.equal(resolveRequestProto({ headers: { 'cf-visitor': '{"scheme":"https"}' }, socket: {} }), 'https');
   assert.equal(resolveRequestProto({ headers: { forwarded: 'for=1.2.3.4;proto=https' }, socket: {} }), 'https');
   assert.equal(resolveRequestProto({ headers: {}, socket: { encrypted: false } }), 'http');
   assert.equal(resolveRequestProto({ headers: {}, socket: { encrypted: true } }), 'https');
+});
+
+test('server.mjs safely normalizes PaaS HOST/PORT and falls back when DATA_DIR is unwritable', async () => {
+  assert.equal(resolveBindHost('beijihu-pod-xyz123', ''), '0.0.0.0');
+  assert.equal(resolveBindHost('127.0.0.1', ''), '127.0.0.1');
+  assert.equal(resolveBindHost('container-id', '::'), '::');
+  assert.equal(resolveListenPort('8787'), 8787);
+  assert.equal(resolveListenPort('bad-port'), 8787);
+
+  const tmpFallback = await fs.mkdtemp(path.join(os.tmpdir(), 'beijihu-fb-'));
+  try {
+    const resolved = resolveWritableKvPath({
+      dataDir: '/proc/1/cannot-create-beijihu',
+      fallbackDir: tmpFallback,
+    });
+    assert.equal(resolved, path.join(tmpFallback, 'kv.json'));
+  } finally {
+    await fs.rm(tmpFallback, { recursive: true, force: true });
+  }
 });
 
 test('nodeConnect bridges TCP reads and writes cleanly against a live TCP server', async () => {

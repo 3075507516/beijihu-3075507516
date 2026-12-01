@@ -327,16 +327,26 @@ test('createApp + Node HTTP/WebSocket bridge tunnels Shadowsocks AEAD over WS en
 test('docker-compose files declare explicit named volumes with driver: local (preventing cloady.io services.beijihu.volumes.0 errors)', async () => {
   const compose = await fs.readFile('docker-compose.yml', 'utf8');
   const imageCompose = await fs.readFile('docker-compose.image.yml', 'utf8');
+  const caddyCompose = await fs.readFile('docker-compose.caddy.yml', 'utf8');
+  const dockerfile = await fs.readFile('Dockerfile', 'utf8');
   const workflow = await fs.readFile('.github/workflows/docker-publish.yml', 'utf8');
 
-  for (const yaml of [compose, imageCompose]) {
+  for (const yaml of [compose, imageCompose, caddyCompose]) {
     assert.match(yaml, /-\s*beijihu_data:\/data/);
-    assert.match(yaml, /volumes:\s*\n\s+beijihu_data:\s*\n\s+driver:\s*local/);
+    assert.match(yaml, /volumes:\s*\n[\s\S]*?beijihu_data:\s*\n\s+driver:\s*local/);
     assert.doesNotMatch(yaml, /\.\/data:\/data/);
+    assert.doesNotMatch(yaml, /^\s*container_name:/m);
   }
   assert.doesNotMatch(imageCompose, /^\s*build:\s*\./m);
+  assert.match(imageCompose, /^\s*image:\s*ghcr\.io\/757926525\/beijihu:latest$/m);
+  assert.match(dockerfile, /COPY server\.mjs \.\//);
+  assert.match(dockerfile, /COPY src \.\/src/);
+  assert.match(dockerfile, /chmod -R 0777 \/data \/app\/data/);
   assert.match(workflow, /provenance:\s*false/);
   assert.match(workflow, /sbom:\s*false/);
   assert.match(workflow, /read:packages/);
+  assert.match(workflow, /has_dockerhub == 'true'/);
+  assert.match(workflow, /github\.event_name == 'workflow_dispatch'/);
+  assert.match(workflow, /github\.repository/);
 });
 

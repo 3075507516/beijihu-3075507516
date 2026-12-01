@@ -8419,16 +8419,51 @@ body.theme-light .refresh-alert{background:#fffbeb;color:#92400e;border-color:#f
         \u2022 <strong>cloady.io / ClawCloud / Zeabur / Koyeb / Render / Railway / Fly.io</strong>\uFF1A\u2705 \u652F\u6301 <strong>TCP \u8282\u70B9\u76F4\u8FDE</strong>\uFF08\u975E CF \u8BBF\u95EE\u81EA\u52A8\u8D70 <code>direct</code>\uFF1B\u652F\u6301\u7C98\u8D34 Docker \u955C\u50CF\u540D <code>ghcr.io/&lt;\u7528\u6237\u540D&gt;/&lt;\u4ED3\u5E93\u540D&gt;:latest</code> \u4E00\u952E\u8FD0\u884C\uFF0C\u5BB9\u5668 <code>/data</code> \u5DF2\u5F00\u653E\u975E root \u5199\u5165\u6743\u9650\uFF09\u3002<br>
         \u2022 <strong>\u72EC\u89D2\u9CB8\u5E73\u53F0\u7B49\u5C0F\u578B\u670D\u52A1\u5668</strong>\uFF1A\u2705 \u652F\u6301 <strong>TCP \u8282\u70B9\u76F4\u8FDE</strong>\uFF08Node.js 20/22 \u8FD0\u884C <code>npm start</code>\uFF0C\u81EA\u52A8\u5339\u914D\u5206\u914D\u7AEF\u53E3\u4E0E <code>TLS_MODE</code>\uFF09\u3002<br>
         \u2022 <strong>Vercel Serverless</strong>\uFF1A\u274C <strong>\u4E0D\u652F\u6301\u4EA7\u751F TCP/WS \u4EE3\u7406\u8282\u70B9</strong>\uFF08Serverless \u65E0\u957F\u8FDE\u63A5 WS/UDP\uFF09\uFF0C\u4EC5\u6258\u7BA1\u7BA1\u7406\u9762\u677F\u4E0E <code>/sub/&lt;UUID&gt;</code> \u8BA2\u9605\u4E2D\u5FC3\u3002</p>
-        <p style="margin-top:8px;"><strong>\u{1F433} GitHub Actions \u81EA\u52A8\u6784\u5EFA Docker \u955C\u50CF + cloady.io \u4E00\u952E\u7C98\u8D34\u90E8\u7F72\uFF08\u542B\u5377\u62A5\u9519\u4FEE\u590D &amp; \u516C\u5F00\u8BF4\u660E\uFF09\uFF1A</strong><br>
-        1. <strong>\u5DF2\u4FEE\u590D <code>services.beijihu.volumes.0</code> \u62A5\u9519\uFF1A</strong><code>docker-compose.yml</code> \u4E0E <code>docker-compose.image.yml</code> \u5DF2\u7EDF\u4E00\u6539\u4E3A\u58F0\u660E\u5F0F\u547D\u540D\u5377 <code>beijihu_data:/data</code>\uFF08\u5E26 <code>driver: local</code>\uFF09\uFF0C\u4E0D\u518D\u4F7F\u7528\u5BBF\u4E3B\u673A\u76F8\u5BF9\u8DEF\u5F84\u6302\u8F7D\u3002<br>
-        2. Fork \u6216\u63A8\u9001\u672C\u4ED3\u5E93\u5230\u4F60\u7684 GitHub\uFF1B\u8FDB\u5165\u4ED3\u5E93\u9876\u90E8 <strong>Actions</strong> \u2192 \u9009\u62E9 <strong>\u300CBuild and Publish Docker Image\u300D</strong> \u2192 \u70B9\u51FB <strong>Run workflow</strong>\uFF08\u591A\u67B6\u6784 <code>linux/amd64</code> + <code>linux/arm64</code>\uFF0C\u5DF2\u5173\u95ED\u4E0D\u517C\u5BB9\u7684 provenance/sbom \u6E05\u5355\uFF09\u3002<br>
-        3. <strong>\u62C9\u53D6\u955C\u50CF\u662F\u5426\u9700\u8981\u516C\u5F00\uFF1F\u5EFA\u8BAE\u8BBE\u4E3A Public\uFF1A</strong>GitHub Packages \u9ED8\u8BA4\u79C1\u6709\uFF0C\u4E0D\u516C\u5F00\u4F1A\u5BFC\u81F4 <code>cloady.io</code> \u533F\u540D\u62C9\u53D6\u62A5\u9519\uFF1B\u955C\u50CF\u5185<strong>\u4E0D\u542B\u4EFB\u4F55\u5BC6\u7801/UUID</strong>\uFF0C\u6253\u5F00\u4ED3\u5E93\u53F3\u4FA7 <strong>Packages \u2192 Package settings \u2192 Change visibility \u2192 Public</strong> \u5373\u53EF\u514D\u5BC6\u62C9\u53D6\uFF08\u82E5\u575A\u6301\u79C1\u6709\uFF0C\u9700\u5728\u5E73\u53F0\u914D\u7F6E <code>ghcr.io</code> + <code>read:packages</code> PAT \u51ED\u8BC1\uFF09\u3002<br>
-        4. \u5DE5\u4F5C\u6D41\u5B8C\u6210\u540E\u53EF\u76F4\u63A5\u4ECE Summary \u590D\u5236\u955C\u50CF\u540D <code>ghcr.io/\u4F60\u7684\u7528\u6237\u540D/\u4ED3\u5E93\u540D:latest</code> \u6216\u590D\u5236\u7EAF\u955C\u50CF Compose YAML \u7C98\u8D34\u90E8\u7F72\uFF0C\u7AEF\u53E3\u586B <code>8787</code>\uFF08\u5065\u5EB7\u68C0\u67E5 <code>/healthz</code>\uFF09\uFF0C\u53D8\u91CF\u586B <code>UUID</code>\u3001<code>PASSWORD</code>\u3001<code>PREFERRED_IPS=direct</code>\u3002</p>
+        <p style="margin-top:8px;"><strong>\u{1F433} GitHub Actions \u81EA\u52A8\u6784\u5EFA Docker \u955C\u50CF + cloady.io \u4E00\u952E\u7C98\u8D34\u90E8\u7F72\uFF08\u5DF2\u4FEE\u590D\u65E0\u6CD5\u90E8\u7F72\u4E0E\u5DE5\u4F5C\u6D41\u95EE\u9898\uFF09\uFF1A</strong><br>
+        1. <strong>\u5DF2\u4FEE\u590D\u5E38\u89C1\u90E8\u7F72\u62A5\u9519\uFF1A</strong><code>docker-compose.yml</code> \u4E0E <code>docker-compose.image.yml</code> \u5DF2\u7EDF\u4E00\u6539\u4E3A\u547D\u540D\u5377 <code>beijihu_data:/data</code>\uFF08\u5E26 <code>driver: local</code>\uFF09\u3001\u79FB\u9664\u786C\u7F16\u7801 <code>container_name</code> \u5E76\u4FEE\u590D <code>image:</code> \u5B57\u9762\u91CF\u89E3\u6790\uFF1B<code>server.mjs</code> \u5DF2\u517C\u5BB9 PaaS \u6CE8\u5165\u7684 <code>HOST</code>/<code>wss</code> \u5934\u4E0E\u53EA\u8BFB\u5377\u56DE\u9000\uFF0C\u5E76\u652F\u6301 <code>SIGTERM</code> \u4F18\u96C5\u9000\u51FA\u3002<br>
+        2. <strong>\u5DF2\u4FEE\u590D\u5DE5\u4F5C\u6D41\u6784\u5EFA\u4E0E\u6807\u7B7E\u95EE\u9898\uFF1A</strong><code>.github/workflows/docker-publish.yml</code> \u652F\u6301\u4EFB\u610F\u5206\u652F\u624B\u52A8\u89E6\u53D1\u5747\u751F\u6210 <code>:latest</code>\u3001\u53EF\u9009\u5355\u67B6\u6784\u6781\u901F\u7F16\u8BD1\uFF0C\u5E76\u4FEE\u590D\u672A\u914D Token \u65F6\u7684 Docker Hub \u767B\u5F55\u62A5\u9519\uFF1B<code>Dockerfile</code> \u7CBE\u7B80\u5C42\u5E76\u65B0\u589E\u5B89\u88C5\u91CD\u8BD5\u3002<br>
+        3. <strong>\u62C9\u53D6\u955C\u50CF\u662F\u5426\u9700\u8981\u516C\u5F00\uFF1F\u5EFA\u8BAE\u8BBE\u4E3A Public\uFF1A</strong>GitHub Packages \u9ED8\u8BA4\u79C1\u6709\uFF0C\u4E0D\u516C\u5F00\u4F1A\u5BFC\u81F4 <code>cloady.io</code> \u533F\u540D\u62C9\u53D6\u62A5\u9519\uFF1B\u955C\u50CF\u5185<strong>\u4E0D\u542B\u4EFB\u4F55\u5BC6\u7801/UUID</strong>\uFF0C\u6253\u5F00\u4ED3\u5E93\u53F3\u4FA7 <strong>Packages \u2192 Package settings \u2192 Change visibility \u2192 Public</strong> \u5373\u53EF\u514D\u5BC6\u62C9\u53D6\uFF08\u82E5\u575A\u6301\u79C1\u6709\uFF0C\u9700\u914D\u7F6E <code>ghcr.io</code> + <code>read:packages</code> PAT\uFF09\u3002\u82E5\u5DE5\u4F5C\u6D41\u63A8\u9001\u62A5\u6743\u9650\u9519\u8BEF\uFF0C\u8BF7\u5728\u4ED3\u5E93 <strong>Settings \u2192 Actions \u2192 General \u2192 Workflow permissions</strong> \u52FE\u9009 <strong>Read and write permissions</strong>\u3002</p>
         <p style="margin-top:8px;"><strong>\u{1F570}\uFE0F \u5168\u5C40\u65F6\u533A\u3001SSL/TLS \u5339\u914D\u4E0E\u72EC\u89D2\u9CB8\u5E73\u53F0 4 \u6B65\u90E8\u7F72\uFF1A</strong><br>
         \u2022 <strong>\u534F\u8BAE\u65F6\u95F4\u6233\uFF1A</strong>VLESS \u4E0E Shadowsocks AEAD \u4E0D\u4F9D\u8D56\u65F6\u95F4\u6233\u6821\u9A8C\uFF0C\u5168\u7403\u4EFB\u610F\u65F6\u533A\u5747\u53EF\u76F4\u63A5\u771F\u8FDE\u63A5\uFF1B\u5728\u300C\u{1F1E8}\u{1F1F3} \u5927\u9646\u4F18\u9009\u300D\u6216\u300C\u2699\uFE0F \u8BBE\u7F6E\u300D\u4E2D\u5207\u6362\u65F6\u533A\u53EF\u540C\u6B65\u6821\u51C6\u65F6\u95F4\u3002<br>
         \u2022 <strong>\u72EC\u89D2\u9CB8\u5E73\u53F0\u90E8\u7F72\uFF1A</strong>\u2460 \u9009 Node.js 20/22 \u73AF\u5883\u5E76\u4E0A\u4F20/\u62C9\u53D6\u4EE3\u7801\uFF1B\u2461 \u8BBE\u73AF\u5883\u53D8\u91CF <code>UUID</code>\u3001<code>PASSWORD</code>\u3001<code>PREFERRED_IPS=direct</code>\u3001<code>DATA_DIR=./data</code>\u3001<code>DEPLOY_PLATFORM=docker</code>\uFF1B\u2462 \u6784\u5EFA\u547D\u4EE4 <code>npm install --omit=dev</code>\uFF0C\u542F\u52A8\u547D\u4EE4 <code>npm start</code>\uFF1B\u2463 \u6709 HTTPS \u57DF\u540D\u8BBE <code>TLS_MODE=tls</code>\uFF0C\u4EC5\u5E73\u53F0 HTTP \u7AEF\u53E3\u8BBE <code>TLS_MODE=auto</code> \u6216 <code>none</code>\uFF0C\u767B\u5F55\u540E\u8FDB\u300C\u771F\u8FDE\u63A5\u8BCA\u65AD\u300D\u6838\u9A8C\u3002</p>
       </div>
     </div>
+
+    <details class="card collapsible-card">
+      <summary class="card-title collapsible-summary">
+        <span>\u{1F433} Docker \u5DE5\u4F5C\u6D41 (.github/workflows/docker-publish.yml) \u4E0E\u7EAF\u955C\u50CF Compose \u4E00\u952E\u751F\u6210\u5668</span>
+        <span class="chev-hint"><span class="chev-open">\u6536\u8D77 \u25B4</span><span class="chev-close">\u5C55\u5F00\u751F\u6210 \u25BE</span></span>
+      </summary>
+      <p class="help-note" style="margin-top:0;margin-bottom:10px;">\u5982\u679C\u4ED3\u5E93\u5BFC\u5165\u65F6\u56E0 Token \u7F3A\u5C11 <code>workflow</code> \u6743\u9650\u5BFC\u81F4 Actions \u4E2D\u6CA1\u6709\u5DE5\u4F5C\u6D41\u6587\u4EF6\uFF0C\u53EF\u5728 GitHub \u4ED3\u5E93\u70B9\u51FB <strong>Add file \u2192 Create new file</strong>\uFF0C\u8DEF\u5F84\u586B <code>.github/workflows/docker-publish.yml</code> \u5E76\u4E00\u952E\u590D\u5236\u4E0B\u65B9\u5DE5\u4F5C\u6D41\u4FDD\u5B58\uFF1B\u968F\u540E\u8F93\u5165\u4F60\u7684 GitHub \u7528\u6237\u540D\u4E0E\u4ED3\u5E93\u540D\uFF0C\u5373\u53EF\u590D\u5236\u4E13\u5C5E\u5C0F\u5199\u955C\u50CF\u540D\u4E0E\u7EAF\u955C\u50CF <code>docker-compose.yml</code> \u7C98\u8D34\u5230 <code>cloady.io</code> \u90E8\u7F72\u3002</p>
+      <div class="meta-grid" style="margin-bottom:10px;">
+        <div class="meta-item">
+          <div class="meta-label">GitHub \u7528\u6237\u540D\uFF08\u81EA\u52A8\u8F6C\u5C0F\u5199\uFF09</div>
+          <input class="region-input" style="margin:0;" id="dockerGhOwner" type="text" placeholder="\u4F8B\u5982 your-name" oninput="updateDockerTemplates()">
+        </div>
+        <div class="meta-item">
+          <div class="meta-label">GitHub \u4ED3\u5E93\u540D\uFF08\u81EA\u52A8\u8F6C\u5C0F\u5199\uFF09</div>
+          <input class="region-input" style="margin:0;" id="dockerGhRepo" type="text" value="beijihu" placeholder="\u4F8B\u5982 beijihu" oninput="updateDockerTemplates()">
+        </div>
+      </div>
+      <div class="sub-bar" style="margin-bottom:10px;">
+        <input type="text" id="dockerImageOut" readonly style="flex:1;min-width:200px;padding:8px 10px;border-radius:8px;border:1px solid var(--border);background:#0f172a;color:var(--text);font:12px ui-monospace,monospace;">
+        <button class="btn-sm btn-primary" type="button" onclick="copyText('dockerImageOut')">\u{1F4CB} \u590D\u5236\u955C\u50CF\u540D\u79F0</button>
+      </div>
+      <div class="meta-item" style="margin-bottom:10px;">
+        <div class="card-title" style="margin-bottom:6px;">
+          <span style="font-size:13px;">\u7EAF\u955C\u50CF <code>docker-compose.yml</code>\uFF08\u9002\u914D cloady.io / ClawCloud / Zeabur / 1Panel\uFF09</span>
+          <button class="btn-sm" type="button" onclick="copyText('dockerComposeOut')">\u{1F4CB} \u590D\u5236 Compose YAML</button>
+        </div>
+        <textarea id="dockerComposeOut" rows="10" readonly></textarea>
+      </div>
+      <div class="meta-item">
+        <div class="card-title" style="margin-bottom:6px;">
+          <span style="font-size:13px;">GitHub Actions \u5DE5\u4F5C\u6D41 <code>.github/workflows/docker-publish.yml</code></span>
+          <button class="btn-sm" type="button" onclick="copyText('dockerWorkflowOut')">\u{1F4CB} \u590D\u5236\u5DE5\u4F5C\u6D41 YAML</button>
+        </div>
+        <textarea id="dockerWorkflowOut" rows="12" readonly></textarea>
+      </div>
+    </details>
 
     <div class="card">
       <div class="card-title">\u26A1 WireGuard vs. VLESS \u6027\u80FD\u3001\u7A7F\u900F\u4E0E\u9002\u7528\u573A\u666F\u5BF9\u6BD4</div>
@@ -10407,6 +10442,115 @@ function copyVpsWgLink(){
   copyRawText(link, 'VPS WireGuard \u5206\u4EAB\u94FE\u63A5\u5DF2\u590D\u5236\uFF01');
 }
 
+function updateDockerTemplates(){
+  const rawOwner = (document.getElementById('dockerGhOwner')?.value || 'your-github-username').trim().toLowerCase().replace(/[^a-z0-9._-]/g, '-') || 'your-github-username';
+  const rawRepo = (document.getElementById('dockerGhRepo')?.value || 'beijihu').trim().toLowerCase().replace(/[^a-z0-9._-]/g, '-') || 'beijihu';
+  const img = 'ghcr.io/' + rawOwner + '/' + rawRepo + ':latest';
+  const imgInput = document.getElementById('dockerImageOut');
+  if(imgInput) imgInput.value = img;
+  const composeEl = document.getElementById('dockerComposeOut');
+  if(composeEl){
+    composeEl.value = [
+      'services:',
+      '  beijihu:',
+      '    image: ' + img,
+      '    restart: unless-stopped',
+      '    ports:',
+      '      - "8787:8787"',
+      '    volumes:',
+      '      - beijihu_data:/data',
+      '    environment:',
+      '      UUID: "\u8BF7\u66FF\u6362\u4E3A\u4F60\u768436\u4F4DUUID"',
+      '      PASSWORD: "\u8BF7\u66FF\u6362\u4E3A\u9AD8\u5F3A\u5EA6\u5BC6\u7801"',
+      '      DEPLOY_PLATFORM: "docker"',
+      '      PREFERRED_IPS: "direct"',
+      '      TLS_MODE: "auto"',
+      '      TIMEZONE: "Asia/Shanghai"',
+      '      WS_PATH: "/vless"',
+      '      DISABLE_EARLY_DATA: "true"',
+      '      DATA_DIR: "/data"',
+      '      PORT: "8787"',
+      '',
+      'volumes:',
+      '  beijihu_data:',
+      '    driver: local',
+    ].join('\\n');
+  }
+  const wfEl = document.getElementById('dockerWorkflowOut');
+  if(wfEl && !wfEl.dataset.initialized){
+    wfEl.dataset.initialized = '1';
+    const d = String.fromCharCode(36);
+    wfEl.value = [
+      'name: Build and Publish Docker Image',
+      '',
+      'on:',
+      '  workflow_dispatch:',
+      '    inputs:',
+      '      tag:',
+      '        description: "Image tag (default latest)"',
+      '        required: false',
+      '        default: "latest"',
+      '        type: string',
+      '      platforms:',
+      '        description: "Target platforms"',
+      '        required: false',
+      '        default: "linux/amd64,linux/arm64"',
+      '        type: choice',
+      '        options:',
+      '          - "linux/amd64,linux/arm64"',
+      '          - "linux/amd64"',
+      '          - "linux/arm64"',
+      '  push:',
+      '    branches: [main, master]',
+      '    tags: ["v*"]',
+      '',
+      'permissions:',
+      '  contents: read',
+      '  packages: write',
+      '',
+      'jobs:',
+      '  docker:',
+      '    runs-on: ubuntu-latest',
+      '    steps:',
+      '      - uses: actions/checkout@v4',
+      '      - uses: docker/setup-qemu-action@v3',
+      '      - uses: docker/setup-buildx-action@v3',
+      '      - id: meta_name',
+      '        run: |',
+      '          FULL_REPO=' + d + '(echo "' + d + '{{ github.repository }}" | tr "[:upper:]" "[:lower:]")',
+      '          echo "ghcr_image=ghcr.io/' + d + '{FULL_REPO}" >> "' + d + 'GITHUB_OUTPUT"',
+      '      - uses: docker/login-action@v3',
+      '        with:',
+      '          registry: ghcr.io',
+      '          username: ' + d + '{{ github.actor }}',
+      '          password: ' + d + '{{ secrets.GITHUB_TOKEN }}',
+      '      - id: meta',
+      '        uses: docker/metadata-action@v5',
+      '        with:',
+      '          images: ' + d + '{{ steps.meta_name.outputs.ghcr_image }}',
+      '          tags: |',
+      '            type=raw,value=latest,enable={{is_default_branch}}',
+      '            type=raw,value=' + d + "{{ inputs.tag || 'latest' }},enable=" + d + "{{ github.event_name == 'workflow_dispatch' }}",
+      '            type=ref,event=branch',
+      '            type=semver,pattern={{version}}',
+      '            type=sha,prefix=sha-',
+      '      - uses: docker/build-push-action@v6',
+      '        with:',
+      '          context: .',
+      '          file: ./Dockerfile',
+      '          platforms: ' + d + "{{ inputs.platforms || 'linux/amd64,linux/arm64' }}",
+      '          push: true',
+      '          provenance: false',
+      '          sbom: false',
+      '          tags: ' + d + '{{ steps.meta.outputs.tags }}',
+      '          labels: ' + d + '{{ steps.meta.outputs.labels }}',
+      '          cache-from: type=gha',
+      '          cache-to: type=gha,mode=max',
+    ].join('\\n');
+  }
+}
+
+updateDockerTemplates();
 loadVpsWgState(false);
 loadNodes();
 </script>

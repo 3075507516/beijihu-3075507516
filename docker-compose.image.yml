@@ -5,7 +5,7 @@
 
 services:
   beijihu:
-    image: ${DOCKER_IMAGE:-ghcr.io/757926525/beijihu:latest}
+    image: ghcr.io/757926525/beijihu:latest
     restart: unless-stopped
     ports:
       - "8787:8787"

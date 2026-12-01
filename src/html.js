@@ -1009,16 +1009,51 @@ body.theme-light .refresh-alert{background:#fffbeb;color:#92400e;border-color:#f
         • <strong>cloady.io / ClawCloud / Zeabur / Koyeb / Render / Railway / Fly.io</strong>：✅ 支持 <strong>TCP 节点直连</strong>（非 CF 访问自动走 <code>direct</code>；支持粘贴 Docker 镜像名 <code>ghcr.io/&lt;用户名&gt;/&lt;仓库名&gt;:latest</code> 一键运行，容器 <code>/data</code> 已开放非 root 写入权限）。<br>
         • <strong>独角鲸平台等小型服务器</strong>：✅ 支持 <strong>TCP 节点直连</strong>（Node.js 20/22 运行 <code>npm start</code>，自动匹配分配端口与 <code>TLS_MODE</code>）。<br>
         • <strong>Vercel Serverless</strong>：❌ <strong>不支持产生 TCP/WS 代理节点</strong>（Serverless 无长连接 WS/UDP），仅托管管理面板与 <code>/sub/&lt;UUID&gt;</code> 订阅中心。</p>
-        <p style="margin-top:8px;"><strong>🐳 GitHub Actions 自动构建 Docker 镜像 + cloady.io 一键粘贴部署（含卷报错修复 &amp; 公开说明）：</strong><br>
-        1. <strong>已修复 <code>services.beijihu.volumes.0</code> 报错：</strong><code>docker-compose.yml</code> 与 <code>docker-compose.image.yml</code> 已统一改为声明式命名卷 <code>beijihu_data:/data</code>（带 <code>driver: local</code>），不再使用宿主机相对路径挂载。<br>
-        2. Fork 或推送本仓库到你的 GitHub；进入仓库顶部 <strong>Actions</strong> → 选择 <strong>「Build and Publish Docker Image」</strong> → 点击 <strong>Run workflow</strong>（多架构 <code>linux/amd64</code> + <code>linux/arm64</code>，已关闭不兼容的 provenance/sbom 清单）。<br>
-        3. <strong>拉取镜像是否需要公开？建议设为 Public：</strong>GitHub Packages 默认私有，不公开会导致 <code>cloady.io</code> 匿名拉取报错；镜像内<strong>不含任何密码/UUID</strong>，打开仓库右侧 <strong>Packages → Package settings → Change visibility → Public</strong> 即可免密拉取（若坚持私有，需在平台配置 <code>ghcr.io</code> + <code>read:packages</code> PAT 凭证）。<br>
-        4. 工作流完成后可直接从 Summary 复制镜像名 <code>ghcr.io/你的用户名/仓库名:latest</code> 或复制纯镜像 Compose YAML 粘贴部署，端口填 <code>8787</code>（健康检查 <code>/healthz</code>），变量填 <code>UUID</code>、<code>PASSWORD</code>、<code>PREFERRED_IPS=direct</code>。</p>
+        <p style="margin-top:8px;"><strong>🐳 GitHub Actions 自动构建 Docker 镜像 + cloady.io 一键粘贴部署（已修复无法部署与工作流问题）：</strong><br>
+        1. <strong>已修复常见部署报错：</strong><code>docker-compose.yml</code> 与 <code>docker-compose.image.yml</code> 已统一改为命名卷 <code>beijihu_data:/data</code>（带 <code>driver: local</code>）、移除硬编码 <code>container_name</code> 并修复 <code>image:</code> 字面量解析；<code>server.mjs</code> 已兼容 PaaS 注入的 <code>HOST</code>/<code>wss</code> 头与只读卷回退，并支持 <code>SIGTERM</code> 优雅退出。<br>
+        2. <strong>已修复工作流构建与标签问题：</strong><code>.github/workflows/docker-publish.yml</code> 支持任意分支手动触发均生成 <code>:latest</code>、可选单架构极速编译，并修复未配 Token 时的 Docker Hub 登录报错；<code>Dockerfile</code> 精简层并新增安装重试。<br>
+        3. <strong>拉取镜像是否需要公开？建议设为 Public：</strong>GitHub Packages 默认私有，不公开会导致 <code>cloady.io</code> 匿名拉取报错；镜像内<strong>不含任何密码/UUID</strong>，打开仓库右侧 <strong>Packages → Package settings → Change visibility → Public</strong> 即可免密拉取（若坚持私有，需配置 <code>ghcr.io</code> + <code>read:packages</code> PAT）。若工作流推送报权限错误，请在仓库 <strong>Settings → Actions → General → Workflow permissions</strong> 勾选 <strong>Read and write permissions</strong>。</p>
         <p style="margin-top:8px;"><strong>🕰️ 全局时区、SSL/TLS 匹配与独角鲸平台 4 步部署：</strong><br>
         • <strong>协议时间戳：</strong>VLESS 与 Shadowsocks AEAD 不依赖时间戳校验，全球任意时区均可直接真连接；在「🇨🇳 大陆优选」或「⚙️ 设置」中切换时区可同步校准时间。<br>
         • <strong>独角鲸平台部署：</strong>① 选 Node.js 20/22 环境并上传/拉取代码；② 设环境变量 <code>UUID</code>、<code>PASSWORD</code>、<code>PREFERRED_IPS=direct</code>、<code>DATA_DIR=./data</code>、<code>DEPLOY_PLATFORM=docker</code>；③ 构建命令 <code>npm install --omit=dev</code>，启动命令 <code>npm start</code>；④ 有 HTTPS 域名设 <code>TLS_MODE=tls</code>，仅平台 HTTP 端口设 <code>TLS_MODE=auto</code> 或 <code>none</code>，登录后进「真连接诊断」核验。</p>
       </div>
     </div>
+
+    <details class="card collapsible-card">
+      <summary class="card-title collapsible-summary">
+        <span>🐳 Docker 工作流 (.github/workflows/docker-publish.yml) 与纯镜像 Compose 一键生成器</span>
+        <span class="chev-hint"><span class="chev-open">收起 ▴</span><span class="chev-close">展开生成 ▾</span></span>
+      </summary>
+      <p class="help-note" style="margin-top:0;margin-bottom:10px;">如果仓库导入时因 Token 缺少 <code>workflow</code> 权限导致 Actions 中没有工作流文件，可在 GitHub 仓库点击 <strong>Add file → Create new file</strong>，路径填 <code>.github/workflows/docker-publish.yml</code> 并一键复制下方工作流保存；随后输入你的 GitHub 用户名与仓库名，即可复制专属小写镜像名与纯镜像 <code>docker-compose.yml</code> 粘贴到 <code>cloady.io</code> 部署。</p>
+      <div class="meta-grid" style="margin-bottom:10px;">
+        <div class="meta-item">
+          <div class="meta-label">GitHub 用户名（自动转小写）</div>
+          <input class="region-input" style="margin:0;" id="dockerGhOwner" type="text" placeholder="例如 your-name" oninput="updateDockerTemplates()">
+        </div>
+        <div class="meta-item">
+          <div class="meta-label">GitHub 仓库名（自动转小写）</div>
+          <input class="region-input" style="margin:0;" id="dockerGhRepo" type="text" value="beijihu" placeholder="例如 beijihu" oninput="updateDockerTemplates()">
+        </div>
+      </div>
+      <div class="sub-bar" style="margin-bottom:10px;">
+        <input type="text" id="dockerImageOut" readonly style="flex:1;min-width:200px;padding:8px 10px;border-radius:8px;border:1px solid var(--border);background:#0f172a;color:var(--text);font:12px ui-monospace,monospace;">
+        <button class="btn-sm btn-primary" type="button" onclick="copyText('dockerImageOut')">📋 复制镜像名称</button>
+      </div>
+      <div class="meta-item" style="margin-bottom:10px;">
+        <div class="card-title" style="margin-bottom:6px;">
+          <span style="font-size:13px;">纯镜像 <code>docker-compose.yml</code>（适配 cloady.io / ClawCloud / Zeabur / 1Panel）</span>
+          <button class="btn-sm" type="button" onclick="copyText('dockerComposeOut')">📋 复制 Compose YAML</button>
+        </div>
+        <textarea id="dockerComposeOut" rows="10" readonly></textarea>
+      </div>
+      <div class="meta-item">
+        <div class="card-title" style="margin-bottom:6px;">
+          <span style="font-size:13px;">GitHub Actions 工作流 <code>.github/workflows/docker-publish.yml</code></span>
+          <button class="btn-sm" type="button" onclick="copyText('dockerWorkflowOut')">📋 复制工作流 YAML</button>
+        </div>
+        <textarea id="dockerWorkflowOut" rows="12" readonly></textarea>
+      </div>
+    </details>
 
     <div class="card">
       <div class="card-title">⚡ WireGuard vs. VLESS 性能、穿透与适用场景对比</div>
@@ -2997,6 +3032,115 @@ function copyVpsWgLink(){
   copyRawText(link, 'VPS WireGuard 分享链接已复制！');
 }
 
+function updateDockerTemplates(){
+  const rawOwner = (document.getElementById('dockerGhOwner')?.value || 'your-github-username').trim().toLowerCase().replace(/[^a-z0-9._-]/g, '-') || 'your-github-username';
+  const rawRepo = (document.getElementById('dockerGhRepo')?.value || 'beijihu').trim().toLowerCase().replace(/[^a-z0-9._-]/g, '-') || 'beijihu';
+  const img = 'ghcr.io/' + rawOwner + '/' + rawRepo + ':latest';
+  const imgInput = document.getElementById('dockerImageOut');
+  if(imgInput) imgInput.value = img;
+  const composeEl = document.getElementById('dockerComposeOut');
+  if(composeEl){
+    composeEl.value = [
+      'services:',
+      '  beijihu:',
+      '    image: ' + img,
+      '    restart: unless-stopped',
+      '    ports:',
+      '      - "8787:8787"',
+      '    volumes:',
+      '      - beijihu_data:/data',
+      '    environment:',
+      '      UUID: "请替换为你的36位UUID"',
+      '      PASSWORD: "请替换为高强度密码"',
+      '      DEPLOY_PLATFORM: "docker"',
+      '      PREFERRED_IPS: "direct"',
+      '      TLS_MODE: "auto"',
+      '      TIMEZONE: "Asia/Shanghai"',
+      '      WS_PATH: "/vless"',
+      '      DISABLE_EARLY_DATA: "true"',
+      '      DATA_DIR: "/data"',
+      '      PORT: "8787"',
+      '',
+      'volumes:',
+      '  beijihu_data:',
+      '    driver: local',
+    ].join('\\n');
+  }
+  const wfEl = document.getElementById('dockerWorkflowOut');
+  if(wfEl && !wfEl.dataset.initialized){
+    wfEl.dataset.initialized = '1';
+    const d = String.fromCharCode(36);
+    wfEl.value = [
+      'name: Build and Publish Docker Image',
+      '',
+      'on:',
+      '  workflow_dispatch:',
+      '    inputs:',
+      '      tag:',
+      '        description: "Image tag (default latest)"',
+      '        required: false',
+      '        default: "latest"',
+      '        type: string',
+      '      platforms:',
+      '        description: "Target platforms"',
+      '        required: false',
+      '        default: "linux/amd64,linux/arm64"',
+      '        type: choice',
+      '        options:',
+      '          - "linux/amd64,linux/arm64"',
+      '          - "linux/amd64"',
+      '          - "linux/arm64"',
+      '  push:',
+      '    branches: [main, master]',
+      '    tags: ["v*"]',
+      '',
+      'permissions:',
+      '  contents: read',
+      '  packages: write',
+      '',
+      'jobs:',
+      '  docker:',
+      '    runs-on: ubuntu-latest',
+      '    steps:',
+      '      - uses: actions/checkout@v4',
+      '      - uses: docker/setup-qemu-action@v3',
+      '      - uses: docker/setup-buildx-action@v3',
+      '      - id: meta_name',
+      '        run: |',
+      '          FULL_REPO=' + d + '(echo "' + d + '{{ github.repository }}" | tr "[:upper:]" "[:lower:]")',
+      '          echo "ghcr_image=ghcr.io/' + d + '{FULL_REPO}" >> "' + d + 'GITHUB_OUTPUT"',
+      '      - uses: docker/login-action@v3',
+      '        with:',
+      '          registry: ghcr.io',
+      '          username: ' + d + '{{ github.actor }}',
+      '          password: ' + d + '{{ secrets.GITHUB_TOKEN }}',
+      '      - id: meta',
+      '        uses: docker/metadata-action@v5',
+      '        with:',
+      '          images: ' + d + '{{ steps.meta_name.outputs.ghcr_image }}',
+      '          tags: |',
+      '            type=raw,value=latest,enable={{is_default_branch}}',
+      '            type=raw,value=' + d + "{{ inputs.tag || 'latest' }},enable=" + d + "{{ github.event_name == 'workflow_dispatch' }}",
+      '            type=ref,event=branch',
+      '            type=semver,pattern={{version}}',
+      '            type=sha,prefix=sha-',
+      '      - uses: docker/build-push-action@v6',
+      '        with:',
+      '          context: .',
+      '          file: ./Dockerfile',
+      '          platforms: ' + d + "{{ inputs.platforms || 'linux/amd64,linux/arm64' }}",
+      '          push: true',
+      '          provenance: false',
+      '          sbom: false',
+      '          tags: ' + d + '{{ steps.meta.outputs.tags }}',
+      '          labels: ' + d + '{{ steps.meta.outputs.labels }}',
+      '          cache-from: type=gha',
+      '          cache-to: type=gha,mode=max',
+    ].join('\\n');
+  }
+}
+
+updateDockerTemplates();
 loadVpsWgState(false);
 loadNodes();
 </script>

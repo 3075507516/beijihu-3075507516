@@ -22,17 +22,15 @@
 ## 二、Docker 一键构建与粘贴镜像名称部署教程（彻底解决 `cloady.io` 拉取与挂载报错）
 
 很多容器平台（如 **`cloady.io`、`ClawCloud`、`Zeabur`、`Koyeb`、`Sealos`、`1Panel`**）支持**直接粘贴镜像名称**或**导入 `docker-compose.yml`** 部署。本仓库已针对这些平台的常见报错全部修复：
-- ✅ **修复 `services.beijihu.volumes.0: 卷必须挂载已声明的命名卷，格式为 volume:/path`**：`docker-compose.yml` 与 `docker-compose.image.yml` 已改用声明式命名卷 `beijihu_data:/data` + `driver: local`。
-- ✅ **修复非 root 容器写入 `/data` 失败**：`Dockerfile` 已放开 `/data` 权限（`0777`），并内置 `/healthz` 健康检查与关闭 `provenance/sbom` 清单，兼容所有轻量容器平台拉取。
+- ✅ **修复 `services.beijihu.volumes.0: 卷必须挂载已声明的命名卷，格式为 volume:/path` 与名称冲突**：`docker-compose.yml` 与 `docker-compose.image.yml` 均已改用声明式命名卷 `beijihu_data:/data` + `driver: local`，移除硬编码 `container_name` 及 `image:` 变量占位符，兼容所有 Compose 解析器。
+- ✅ **修复非 root 容器、PaaS `HOST` 变量与工作流失败**：`Dockerfile` 轻量分层 + 重试安装，`server.mjs` 自动兼容容器注入的 `HOST`/`wss` 头与只读卷回退；工作流支持任意分支手动触发均生成 `:latest`、可选单架构极速构建，并在未配 Docker Hub Token 时安全跳过。
 
 ### 第 1 步：运行 GitHub Docker 工作流生成你的镜像名
 
-1. 将本仓库 **Fork** 或推送到你自己的 GitHub 账号下。
-2. 打开你 GitHub 仓库顶部的 **Actions** 选项卡。
-3. 在左侧工作流列表中点击 **「Build and Publish Docker Image」**。
-4. 点击右侧的 **Run workflow** 按钮运行一次（以后每次往 `main`/`master` 推送代码或打 `v*` 标签也会自动触发，同时构建 `linux/amd64` + `linux/arm64` 双架构镜像）。
+1. 将本仓库 **Fork** 或推送到你自己的 GitHub 账号下（若仓库里缺少工作流，可在面板「📘 使用指南」一键复制 `.github/workflows/docker-publish.yml` 后在 GitHub 网页点 **Add file → Create new file** 创建即可）。
+2. 打开你 GitHub 仓库顶部的 **Actions** 选项卡，在左侧点击 **「Build and Publish Docker Image」**，点击右侧 **Run workflow**（默认构建 `linux/amd64,linux/arm64`，也可单选 `linux/amd64` 加速；若遇 `permission_denied: write_package`，请打开仓库 **Settings → Actions → General → Workflow permissions** 勾选 **Read and write permissions**）。
 
-> 💡 提示：工作流执行完成后，点击进入该次运行的 **Summary（摘要）** 页面，里面会自动生成你专属的**小写镜像名**与可直接粘贴的**纯镜像 `docker-compose.yml`**；如需同时推送到 Docker Hub，可在仓库 Secrets 添加 `DOCKERHUB_USERNAME` 和 `DOCKERHUB_TOKEN`。
+> 💡 提示：工作流执行完成后，点击进入该次运行的 **Summary（摘要）** 页面，里面会自动生成你专属的**小写镜像名**与可直接粘贴的**纯镜像 `docker-compose.yml`**；如需同时推送到 Docker Hub，可在仓库 Secrets 同时添加 `DOCKERHUB_USERNAME` 和 `DOCKERHUB_TOKEN`。
 
 ### 第 2 步：⚠️ 拉取 Docker 部署是否需要设为 Public（公开）？
 

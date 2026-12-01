@@ -534,7 +534,8 @@ export function resolveRequestProto(req) {
   const xfp = req?.headers?.['x-forwarded-proto'];
   if (xfp) {
     const val = String(Array.isArray(xfp) ? xfp[0] : xfp).split(',')[0].trim().toLowerCase();
-    if (val === 'https' || val === 'http') return val;
+    if (val === 'https' || val === 'wss') return 'https';
+    if (val === 'http' || val === 'ws') return 'http';
   }
   const cfVisitor = req?.headers?.['cf-visitor'];
   if (cfVisitor) {

@@ -13,3 +13,16 @@ node_modules
 dist
 data
 tests
+public
+_worker.js
+_routes.json
+docs
+assets
+bun.lock
+eslint.config.mjs
+.prettierrc.json
+wrangler.toml
+vercel.json
+render.yaml
+railway.json
+fly.toml

@@ -116,6 +116,9 @@ test('panel includes 10 built-in PROXYIPs, KV/DB health indicators, collapsible 
   assert.match(workersPanel, /registerVpsWgNode/);
   assert.match(workersPanel, /cloady\.io/);
   assert.match(workersPanel, /ghcr\.io/);
+  assert.match(workersPanel, /id="dockerWorkflowOut"/);
+  assert.match(workersPanel, /id="dockerComposeOut"/);
+  assert.match(workersPanel, /updateDockerTemplates/);
   assert.match(workersPanel, /const TCP_SUPPORTED=true/);
   assert.match(workersPanel, /const UDP_RELAY_SUPPORTED=false/);
   assert.doesNotMatch(workersPanel, /<option value="trojan"/);
